@@ -152,7 +152,17 @@ SCRIPT = r"""
                                 : 'Off now · on at ' + fmt(on) + ', in ' + dur(left)};
   }
 
-  var editing = null, fast = 0, sentAt = 0, sentFor = null, last = null, roleTries = 0;
+  var editing = null, fast = 0, sentAt = 0, sentFor = null, last = null, lastLoad = 0;
+  /* WHO MAY CHANGE IT IS NOT KNOWN UNTIL /api/health ANSWERS, and this list
+     usually arrives first -- measured: every Change button drew disabled for
+     the admin. So the list is drawn again when the first answer lands: one
+     listener, registered once, rather than a timer re-armed by every draw. */
+  var roleDrawn = false;
+  if (typeof onHealth === 'function') onHealth(function () {
+    if (roleDrawn) return;
+    roleDrawn = true;
+    if (last && !editing) draw(last);
+  });
   function mayChange() {
     return typeof CANWRITE === 'undefined' || (CANWRITE
       && !(typeof RANK === 'number' && RANK < LEVELS.indexOf('operate')));
@@ -342,11 +352,6 @@ SCRIPT = r"""
   function draw(j) {
     if (!j) return;
     last = j;
-    /* WHO MAY CHANGE IT IS NOT KNOWN UNTIL /api/health ANSWERS, and this list
-       usually arrives first -- measured: every Change button drew disabled for
-       the admin. Draw again once the page has its answer. */
-    if (typeof API !== 'undefined' && !API && roleTries++ < 20)
-      setTimeout(function () { if (last && !editing) draw(last); }, 500);
     var tp = document.getElementById('prog-panel');
     var none = document.getElementById('prog-none');
     var ta = document.getElementById('prog-aqd');
@@ -624,6 +629,7 @@ SCRIPT = r"""
       });
   }
   function load() {
+    lastLoad = Date.now();
     return ask(1).then(function (j) { if (!editing && cronEdit === null) draw(j); else last = j; }).catch(function (e) {
       status.textContent = e === 403 ? 'You may not read the schedules.'
                                      : 'The schedules could not be read.';
@@ -636,11 +642,15 @@ SCRIPT = r"""
   load();
   /* Every minute, so "on now" stays true; every ten seconds for four minutes
      after a change, so the panel's answer shows when it lands. Never while a
-     card is being edited. */
+     card is being edited.
+     "EVERY MINUTE" IS MEASURED FROM THE LAST LOAD. It was
+     the clock modulo a minute, under ten seconds -- a window in each wall-clock
+     minute that a 10 s timer drifting by a few milliseconds can step over,
+     skipping minutes, and that fired regardless of a load moments earlier. */
   setInterval(function () {
     if (document.hidden || editing || cronEdit !== null) return;
     if (fast > 0) { fast--; load(); if (!fast) sentFor = null; }
-    else if (Date.now() % 60000 < 10000) load();
+    else if (Date.now() - lastLoad >= 60000) load();
   }, 10000);
 })();
 """

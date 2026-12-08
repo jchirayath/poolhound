@@ -34,6 +34,7 @@ that will still be there after it stops being true.
 """
 
 import ast
+import functools
 import io
 import os
 import re
@@ -71,6 +72,16 @@ SEAMS = [
      r"Permissions-Policy|Content-Security-Policy|Cross-Origin-Opener-Policy",
      {"checks_gates.py": "holds the vhost's copy to it",
       "help.py": "draws what the deployment sends"}),
+
+    # AND HOW LONG ANYTHING MAY BE KEPT. Every response used to say no-store,
+    # spelled out at five call sites in server.py; the pages now revalidate on
+    # an ETag, admin.html is private, and the landing images keep for a day. A
+    # sixth spelling of "max-age" in a handler is a page cached by a rule
+    # nobody can find, which for admin.html is a shared cache holding the
+    # authenticated build.
+    ("the cache policy", "headers.py",
+     r"""["']Cache-Control["']|["']ETag["']|max-age=""",
+     {"agent.py": "the Pi's own small server, which says no-store for itself"}),
 
     ("the not-a-person sentinels", "server.py",
      r"""["'](?:local|anonymous)["']""",
@@ -210,6 +221,24 @@ SEAMS = [
     ("the collectors' clock times", "cadence.py",
      r"""["'][^"'\n\[\]{}]*(?<![\d:T+-])(?:[01]?[0-9]|2[0-3]):[0-5][0-9](?![\d:])""",
      {}),
+
+    # THE PAGE'S ESCAPING HELPER. Four modules each defined `esc` and they
+    # disagreed about None: "" in two, the word "None" in one, a TypeError in
+    # the fourth. A module-level definition or alias is what a fifth looks
+    # like -- and so is a LOCAL one: five functions still bound
+    # `esc = html.escape` for themselves and mail.py kept an `_esc` that
+    # printed None as the word, all of which this pattern used to let past
+    # because it was anchored at column 0.
+    ("escaping a value into the page", "markup.py",
+     r"(?m)^[ \t]*def _?esc\s*\(|^[ \t]*_?esc\s*=(?!=)",
+     {}),
+
+    # JSON WRITTEN INTO A <script> ELEMENT. The `</` escape is what keeps a
+    # stored string from closing the element; the saved pool shape went in
+    # without it while the dose ledger beside it had it.
+    ("JSON that is safe inside a script element", "markup.py",
+     r"""replace\(\s*["']</["']""",
+     {}),
 ]
 
 # Files that may hold any fact, and why.
@@ -234,8 +263,16 @@ def _modules(root):
                   if f.endswith(".py") and not _exempt_file(f))
 
 
+@functools.lru_cache(maxsize=4096)
 def _code_only(text):
     """The source with comments and docstrings blanked, offsets preserved.
+
+    REMEMBERED BY THE TEXT. copies() runs once per seam and the suite calls it
+    six times, so every module was tokenised and parsed for every seam -- 5,274
+    calls and twenty seconds of the suite for some 900 distinct texts. Keyed on
+    the text itself rather than on a path and an mtime: a breaker rewrites a
+    file inside one second, and the text cannot be fooled by that. A detector
+    that swaps this function out goes round the memo with it.
 
     A COMMENT DESCRIBING A DEFECT IS NOT A COPY OF THE FACT. This project
     writes its comments as the history of what went wrong, so they legitimately
@@ -306,19 +343,43 @@ def _code_only(text):
     return "\n".join(lines)
 
 
+# FILES THAT ARE PART OF A MODULE, and which module. render.TEMPLATE moved out
+# of render.py into this file -- the whole page script and its JSON catalogue,
+# which is every fact the BROWSER holds. A gate that scans only *.py would be
+# blind to all of it again, the defect this file already records once, so the
+# template is scanned AS render.py: a fact render.py owns may appear in it, and
+# any other seam's fact in it is a copy. Read raw, not through _code_only():
+# it is not Python, and when it was a string inside render.py every byte of it,
+# its comments included, was visible to the gate.
+PART_OF = {"page/template.html": "render.py"}
+
+
+def texts(root):
+    """(module the text counts as, file it came from, text the gate reads)."""
+    out = []
+    for name in _modules(root):
+        p = os.path.join(root, "poolhound", name)
+        with open(p, encoding="utf-8") as f:
+            out.append((name, name, _code_only(f.read())))
+    for rel, as_name in sorted(PART_OF.items()):
+        p = os.path.join(root, "poolhound", *rel.split("/"))
+        if os.path.exists(p):
+            with open(p, encoding="utf-8", newline="") as f:
+                out.append((as_name, rel, f.read()))
+    return out
+
+
 def copies(root):
     """Every place a seam's fact appears outside the module that owns it."""
     found = []
+    scanned = texts(root)
     for what, owner, pattern, exempt in SEAMS:
-        for name in _modules(root):
+        for name, label, body in scanned:
             if name == owner or name in exempt:
                 continue
-            p = os.path.join(root, "poolhound", name)
-            with open(p, encoding="utf-8") as f:
-                body = _code_only(f.read())
             for m in re.finditer(pattern, body):
                 line = body[:m.start()].count("\n") + 1
-                found.append(f"{what}: {name} holds a copy "
+                found.append(f"{what}: {label} holds a copy "
                              f"({m.group(0)!r}, near line {line}) — "
                              f"{owner} owns it")
     return sorted(set(found))

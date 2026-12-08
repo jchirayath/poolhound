@@ -78,6 +78,7 @@ import urllib.request
 
 from . import config
 from . import locking
+from .httpread import ERROR_CAP, JSON_CAP, read_capped
 
 FILE = "weather.csv"
 
@@ -133,8 +134,6 @@ MEASURES = [col for col, _u, _s in DAILY.values()]
 COLS = ["date", "source", "fetched", "lat", "lon"] + MEASURES + ["carried"]
 
 RANK = {"forecast": 1, "archive": 2}
-SOURCE_LABEL = {"archive": "archive (reanalysis)",
-                "forecast": "forecast model, provisional"}
 
 # Where the pool's history begins: the earliest date in any file that only a
 # running pool produces. config.HISTORY_FILES is that list, and each file's
@@ -277,7 +276,13 @@ def parse(payload, source, fetched, lat, lon, today):
     if source not in RANK:
         raise ValueError(f"unknown source {source!r}")
     if not isinstance(payload, dict) or payload.get("error"):
-        raise ValueError(f"Open-Meteo refused: {(payload or {}).get('reason', payload)!r}"[:300])
+        # The vendor's short reason string, or the keys -- never a whole
+        # payload, which ends up in runs.csv and the Collection tab.
+        reason = (payload or {}).get("reason") if isinstance(payload, dict) else None
+        if not isinstance(reason, str):
+            reason = (f"keys: {sorted(payload)[:12]}" if isinstance(payload, dict)
+                      else f"a {type(payload).__name__}, not an object")
+        raise ValueError(f"Open-Meteo refused: {reason[:200]}")
     daily = payload.get("daily")
     units = payload.get("daily_units") or {}
     if not isinstance(daily, dict) or not isinstance(daily.get("time"), list):
@@ -402,16 +407,17 @@ def fetch(source, p, timeout=30):
                                                "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            return json.loads(read_capped(r, JSON_CAP, source).decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         # Open-Meteo answers a bad request with 400 and a JSON reason; that
         # reason is the useful half of the failure, so it is kept.
         try:
-            body = json.loads(e.read().decode("utf-8", "replace"))
+            body = json.loads(read_capped(e, ERROR_CAP, source).decode("utf-8", "replace"))
         except Exception:                                   # noqa: BLE001
             body = {}
-        raise ValueError(f"{source}: HTTP {e.code} "
-                         f"{body.get('reason', '')}".strip()[:300]) from None
+        reason = body.get("reason", "") if isinstance(body, dict) else ""
+        reason = reason if isinstance(reason, str) else ""   # a string, never a payload
+        raise ValueError(f"{source}: HTTP {e.code} {reason[:200]}".strip()) from None
 
 
 # ---------------------------------------------------------------------- main

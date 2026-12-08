@@ -14,10 +14,11 @@ fix, because the file is on the share.
 
 WHY A LOCAL LOCK FILE, NOT A LOCK ON THE SHARE
 
-Every writer on the server is inside one container: the server's threads, the cron
-collectors (`docker compose exec` re-enters the same container) and anything run
-by hand. They share a filesystem namespace, so a local lock file coordinates all
-of them. Putting the lock on `/mnt/poolhound` instead would put it on CIFS, where
+Every writer on the server shares one lock directory: the server's threads,
+the cron jobs (each a `docker compose run` of poolhound-jobs) and anything run
+by hand. /run/poolhound is the poolhound_locks tmpfs volume, mounted into both
+containers, so a local lock file coordinates all of them -- one kernel, one
+inode. Putting the lock on `/mnt/poolhound` instead would put it on CIFS, where
 `flock` semantics are exactly the thing we do not want to be relying on. The lock
 path is derived from the data directory, so two installs on one machine do not
 block each other and one install always agrees with itself.
@@ -60,11 +61,34 @@ def lock_dir(data_dir):
     it took is still the lock on the path afterwards rather than assuming it.
     """
     tag = hashlib.sha256(os.path.abspath(data_dir).encode()).hexdigest()[:16]
-    base = (os.environ.get("POOLHOUND_LOCK_DIR", "").strip()
-            or _default_lock_base())
-    d = os.path.join(base, "poolhound-locks-" + tag)
+    base = os.environ.get("POOLHOUND_LOCK_DIR", "").strip()
+    if base:
+        d = os.path.join(base, "poolhound-locks-" + tag)
+        try:
+            os.makedirs(d, exist_ok=True)
+            return d
+        except OSError as e:
+            # A SET BUT UNUSABLE DIRECTORY must not stop every write. The
+            # deployment sets this to a tmpfs the compose file mounts; a host
+            # whose compose gained the variable before the mount would refuse
+            # every dose and every sample. Every process in one container
+            # fails the same way and so falls back to the same place, which
+            # keeps them excluding each other -- and it is said out loud.
+            _warn_once(f"locking: POOLHOUND_LOCK_DIR={base} is not usable "
+                       f"({type(e).__name__}); falling back to "
+                       f"{_default_lock_base()}")
+    d = os.path.join(_default_lock_base(), "poolhound-locks-" + tag)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+_warned = set()
+
+
+def _warn_once(msg):
+    if msg not in _warned:
+        _warned.add(msg)
+        print(msg, file=sys.stderr, flush=True)
 
 
 def _default_lock_base():
@@ -74,6 +98,11 @@ def _default_lock_base():
     with it, so there is nothing to protect) and is not walked by the temp-file
     cleaners. On macOS and anywhere /run is not writable this falls back to the
     temp directory, which is why exclusive() revalidates regardless.
+
+    INSIDE THE CONTAINER /run IS ROOT'S, so this used to land in /tmp for every
+    writer there -- the case the paragraph above warns about. The deployment
+    therefore sets POOLHOUND_LOCK_DIR to /run/poolhound, a tmpfs of its own
+    that compose.poolhound.yml mounts owned by the process.
     """
     for cand in ("/run", "/var/run"):
         if os.path.isdir(cand) and os.access(cand, os.W_OK):
@@ -350,8 +379,17 @@ def append_locked(path, cols, row):
     site — which is why the answer is a function rather than a comment.
 
     Returns migrate_columns' result, so a caller can say what it repaired.
+
+    THE HEADER, NOT THE FILE, on the ordinary day. migrate_columns reads the
+    whole history to look for long rows, and this ran it on every append --
+    with append_if_new reading it a second time -- under a lock, on CIFS. An
+    append cannot drop an overflow field, so the full scan is needed only
+    when the header differs and the file is about to be REWRITTEN; that path
+    still scans, still refuses and still writes its .bak.
     """
-    did = migrate_columns(path, cols)
+    did = None
+    if _header(path) != list(cols):
+        did = migrate_columns(path, cols)
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(cols), extrasaction="ignore")
@@ -378,14 +416,52 @@ def append_if_new(data_dir, name, path, cols, row, key):
     Returns True when the row was written, False when it was already there.
     """
     with exclusive(data_dir, name):
-        seen = set()
-        if os.path.exists(path):
-            with open(path, newline="") as f:
-                seen = {r.get(key, "") for r in csv.DictReader(f)}
+        seen = _seen_keys(path, key)
         if row.get(key, "") in seen:
             return False
         append_locked(path, cols, row)
+        # Our own append is the only change since the read, so the cached set
+        # stays true if it is told about it -- keyed on the new stat.
+        seen.add(row.get(key, ""))
+        _SEEN[(os.path.abspath(path), key)] = (_stat_key(path), seen)
         return True
+
+
+# (path, key) -> ((ino, size, mtime_ns), set of keys). A collector offers the
+# vendor's WHOLE history row by row, and each offer re-read the whole file.
+# Cached per process, keyed on the file's identity and size and mtime, so any
+# other writer's append -- which changes size and mtime -- forces a re-read.
+_SEEN = {}
+
+
+def _stat_key(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _seen_keys(path, key):
+    sk = _stat_key(path)
+    if sk is None:
+        return set()
+    hit = _SEEN.get((os.path.abspath(path), key))
+    if hit and hit[0] == sk:
+        return hit[1]
+    with open(path, newline="") as f:
+        seen = {r.get(key, "") for r in csv.DictReader(f)}
+    _SEEN[(os.path.abspath(path), key)] = (sk, seen)
+    return seen
+
+
+def _header(path):
+    """The first row of a CSV, or None when there is no file or it is empty."""
+    try:
+        with open(path, newline="") as f:
+            return next(csv.reader(f), None)
+    except FileNotFoundError:
+        return None
 
 
 def rewrite_locked(path, cols, rows):

@@ -12,13 +12,9 @@ a deploy. FETCHED, from /api/scenes: the scenes themselves and the templates,
 because a scene saved in one tab must appear in another without a render.
 Every name in a scene was typed by a person, so it goes in with textContent.
 """
-import html
 
 from . import commands as C, schedule
-
-
-def esc(s):
-    return html.escape(str(s), quote=True)
+from .markup import esc  # the one owner; see markup.py
 
 
 def _rows(cfg):
@@ -44,6 +40,23 @@ def _rows(cfg):
           <input type="number" min="{spec["min"]}" max="{spec["max"]}" step="1" hidden
                  aria-label="{lbl}: heat to, {spec["min"]}–{spec["max"]} °F" placeholder="{spec["min"]}–{spec["max"]} °F">
         </div>''')
+    # Every other setpoint -- the pump's speed, the salt cell's output -- is a
+    # number on its own, with no switch beside it. scenes.order_key runs it
+    # after the pump is on, so a speed is never set on a pump about to start.
+    for dev, spec in C.SETPOINTS.items():
+        if dev in C.HEATERS or spec.get("read_only"):
+            continue
+        lbl = esc(C.label_for(dev, cfg))
+        unit = esc(spec.get("unit", "°F"))
+        sw.append(f'''<div class="f f-sm scene-row" data-device="{esc(dev)}" data-kind="setpoint"
+             data-unit="{unit}" data-min="{spec["min"]}" data-max="{spec["max"]}">
+          <span>{lbl}</span>
+          <select aria-label="{lbl} in this scene">
+            <option value="">leave as it is</option><option value="set">set to…</option>
+          </select>
+          <input type="number" min="{spec["min"]}" max="{spec["max"]}" step="1" hidden
+                 aria-label="{lbl}: set to, {spec["min"]}–{spec["max"]}{unit}" placeholder="{spec["min"]}–{spec["max"]}{unit}">
+        </div>''')
     return "".join(sw)
 
 
@@ -57,7 +70,8 @@ def section(cfg=None):
   <p class="sub">Press several controls at once. A scene always runs in a safe
   order (the pump first, a heater last) and stops if any control is refused.
   &ldquo;Then switch off after&rdquo; leaves the filter pump to the panel's
-  program.</p>
+  program. <b>Stop</b> switches off everything the scene switched on, the
+  heaters first and the pump last.</p>
   <div class="scene-cards" id="scene-list"><p class="empty">Reading the scenes…</p></div>
   <p class="sub" id="scene-msg" role="status"></p>
   <div class="factions scene-new">
@@ -100,7 +114,18 @@ SCRIPT = r"""
   var offIn = document.getElementById('scene-off');
   var formMsg = document.getElementById('scene-form-msg');
   var preview = document.getElementById('scene-preview');
-  var PUMP = 'Filter_Pump', last = null, editingId = null, roleTries = 0;
+  var PUMP = 'Filter_Pump', last = null, editingId = null, outs = {}, offered = null;
+  /* After a press the panel's answer reaches the list a few seconds later
+     (the agent pushes a reading after each command), so look again then. */
+  function followPanel() { setTimeout(load, 5000); setTimeout(load, 20000); }
+  /* Drawn again when the first /api/health answer says who may act: one
+     listener, registered once, not a timer re-armed by every draw. */
+  var roleDrawn = false;
+  if (typeof onHealth === 'function') onHealth(function () {
+    if (roleDrawn) return;
+    roleDrawn = true;
+    if (last) draw(last);
+  });
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -117,7 +142,11 @@ SCRIPT = r"""
   function label(dev) { var r = rowFor(dev); return r ? r.querySelector('span').textContent : dev; }
   function stepWords(st) {
     var l = label(st.device);
-    if (st.action === 'setpoint') return l + ' to ' + st.value + '°F';
+    if (st.action === 'setpoint') {
+      var r = rowFor(st.device);
+      var u = r && r.dataset.unit != null ? r.dataset.unit : '°F';
+      return l + ' to ' + st.value + u;
+    }
     return l + (Number(st.value) ? ' on' : ' off');
   }
   function heats(sc) { return sc.steps.some(function (s) { return s.action === 'heat' && Number(s.value); }); }
@@ -136,22 +165,44 @@ SCRIPT = r"""
     if (sc.off_after_h)
       c.appendChild(el('p', 'sub scene-then', 'Then off after ' + sc.off_after_h + ' h: '
         + (sc.then_off || []).join(', ') + '. The filter pump stays with the panel’s program.'));
+    /* ONE BUTTON THAT FOLLOWS THE PANEL: Stop while the panel reports
+       everything the scene switches on as on, Run otherwise. `running` is
+       null when the panel has said nothing usable, and then both are offered
+       rather than a guess. A scene that only switches things off has nothing
+       to stop. */
+    var canStop = (sc.stop || []).length > 0;
+    var on = canStop && sc.running === true;
+    if (on) c.appendChild(el('p', 'sub scene-state ok', 'On now, by the panel’s last reading.'));
     var acts = el('div', 'factions');
-    var run = el('button', 'btn primary', 'Run');
-    run.type = 'button';
-    run.setAttribute('aria-label', 'Run the scene ' + sc.name);
+    var run = null, stop = null;
+    if (!on) {
+      run = el('button', 'btn primary', 'Run');
+      run.type = 'button';
+      run.setAttribute('aria-label', 'Run the scene ' + sc.name);
+    }
+    if (canStop && sc.running !== false) {
+      stop = el('button', on ? 'btn primary' : 'btn', 'Stop');
+      stop.type = 'button';
+      stop.setAttribute('aria-label', 'Stop the scene ' + sc.name + ': switch off ' + sc.stop.join(', '));
+    }
     var edit = el('button', 'btn', 'Edit');
     edit.type = 'button';
     edit.setAttribute('aria-label', 'Edit the scene ' + sc.name);
     var del = el('button', 'btn', 'Delete');
     del.type = 'button';
     del.setAttribute('aria-label', 'Delete the scene ' + sc.name);
-    [run, edit, del].forEach(function (b) { b.disabled = !may(); acts.appendChild(b); });
+    [run, stop, edit, del].forEach(function (b) { if (!b) return; b.disabled = !may(); acts.appendChild(b); });
     c.appendChild(acts);
-    var out = el('div', 'scene-out');
-    out.setAttribute('role', 'status');
+    /* Kept across redraws: the list is re-read to follow the panel, and the
+       outcome of the last press must not vanish with the old card. */
+    var out = outs[sc.id];
+    if (!out) {
+      out = outs[sc.id] = el('div', 'scene-out');
+      out.setAttribute('role', 'status');
+    }
     c.appendChild(out);
-    run.addEventListener('click', function () { runScene(sc, run, out); });
+    if (run) run.addEventListener('click', function () { runScene(sc, run, out); });
+    if (stop) stop.addEventListener('click', function () { stopScene(sc, stop, out); });
     edit.addEventListener('click', function () { openEditor(sc, sc.id); });
     del.addEventListener('click', function () {
       if (!confirm('Delete the scene ' + sc.name + '? A schedule that runs it will then do nothing.')) return;
@@ -195,6 +246,47 @@ SCRIPT = r"""
       out.appendChild(ul);
       if (window.reloadSchedules) window.reloadSchedules();
       if (window.reloadHistory) window.reloadHistory();
+      followPanel();
+    });
+  }
+
+  /* Stop: the server switches off what the scene switched on, heaters first
+     and the pump last, and holds the pump if a heater did not go off. */
+  function stopScene(sc, btn, out) {
+    if (!confirm('Stop ' + sc.name + '? This switches off: ' + sc.stop.join(', then ')
+                 + '.\n\nThe filter pump goes off too, if the scene started it; the panel’s'
+                 + ' program starts it again at its next time.')) return;
+    btn.disabled = true;
+    out.textContent = '';
+    out.appendChild(el('p', 'scene-progress', 'Stopping… each control is switched off in turn.'));
+    post('/api/control', {action: 'scene_stop', device: sc.id}).then(function (res) {
+      btn.disabled = !may();
+      out.textContent = '';
+      var j = res.j || {};
+      var ul = el('ul', 'scene-ran');
+      (j.ran || []).forEach(function (r) {
+        ul.appendChild(el('li', 'ok', '✓ ' + r.what + (r.pending ? ' — sent, waiting for the panel' : ' — accepted')));
+        if (window.markPending && r.device) window.markPending(r.device, 'off', false);
+      });
+      if (j.not_stopped && j.not_stopped.length) {
+        /* One line per reason: with no agent every off is refused for the
+           same one, and saying it three times buries the pump line. */
+        var groups = [], by = {};
+        j.not_stopped.forEach(function (n) {
+          if (!by[n.why]) { by[n.why] = []; groups.push(n.why); }
+          by[n.why].push(n.label);
+        });
+        groups.forEach(function (why) {
+          ul.appendChild(el('li', 'bad', '✗ Still on — ' + by[why].join(', ') + ': ' + why + '.'));
+        });
+      } else if (!res.ok || (j.result && j.result.ok === false)) {
+        var why = String(j.error || (j.result && j.result.error) || 'refused').replace(/\.+$/, '');
+        ul.appendChild(el('li', 'bad', '✗ ' + why.charAt(0).toUpperCase() + why.slice(1) + '.'));
+      }
+      out.appendChild(ul);
+      if (window.reloadSchedules) window.reloadSchedules();
+      if (window.reloadHistory) window.reloadHistory();
+      followPanel();
     });
   }
 
@@ -205,6 +297,11 @@ SCRIPT = r"""
       var dev = r.dataset.device, v = r.querySelector('select').value;
       if (v === '') return;
       if (r.dataset.kind === 'switch') { steps.push({action: 'set', device: dev, value: Number(v)}); return; }
+      if (r.dataset.kind === 'setpoint') {
+        var n = r.querySelector('input').value;
+        steps.push({action: 'setpoint', device: dev, value: n === '' ? null : Number(n)});
+        return;
+      }
       if (v === '0') { steps.push({action: 'heat', device: dev, value: 0}); return; }
       var t = r.querySelector('input').value;
       steps.push({action: 'setpoint', device: dev, value: t === '' ? null : Number(t)});
@@ -221,6 +318,9 @@ SCRIPT = r"""
   function showPreview() {
     ed.querySelectorAll('.scene-row[data-kind="heater"]').forEach(function (r) {
       r.querySelector('input').hidden = r.querySelector('select').value !== 'heat';
+    });
+    ed.querySelectorAll('.scene-row[data-kind="setpoint"]').forEach(function (r) {
+      r.querySelector('input').hidden = r.querySelector('select').value !== 'set';
     });
     var steps = stepsFromForm().sort(function (a, b) {
       var x = orderKey(a), y = orderKey(b); return x[0] - y[0] || x[1] - y[1];
@@ -244,7 +344,10 @@ SCRIPT = r"""
       var sel = r.querySelector('select');
       if (st.action === 'set') sel.value = String(st.value);
       else if (st.action === 'heat') { if (!Number(st.value)) sel.value = '0'; else sel.value = 'heat'; }
-      else if (st.action === 'setpoint') { sel.value = 'heat'; r.querySelector('input').value = st.value; }
+      else if (st.action === 'setpoint') {
+        sel.value = r.dataset.kind === 'setpoint' ? 'set' : 'heat';
+        r.querySelector('input').value = st.value;
+      }
     });
     formMsg.textContent = '';
     ed.hidden = false;
@@ -260,7 +363,7 @@ SCRIPT = r"""
     if (!nameIn.value.trim()) { formMsg.textContent = 'Give it a name.'; formMsg.className = 'fmsg bad'; nameIn.focus(); return; }
     if (!steps.length) { formMsg.textContent = 'Choose at least one control.'; formMsg.className = 'fmsg bad'; return; }
     if (steps.some(function (s) { return s.action === 'setpoint' && s.value == null; })) {
-      formMsg.textContent = 'Give each heater a temperature to heat to.'; formMsg.className = 'fmsg bad'; return;
+      formMsg.textContent = 'Give each heater a temperature, and each setting a value.'; formMsg.className = 'fmsg bad'; return;
     }
     var body = {name: nameIn.value.trim(), steps: steps, off_after_h: offIn.value ? Number(offIn.value) : null};
     if (editingId) body.id = editingId;
@@ -281,8 +384,6 @@ SCRIPT = r"""
 
   function draw(j) {
     last = j;
-    if (typeof API !== 'undefined' && !API && roleTries++ < 20)
-      setTimeout(function () { if (last) draw(last); }, 500);
     list.textContent = '';
     if (!j.scenes.length) list.appendChild(el('p', 'empty', 'No scenes yet. Start from one below, or make your own.'));
     j.scenes.forEach(function (sc) { list.appendChild(card(sc)); });
@@ -298,18 +399,26 @@ SCRIPT = r"""
     });
     document.getElementById('scene-new').disabled = !may();
     window.SCENES = j.scenes;
-    if (window.offerScenes) window.offerScenes(j.scenes);
+    /* Only when the scenes themselves changed: rebuilt on every re-read, the
+       schedule form would lose a scene somebody had just chosen in it. */
+    var key = JSON.stringify(j.scenes.map(function (sc) { return [sc.id, sc.name, sc.steps]; }));
+    if (window.offerScenes && key !== offered) { offered = key; window.offerScenes(j.scenes); }
   }
   function load() {
     return fetch('/api/scenes', {cache: 'no-store'})
       .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
       .then(draw)
       .catch(function (e) {
+        if (last && e !== 403) return;   /* a dropped re-read keeps what is shown */
         list.textContent = '';
         list.appendChild(el('p', 'empty', e === 403 ? 'You may not read the scenes.' : 'The scenes could not be read.'));
       });
   }
   window.reloadScenes = load;
   load();
+  /* Re-read every half minute while the tab is shown, so Run and Stop follow
+     a press made at the wall panel or on poolhound local. */
+  setInterval(function () { if (!document.hidden) load(); }, 30000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) load(); });
 })();
 """

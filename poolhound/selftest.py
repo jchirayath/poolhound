@@ -354,6 +354,9 @@ def t_access():
             "/api/panel-schedules": "view",
             "/api/settings": "admin", "/api/credential": "admin",
             "/api/credential/import": "admin", "/api/notify-test": "admin",
+            # Pausing email silences every household member's alerts, so it
+            # sits with the rest of the notification settings.
+            "/api/notify-pause": "admin",
             "/api/export": "admin"}
     check("no route has been added or dropped without a decision",
           sorted(access.NEEDS), sorted(WANT))
@@ -773,8 +776,12 @@ def t_canvas_colours_come_from_the_palette():
     import re
     from . import config, style
     print("\n  canvas — colours resolve from style.SERIES, not from copies")
-    src = open(os.path.join(config.root(), "poolhound", "render.py"),
-               encoding="utf-8").read()
+    # render.py AND the page template it loads: the page script, PAINT
+    # included, is poolhound/page/template.html now.
+    from . import render as _render
+    src = (open(os.path.join(config.root(), "poolhound", "render.py"),
+                encoding="utf-8").read() + "\n"
+           + open(_render.TEMPLATE_PATH, encoding="utf-8").read())
     lits = [(m.start(), m.group(0).strip("'")) for m in
             re.finditer(r"'#[0-9a-fA-F]{6}'", src)]
     # Everything inside the PAINT factory is a declared fallback; anything
@@ -830,32 +837,10 @@ def t_vault_isolation_is_total():
         u2, p2, src2 = vault.credentials_for("waterguru")
         check("credentials_for with no path finds nothing", src2, None)
         check("import_legacy moves nothing", vault.import_legacy(remove=False), [])
-        check("agent_token does not reach the keychain",
+        check("agent_token finds no token outside the isolated store",
               vault.agent_token(create=False), None)
-        # AND FOR THE RIGHT REASON. The line above passes on a Mac because the
-        # namespaced keychain item happens not to exist, and on Linux because
-        # there is no keychain at all -- neither of which is isolation, and a
-        # reviewer whose Mac DID hold the item would have been handed the
-        # household's live agent token by a test that had just printed "ok".
-        # The mechanism is the namespacing, so the namespacing is what gets
-        # asserted: an isolated install must not look under the bare names that
-        # an unrelocated install uses.
-        for bare in ("agent-token", "vault-key"):
-            check(f"the keychain account for {bare} is namespaced",
-                  vault._kc_account(bare) != bare, True)
-            check(f"and it still contains {bare} so it is recognisable",
-                  vault._kc_account(bare).startswith(bare + "@"), True)
-        # Two different vault directories are two different installs.
-        d2 = tempfile.mkdtemp()
-        os.environ["POOLHOUND_VAULT"] = d2
-        importlib.reload(vault)
-        other = vault._kc_account("agent-token")
-        os.environ["POOLHOUND_VAULT"] = d
-        importlib.reload(vault)
-        check("a different vault directory is a different keychain account",
-              other != vault._kc_account("agent-token"), True)
         # And create=False must ANSWER rather than raise. It raised on a host
-        # with no keychain and no Key Vault -- which the image build is -- so
+        # with no token file and no Key Vault -- which the image build is -- so
         # the gate failed on a machine where the correct answer was "no token".
         # server.py hid that behind `except Exception`, so the caller that has
         # no such wrapper, agent_token_fingerprint(), was the one that broke.
@@ -1220,7 +1205,7 @@ def t_setpoint_ranges_admit_the_panel():
         col = spec.get("value_column")
         vals = []
         for r in rows:
-            v = (r.get(col) or "").strip()
+            v = C.setpoint_value(dev, r)    # a stopped pump's 0 is not a setting
             try:
                 vals.append(float(v))
             except ValueError:
@@ -2068,6 +2053,19 @@ def t_a_future_timestamp_is_not_freshness():
     check("an ordinary gap is unchanged", render.ago(past), "4 hours ago")
     check("absent stays absent", render.ago(""), "")
     check("and is not future", render.is_future(""), False)
+
+    # The action cards' "tested ..." line: a date that does not go stale, and
+    # no invented midnight on a lab result stored as a bare date.
+    t = _dt.datetime(now.year, 3, 7, 8, 14)
+    check("a timed reading carries its time",
+          render.stamp(t.isoformat()), t.strftime("%a %-d %b %H:%M"))
+    check("a bare date gets no invented midnight",
+          render.stamp(f"{now.year}-03-07"), t.strftime("%a %-d %b"))
+    check("another year names the year",
+          render.stamp("2019-03-07"), "Thu 7 Mar 2019")
+    check("tested() pairs the date with the gap",
+          render.tested(past).endswith("(4 hours ago)"), True)
+    check("and absent stays absent", render.tested(""), "")
 
     # The part that actually disarmed the alarm: max() over every timestamp.
     stale = (now - _dt.timedelta(days=1)).astimezone().isoformat()

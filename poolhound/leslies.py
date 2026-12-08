@@ -44,6 +44,7 @@ WHAT COMES BACK
 """
 import argparse, csv, datetime as dt, html, http.cookiejar, json, os, re, sys
 import urllib.error, urllib.parse, urllib.request
+from .httpread import JSON_CAP, PAGE_CAP, read_capped
 
 from . import config
 from . import locking
@@ -116,7 +117,7 @@ def opener():
 
 def get(o, url):
     with o.open(urllib.request.Request(url), timeout=45) as r:
-        return r.read().decode("utf-8", "replace"), r.geturl()
+        return read_capped(r, PAGE_CAP, url).decode("utf-8", "replace"), r.geturl()
 
 def jq_param(data, prefix=None):
     """Reproduce jQuery's $.param(): a nested object becomes a[b][c]=v.
@@ -142,7 +143,7 @@ def xhr(o, url, data, referer=WT_HOME):
                  "Accept": "application/json, text/javascript, */*; q=0.01",
                  "Referer": referer, "Origin": BASE})
     with o.open(req, timeout=45) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+        return json.loads(read_capped(r, JSON_CAP, url).decode("utf-8", "replace"))
 
 def csrf(page):
     m = (re.search(r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)', page)
@@ -170,7 +171,7 @@ def post_form(o, url, fields, referer):
         headers={"Content-Type": "application/x-www-form-urlencoded",
                  "Referer": referer, "Origin": BASE})
     with o.open(req, timeout=45) as r:
-        return r.read().decode("utf-8", "replace"), r.geturl()
+        return read_capped(r, PAGE_CAP, url).decode("utf-8", "replace"), r.geturl()
 
 def fetch(o):
     """Walk the XHR chain and return (results HTML fragment, profile, sanitizer)."""
@@ -184,11 +185,15 @@ def fetch(o):
         sys.exit("no pool profile on the account")
     s = xhr(o, WT_SANI, {"poolProfile": prof, "count": 1})
     if not s.get("success"):
-        sys.exit(f"GetSanitizer refused: {s}")
+        # THE KEYS, NEVER THE BODY. This exit message lands in the cron log
+        # and in runs.csv (shown on the Collection tab and copied into every
+        # backup), and the vendor's JSON carries the pool profile it echoes.
+        sys.exit(f"GetSanitizer refused (success={s.get('success')!r}; "
+                 f"keys: {sorted(s)[:12]})")
     w = xhr(o, WT_TESTS, {"poolProfileName": s.get("poolProfileName"),
                           "poolSanitizer": s.get("poolSanitizer")})
     if not w.get("success") or not w.get("response"):
-        sys.exit(f"GetWaterTest returned no results: {list(w)}")
+        sys.exit(f"GetWaterTest returned no results (keys: {sorted(w)[:12]})")
     return w["response"], prof, s.get("poolSanitizer", "")
 
 # ---------------------------------------------------------------------- parsing

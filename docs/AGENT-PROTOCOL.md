@@ -200,7 +200,22 @@ second service will get wrong.
   means a timestamp in the future is dropped rather than believed, since
   `now - future` is negative and would read as "changed ages ago". Neither
   loading nor saving it may stop the agent: it is the pool's only sampler, and
-  trading that for a cooldown is the wrong way round.
+  trading that for a cooldown is the wrong way round. **And systemd deleted it
+  anyway** until 2026-11: `RuntimeDirectory=` without
+  `RuntimeDirectoryPreserve=restart` removes `/run/poolhound` on every stop, so
+  each restart, watchdog kill and deploy still wiped the file. The unit keeps it
+  now, and a check holds the line there — but only the Pi can prove it:
+  `guard.json` must still exist after `systemctl restart poolhound-agent`.
+- **An OFF is never held by a cooldown, and never refused for a clock.** The
+  cooldown stops a burner or motor being started and stopped in quick
+  succession; a heater lit by mistake that could not be switched off for five
+  minutes was the hazard, not the protection. So the Guard skips the cooldown
+  for any command `commands.is_off()` calls an off (the replay and rate checks
+  still apply), and `validate()` no longer refuses an off as "issued in the
+  future" — a Pi whose clock runs behind refused "everything off". Expiry still
+  applies to both. "Everything off" switches both heaters' own switches off
+  before anything else, puts every device it switched into its cooldown, and
+  cancels any scene or tick already under way on the Pi.
 - **Confirmation comes from a reading, never from an acknowledgement.** `ack`
   tells the page what the agent *did*. What the panel *is* comes from the next
   sample. A command is "pending" until a reading disagrees with the old state —
@@ -386,7 +401,7 @@ format is one line:
 ```
 
 The deadline is **mandatory**, which is the half of this that answers "no
-expiry". `vault.agent_token_previous()` refuses four things, each of which
+expiry". `vault.agent_token_previous()` refuses five things, each of which
 would otherwise be a second permanent credential wearing a rotation's clothes:
 
 | Refused | Because |
@@ -394,6 +409,7 @@ would otherwise be a second permanent credential wearing a rotation's clothes:
 | a slot with no deadline | that is two live tokens, not a rotation |
 | a deadline it cannot parse | "I cannot tell when this expires" must not arrive at the same answer as "this does not expire" |
 | a deadline that has passed | this is the expiry |
+| a deadline more than 14 days away (`vault.PREVIOUS_MAX_DAYS`) | `9999-12-31` parses; a window that long is a second permanent credential with a date on it |
 | a value identical to the current token | copying both ends is a no-op that reads as a finished rotation |
 
 The lookup is cached for 60 seconds, so a slot written by hand takes up to a
@@ -412,8 +428,11 @@ outage in it.
    `agent_token_rotating: "<deadline>"` and `agent_on_previous_token: true`.
    That second field is the point of the whole mechanism: it says the Pi has
    not moved yet.
-4. **Update the Pi.** Write the new token to `/etc/poolhound/agent.token`
-   (0600, root), then restart the agent — and remember the timer:
+4. **Update the Pi.** `sudo ./deploy/install-pi.sh --reconfigure` asks for
+   the new token, writes `/etc/poolhound/agent.token` 0600 and owned by
+   `poolhound` (the agent runs as that user, so a root-owned file is one it
+   cannot read), and restarts the agent. By hand, write the file with that
+   owner and mode, then restart the agent, and remember the timer:
    `systemctl restart poolhound-agent poolhound-agent-ensure.timer`.
 5. **Confirm it moved.** `agent_on_previous_token` goes back to `false` on the
    next push, and
@@ -423,6 +442,20 @@ outage in it.
 6. **Close the window.** Delete the second slot. `bootstrap-server.sh --check`
    warns on every run until you do, because the step people skip is this one
    and a rotation nobody finishes looks exactly like one that is done.
+
+**On the standalone stack** (`deploy/install.sh`) the token is the file
+`deploy/agent.token`, handed to the container as a compose secret, and the
+stack mounts no second slot. The short way has a gap of a minute or two, in
+which the Pi's samples are refused:
+
+1. On the server, generate a new token and restart poolhound:
+   `sudo rm deploy/agent.token && sudo ./deploy/install.sh`.
+2. On the Pi, run `sudo ./deploy/install-pi.sh --reconfigure` and paste the
+   new token.
+
+To rotate with no gap there, add a second compose secret whose target is
+`agent_token.previous`, holding the old token and its deadline in the format
+above, and remove it at step 6.
 
 **If step 4 goes wrong**, the Pi can be put back on the outgoing token and
 keeps working until the deadline. That is what the window is for, and it is why

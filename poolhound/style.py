@@ -295,7 +295,9 @@ a:focus-visible, summary:focus-visible, .dot:focus-visible {
 .gap-wide { color:var(--warn); font-weight:600; }
 .labgrid { display:grid; gap:16px 18px;
   grid-template-columns:repeat(auto-fit,minmax(258px,1fr)); }
-.lab-mini h4 { margin:0; font-size:12.5px; color:var(--ink); }
+/* h3, under Lab history's h2: it was an h4, which skipped a level for a
+   screen reader's heading list. */
+.lab-mini h3 { margin:0; font-size:12.5px; font-weight:600; color:var(--ink); }
 .lm-h { display:flex; align-items:center; gap:8px; margin-bottom:2px; }
 .labline { fill:none; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
 /* Each lab is told apart three ways at once — hue, dash and mark shape — so the
@@ -643,8 +645,22 @@ footer { color:var(--ink3); font-size:11.5px; border-top:1px solid var(--line);
 @media (min-width:641px) {
   .tabs { width:max-content; max-width:100%; }
 }
+.tabs { position:relative; }
+/* THE SCROLLER SAYS IT SCROLLS. Three of eleven tabs fit at 390px and the
+   strip gave no sign the rest existed: the fourth was clipped at a letter
+   boundary that read as the end of the menu. A shade appears on whichever edge
+   has more tabs behind it and goes when that edge is reached -- the `local`
+   layers travel with the content and cover the `scroll` shades at each end. */
 @media (max-width:640px) {
-  .tabs { flex-wrap:nowrap; overflow-x:auto; }
+  .tabs { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none;
+    overscroll-behavior-x:contain;
+    background:
+      linear-gradient(to right, var(--panel) 40%, transparent) left / 28px 100% no-repeat local,
+      linear-gradient(to left, var(--panel) 40%, transparent) right / 28px 100% no-repeat local,
+      radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--ink) 22%, transparent), transparent) left / 12px 100% no-repeat scroll,
+      radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--ink) 22%, transparent), transparent) right / 12px 100% no-repeat scroll,
+      var(--panel); }
+  .tabs::-webkit-scrollbar { display:none; }
   .tabsep { margin:0 4px; }
 }
 
@@ -920,6 +936,10 @@ input[type=file] { font:inherit; font-size:12.5px; color:var(--ink2); }
   color:var(--panel); }
 .ctl[data-state="off"] .ctl-heat-off { background:var(--nonebg); border-color:var(--line); }
 .a-src { font-size:11.5px; color:var(--ink3); margin:6px 0 0; }
+.a-go { margin:8px 0 0; }
+.a-go a { display:inline-flex; align-items:center; font-weight:600; color:var(--ink);
+  text-decoration:underline; text-decoration-color:var(--ink3); text-underline-offset:3px; }
+.a-go a:hover { text-decoration-color:var(--ink); }
 td.by { color:var(--ink3); font-size:12px; }
 /* ---- drill-down ---- */
 /* A row that opens something has to look like it does, and reach the keyboard.
@@ -1134,6 +1154,10 @@ button.whoami.warn { color:var(--warn); font-weight:600; }
   background:var(--panel); padding:7px 11px;
   border-bottom:1px solid var(--line); }
 .dtable table.raw th:hover { color:var(--ink); }
+/* The sort control is a real button inside the header cell, dressed as the
+   header text it replaces; the focus ring is the browser's own. */
+.th-sort { font:inherit; color:inherit; background:none; border:0; padding:0;
+  margin:0; cursor:pointer; text-align:inherit; }
 .dtable table.raw th[aria-sort="ascending"]::after  { content:" \2191"; opacity:.75; }
 .dtable table.raw th[aria-sort="descending"]::after { content:" \2193"; opacity:.75; }
 .dtable table.raw td { padding:6px 11px; white-space:nowrap;
@@ -1293,6 +1317,11 @@ input[type=password]:focus { outline:2px solid var(--pump); outline-offset:-1px;
 .n-row span { display:flex; flex-direction:column; gap:2px; }
 .n-row b { font-size:13.5px; font-weight:600; color:var(--ink); }
 .n-row i { font-style:normal; font-size:12.5px; color:var(--ink3); max-width:74ch; }
+/* The one row that is a number: the box where the others have a tick, its
+   title and reason beside it, so it reads as one more thing worth telling. */
+.n-hours { display:flex; gap:12px; }
+.n-hours .f { flex:0 0 4.75rem; margin:0; }
+.n-hours .f span { font-size:11px; }
 
 /* ---- the Collection tab's source cards, and the Poolhound info tab ----
    THESE CLASSES WERE USED BEFORE THEY EXISTED. The Collection tab shipped
@@ -1542,6 +1571,7 @@ input[type=password]:focus { outline:2px solid var(--pump); outline-offset:-1px;
   line-height:1.6; padding-left:14px; border-left:2px solid var(--line);
   max-width:var(--measure); }
 .tryish a { color:var(--ink); font-weight:600; }
+.tryish + .sub { margin-top:16px; }
 
 /* ---- source rows ---- */
 .srcrow { display:grid; grid-template-columns:1fr auto; gap:3px 14px;
@@ -1708,6 +1738,101 @@ figure.arch figcaption { margin-top:10px; font-size:11.5px; color:var(--ink3);
     --fig:28px; }
   .wrap { padding:20px 16px 56px; }
   h1 { font-size:23px; }
+  /* The signed-in build's one-line statement of what this is, at phone width.
+     It is four lines of bold there, above the tabs, on every tab, telling the
+     owner what they came in knowing; the public build keeps its hero. */
+  .hero.compact { display:none; }
+  /* A card of cards. Each circuit is already its own bordered card, and the
+     frame around the grid took 40px of a 343px column to draw a second
+     border round them. */
+  .card:has(> .ctlgrid) { border:0; background:none; padding:0;
+    box-shadow:none; }
+  /* A folded tab: each section a row with its heading and a chevron, the
+     rule between rows kept and the 34px chapter gap taken out, so eleven
+     headings fit on one screen. FOLD in the page script adds the classes,
+     only below this width. */
+  section.fold { margin-bottom:0; }
+  section.fold + section.fold { padding-top:4px; }
+  section.fold.folded { padding-bottom:4px; }
+  section.fold:not(.folded) { padding-bottom:20px; }
+  section.fold.folded > :not(h2) { display:none; }
+  section.fold > h2 { margin:0; }
+  .fold-btn { appearance:none; background:none; border:0; padding:6px 0;
+    margin:0; font:inherit; color:inherit; letter-spacing:inherit;
+    text-align:left; cursor:pointer; display:flex; align-items:center;
+    gap:10px; width:100%; min-height:48px; }
+  .fold-btn::after { content:""; flex:none; margin:0 6px 0 auto; width:8px;
+    height:8px; border:solid var(--ink3); border-width:0 2px 2px 0;
+    transform:translateY(-2px) rotate(45deg); transition:transform .15s; }
+  .fold-btn[aria-expanded="true"]::after {
+    transform:translateY(2px) rotate(-135deg); }
+  .fold-btn:focus-visible { outline:2px solid var(--pump); outline-offset:2px; }
+}
+/* ---- the small print, readable ----
+   Measured at 375px: fifty-six rules set text at 10-11.5px -- tile sources,
+   doses' provenance, cooldowns, captions, table headers, the pills -- which is
+   fine at arm's length on a monitor and squinting on a phone held at reading
+   distance. Below 640px the floor is 12.5px for anything read as a sentence and
+   12px for the uppercase labels, pills and headers, whose capitals and tracking
+   already make them read larger. Chart text inside an SVG is left alone: it
+   scales with its drawing. Each selector is spelled as it is above, so it wins
+   by coming later at the same specificity rather than by an !important. */
+@media (max-width:640px) {
+  .tt, .tn, .tsrc, .lastlbl.sm, .rel, .rsrc i, .dm, .dmeta, .raw td, footer,
+  #tip b, .d-fill, .a-src, .needs-signin, .ctl-why, .ctl-cool, .ctl-msg,
+  .ctl-after, #tab-help p.ref-cap, figure.wiring figcaption, .whoami,
+  button.whoami, .dt-count, .dt-more, .dt-note, .vt-cell u, .v-range,
+  .vt-reset, .vt-cost-note, .prog-label, .prog-ticks, .sr-s code,
+  figure.arch figcaption, .st-legend, .ask-ctx { font-size:12.5px; }
+  .pill, .st, .nowstrip .st, .st-legend .st, th, .raw th, .th2, .badge,
+  .f > span, .flbl, .preview .pl, .result .pl, .a-tag, .dl dt,
+  #tab-help .sub, .vp i, .vt-cell i, .vt-cost-rate label,
+  table.fit td[data-k]::before { font-size:12px; }
+  .ctl-cool { opacity:1; }
+}
+@media (max-width:640px) and (prefers-reduced-motion:reduce) {
+  .fold-btn::after { transition:none; }
+}
+
+/* ---- a finger, not a cursor ----
+   Measured at 375px: Refresh, the theme switch, the range buttons and every
+   "then off after" select were 27px tall and the Settings checkboxes 13px,
+   against the ~44px a fingertip covers. Keyed on the POINTER rather than the
+   width, so a narrow desktop window keeps the dense layout and a tablet in
+   landscape gets the larger targets. Table header sort buttons are exempt:
+   they sit in a row whose height is the table's, and the column is the
+   target.
+
+   SIXTEEN PIXELS IN A FIELD IS NOT A SIZE CHOICE. iOS Safari zooms the whole
+   page on focus into any input under 16px and does not zoom back, so logging
+   a dose on a phone left the page magnified and sideways-scrolled. */
+@media (pointer:coarse) {
+  .btn, .icon-btn, select, .subnav a, .rbtn, .sbtn, .dt-get,
+  input[type=text], input[type=number], input[type=datetime-local],
+  input[type=month], input[type=date], input[type=time], input[type=search],
+  input[type=email] { min-height:44px; }
+  .dt-get { display:inline-flex; align-items:center; }
+  .tabs button { min-height:44px; }
+  .a-go a { min-height:44px; }
+  /* THE REST OF WHAT A THUMB PRESSES. Measured at 390px with a touch
+     pointer: the dose Edit/Delete buttons were 27x21, sortable headers 19
+     tall, the Chemistry jump chips and the masthead's Source link 32,
+     disclosure summaries 21, table rows 33. bin/drive now asks for every
+     control under 44px on a coarse pointer and expects none. */
+  .skip, .srclink, .signin, .whoami, .toc a, .th-sort, button.x, th > a,
+  input[type=password], input[type=file], .check { min-height:44px; }
+  .toc a, .th-sort, button.x, th > a { display:inline-flex; align-items:center; }
+  .toc a, .th-sort, button.x, th > a { min-width:44px; justify-content:center; }
+  .check { align-items:center; }
+  .check input { margin-top:0; }
+  summary { padding-block:12px; }
+  .dtable table.raw td { padding-top:11.5px; padding-bottom:11.5px; }
+  .icon-btn { min-width:44px; justify-content:center; }
+  input[type=checkbox], input[type=radio] { width:22px; height:22px;
+    flex:none; }
+  input[type=text], input[type=number], input[type=datetime-local],
+  input[type=month], input[type=date], input[type=time], input[type=search],
+  input[type=email], select, textarea { font-size:16px; }
 }
 """
 

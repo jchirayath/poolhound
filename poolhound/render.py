@@ -27,8 +27,9 @@ COLOUR
   only with a non-colour fallback — hence the always-present legend, the direct
   hour labels, and the full table view at the bottom of the page.
 """
-import contextlib, csv, datetime as dt, html, json, math, os, re, sys
+import contextlib, csv, datetime as dt, html, json, math, os, re, sys, time
 from . import config, style, locking
+from . import csvcache as _csvcache
 from . import access as _access
 from . import schedule_ui as _schedule_ui
 from . import programs_ui as _programs_ui
@@ -109,7 +110,7 @@ C_PUMP, C_SPA, C_SHEER = style.SERIES["pump"], style.SERIES["spa"], style.SERIES
 CORRECTABLE = {"readings.csv": "readings", "lab.csv": "lab",
                "leslies.csv": "leslies", "manual.csv": "manual"}
 
-def rows(name):
+def rows(name, data=None):
     """Read a CSV, with any corrections already applied.
 
     Corrections used to be applied in build() instead, which was described as
@@ -119,16 +120,45 @@ def rows(name):
     on driving the public chemistry narrative and the alerts after Home had
     stopped showing it. Applying them HERE is what that sentence always meant;
     there is now no raw path left to take by accident.
+
+    PARSED ONCE PER PROCESS, NOT ONCE PER CALLER. csvcache keeps the raw rows
+    against the file's identity, and the corrected, de-duplicated result is
+    kept here against that identity plus corrections.csv's, so an append, a
+    rewrite or a new correction is read fresh and nothing else is re-parsed.
+    Each caller gets its own list of shared rows that refuse to be changed;
+    `dict(r)` is the mutable copy. See csvcache.py.
+
+    `data` names another data directory, for a caller -- the server -- that
+    holds a config of its own rather than this module's DATA.
     """
-    p = os.path.join(DATA, name)
-    if not os.path.exists(p): return []
-    with open(p, newline="") as f:
-        out = [r for r in csv.DictReader(f)]
+    return list(_rows_tuple(name, data))
+
+def _rows_tuple(name, data=None):
+    """rows(), as the shared tuple itself. A new parse is a new tuple, so its
+    identity is a version number for anything derived from it -- newest_in()."""
+    p = os.path.join(DATA if data is None else data, name)
     src = CORRECTABLE.get(name)
+    if not src and name not in DEDUP_ON:
+        return _csvcache.read(p) or ()
+    ident = _csvcache.identity(p)
+    if ident is None:
+        return ()
+    from . import corrections as CORR
+    key = (ident, _csvcache.identity(CORR.path()) if src else None)
+    hit = _ROWS_CACHE.get(p)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    out = list(_csvcache.read(p) or ())
     if src:
-        from . import corrections as CORR
-        out = CORR.apply(out, src)
-    return _dedup_measurements(out, name)
+        F = _csvcache.FrozenRow
+        out = [r if type(r) is F else F(r) for r in CORR.apply(out, src)]
+    out = tuple(_dedup_measurements(out, name))
+    _ROWS_CACHE[p] = (key, out)
+    return out
+
+# {path: (identity key, tuple of FrozenRow)} for the files rows() corrects or
+# de-duplicates. The rest are served straight from csvcache.
+_ROWS_CACHE = {}
 
 
 # One measurement recorded twice is still one measurement.
@@ -195,6 +225,30 @@ def newest(rs, field="measured"):
     if not good:
         return rs[-1]
     return max(good, key=lambda d: (d[0], d[1]))[2]
+
+# {(path, field): (row count, first row, last row, the newest row)}
+_NEWEST = {}
+
+def newest_in(name, field="measured", data=None):
+    """newest(rows(name), field), worked out once per version of the file.
+
+    /api/health asks this of samples.csv on every poll -- twice -- and the
+    answer only changes when a sample lands. rows() hands out the same row
+    objects until the file changes, and an append adds a new last row, so
+    the remembered answer is keyed on the length and on the first and last
+    row OBJECTS. A re-parse makes new objects, so it cannot outlive the file
+    it describes; it goes through rows() so it reads what every reader reads.
+    """
+    rs = rows(name) if data is None else rows(name, data)
+    if not rs:
+        return newest(rs, field)
+    k = (os.path.join(DATA if data is None else data, name), field)
+    hit = _NEWEST.get(k)
+    if hit is not None and hit[0] == len(rs) and hit[1] is rs[0] and hit[2] is rs[-1]:
+        return hit[3]
+    got = newest(rs, field)
+    _NEWEST[k] = (len(rs), rs[0], rs[-1], got)
+    return got
 
 def current_ta(default=90.0):
     """The newest alkalinity either lab reports, reconciled the usual way.
@@ -316,14 +370,49 @@ def num(v):
         return None
     # commands.py owns the sentinel; <= because the panel has answered -1000
     # and worse on a cold bus, and none of those is a reading either.
-    from . import commands as _c
-    return None if f <= _c.NO_READING else f
+    return None if f <= _NO_READING else f
+
+# Bound once: num() runs about a million times a render, and an import
+# statement inside it was a fifth of its cost. commands.py imports nothing of
+# ours, so this cannot be circular.
+from .commands import NO_READING as _NO_READING
+
+# {timestamp string: parsed}. See when().
+_WHEN_MEMO = {}
+_WHEN_TZ = None
+_WHEN_MEMO_MAX = 2_000_000
 
 def when(v):
     """Parse either flavour we store: local-with-offset from our own writers,
     UTC 'Z' from the WaterGuru payload. Returned naive-local so every timestamp
-    on the page sits on the same clock the pool actually runs on."""
+    on the page sits on the same clock the pool actually runs on.
+
+    EACH DISTINCT STRING IS PARSED ONCE. A render asked this about eighty times
+    per sample row -- 2.3 million calls for a year of samples, a third of the
+    whole render, nearly all of it in astimezone(). The answer depends on the
+    string and on the process's timezone and nothing else, so it is memoised on
+    the string and the memo is dropped whenever the zone changes: time.tzset()
+    rebinds time.tzname, which is what selftest.in_deploy_tz() calls. A
+    datetime is immutable, so handing the same one to every caller is safe.
+    """
+    global _WHEN_TZ
     if not v: return None
+    if time.tzname is not _WHEN_TZ:
+        _WHEN_MEMO.clear()
+        _WHEN_TZ = time.tzname
+    try:
+        return _WHEN_MEMO[v]
+    except KeyError:
+        pass
+    except TypeError:
+        return _when_parse(v)
+    t = _when_parse(v)
+    if len(_WHEN_MEMO) >= _WHEN_MEMO_MAX:
+        _WHEN_MEMO.clear()
+    _WHEN_MEMO[v] = t
+    return t
+
+def _when_parse(v):
     try:
         t = dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
     except ValueError:
@@ -486,6 +575,30 @@ def ago(iso):
     days = secs / 86400
     return "1 day ago" if days < 2 else f"{days:.0f} days ago"
 
+def stamp(iso):
+    """When a reading was taken, as a date a reader can check against a test
+    strip or a receipt: "Tue 10 Nov 08:14".
+
+    ago() alone goes stale on a page built once and read for hours -- "3 hours
+    ago" is true at render time and wrong by lunch. The date does not move.
+
+    A DATE WITHOUT A TIME STAYS WITHOUT ONE. Leslie's results are stored as a
+    bare date, which when() reads as midnight; printing "00:00" would invent a
+    time nobody measured. The year is added only when it is not this one.
+    """
+    d = when(iso)
+    if not d: return ""
+    fmt = "%a %-d %b" + ("" if d.year == dt.datetime.now().year else " %Y")
+    if "T" in iso or " " in iso.strip():
+        fmt += " %H:%M"
+    return d.strftime(fmt)
+
+def tested(iso):
+    """stamp() and ago() together, for the action cards' `src`:
+    "tested Tue 10 Nov 08:14 (3 hours ago)"."""
+    s = stamp(iso)
+    return f"tested {s} ({ago(iso)})" if s else ""
+
 # EVERY MEASURE, not only the ones a lab chart draws. The three the pod reads
 # daily were absent, so anything that looked a name up for them got the column
 # key back -- "free_cl" where the rest of the page says "Free chlorine". The
@@ -517,6 +630,37 @@ STALE_AFTER = {"sample": dt.timedelta(hours=2),
                "waterguru": dt.timedelta(hours=36),
                "leslies": dt.timedelta(days=75),
                "weather": dt.timedelta(days=4)}
+
+# WaterGuru reports GREEN / YELLOW / RED. Printing that verbatim put a
+# COLOUR NAME where a status word belongs: a badge reading "yellow" in amber
+# says the same thing twice and means neither. Worse, it is the one element on
+# the page that is genuinely colour-alone — the word adds no information a
+# colourblind reader could use.
+OVERALL_WORD = {"green": "all good", "ok": "all good", "yellow": "needs attention",
+                "red": "act now", "unknown": "no reading"}
+
+
+def verdict_pill(latest, now=None):
+    """The masthead's verdict: (class, word, title) from the newest pod test.
+
+    IT IS THE POD'S WORD, SO IT SAYS SO, AND IT EXPIRES. The pill said "all
+    good" with no source, the source lived in a title= that no phone shows,
+    and a verdict from a pod that stopped reporting a week ago went on saying
+    "all good" in green. Past the WaterGuru staleness threshold the pill gives
+    the reading's age, in grey, instead of its verdict.
+    """
+    status = (latest.get("status") or "").lower()
+    if not status:
+        return "unknown", OVERALL_WORD["unknown"], "No WaterGuru reading yet"
+    measured = when(latest.get("measured")) if latest.get("measured") else None
+    if measured is None or (now or dt.datetime.now()) - measured > STALE_AFTER["waterguru"]:
+        age = ago(latest.get("measured")) if measured else "of unknown age"
+        return ("unknown", f"pod reading {age}",
+                f"WaterGuru's last verdict was {status.upper()}, "
+                "too long ago to stand as current")
+    return (status, f"pod: {OVERALL_WORD.get(status, status)}",
+            f"WaterGuru's own verdict on its last test: {status.upper()}")
+
 
 # Which collectors need a credential before they can run at all, and the vault
 # service each one asks for. The Pi's agent needs none — it is pushed to, not
@@ -551,10 +695,9 @@ def _source_configured(key):
 
 
 def collector_health(samples, readings, leslies, weather=None):
-    # Is this the deployed host or a workstation? The same test panels.py uses
-    # to disable the controller address on Settings.
-    from . import vault as _v
-    _KV = bool(_v.keyvault_name())
+    # The fix texts are the same on every install: a standalone server keeps
+    # its logins in the store the Settings form writes, as the Azure one keeps
+    # them in Key Vault, so "~/.waterguru" was right on neither.
     # WEATHER IS JUDGED ONLY WHEN IT IS SET UP, and only ever as information.
     # It is optional context for a fit, not a reading anything acts on, so an
     # install without coordinates hears nothing about it here (the Collection
@@ -582,13 +725,17 @@ def collector_health(samples, readings, leslies, weather=None):
          # So the one screen whose job is to say what to do sent the owner to a
          # field the same product calls inert, and to a file path that is
          # neither in use nor settable anywhere in the UI.
-         ("Check the Pi agent is connected — see Pool control."
-          if _KV else "Check the Pi is up and the address on Settings is right.")),
+         #
+         # And a fresh install has no agent at all: the old fallback sent its
+         # owner to "the address on Settings", a field that no longer exists
+         # since the server stopped polling the panel itself.
+         "Check the Pi's agent is installed and connected: on the Pi, "
+         "sudo ./deploy/install-pi.sh installs it with this server's agent "
+         "token, and journalctl -u poolhound-agent says why it is not "
+         "reaching this server."),
         ("waterguru", readings, "measured", "WaterGuru pod",
-         ("Check the pod has battery and signal, and that the WaterGuru login "
-          "on Settings is current."
-          if _KV else
-          "Check the pod has battery and signal, and that ~/.waterguru is valid.")),
+         "Check the pod has battery and signal, and that the WaterGuru login "
+         "under Settings, Logins is current."),
         ("leslies",   leslies,  "measured", "Leslie's lab",
          "Nothing is broken — this only updates when a sample is taken in."),
     ) + ((("weather", weather, "date", "Weather",
@@ -830,9 +977,13 @@ def _water_temps(samples, col):
     from . import commands as _c
     out = []
     for s in samples:
-        r = _c.drop_stale_flow_readings(dict(s))
-        t, d = num(r.get(col)), when(r.get("ts"))
-        if t is not None and d is not None:
+        # flow_reading() is drop_stale_flow_readings() asked about one cell, so
+        # the shared row is neither copied nor changed.
+        t = num(_c.flow_reading(s, col))
+        if t is None:
+            continue
+        d = when(s.get("ts"))
+        if d is not None:
             out.append((d, t))
     return out
 
@@ -925,14 +1076,18 @@ def saturation(LAB, DAILY, samples, reported=(), shares=None, now=None):
                                    ins["cya"]["value"] if ins["cya"] else None, tds)
 
     horizon = now + CLOCK_SKEW
-    temps = sorted(p for p in _water_temps(samples, "pool_temp") if p[0] <= horizon)
+    # max() and a filtered min() rather than a sort of the whole history: the
+    # newest reading and the coldest of the last month are all this reads, and
+    # sorting five years of samples to take the last element was most of the
+    # index's cost. Ties resolve exactly as the sort's last element did.
+    temps = [p for p in _water_temps(samples, "pool_temp") if p[0] <= horizon]
     last_sample = newest([s for s in samples
                           if when(s.get("ts")) and when(s.get("ts")) <= horizon], "ts")
     pump_off = str((last_sample or {}).get("pump", "")).strip() == "0"
 
     cur = None
     if temps:
-        d, t = temps[-1]
+        d, t = max(temps)
         cur = {"temp_f": t, "at": d.isoformat(timespec="minutes"),
                "age": ago(d.isoformat()), "pump_off_now": pump_off, "result": at(t)}
 
@@ -947,13 +1102,12 @@ def saturation(LAB, DAILY, samples, reported=(), shares=None, now=None):
     spa = None
     if shares is not False:
         sets = [(when(s.get("ts")), num(s.get("spa_set"))) for s in samples]
-        sets = sorted((d, v) for d, v in sets if d and v is not None and d <= horizon)
-        meas = sorted(p for p in _water_temps(samples, "spa_temp") if p[0] <= horizon)
+        sets = [(d, v) for d, v in sets if d and v is not None and d <= horizon]
         if sets:
-            d, t = sets[-1]
+            d, t = max(sets)
             spa = {"temp_f": t, "kind": "setpoint"}
-        elif meas:
-            d, t = meas[-1]
+        elif meas := [p for p in _water_temps(samples, "spa_temp") if p[0] <= horizon]:
+            d, t = max(meas)
             spa = {"temp_f": t, "kind": "measured"}
         if spa:
             spa.update({"at": d.isoformat(timespec="minutes"), "age": ago(d.isoformat()),
@@ -988,7 +1142,8 @@ def saturation_sources(sat):
     for k in ("ph", "ch", "ta", "cya", "tds"):
         e = sat["inputs"].get(k)
         if e:
-            bits.append(f"{SAT_NAMES[k]} {e['source']} {e['age']}".strip())
+            bits.append(f"{SAT_NAMES[k]} {e['source']} "
+                        f"{tested(e.get('measured')) or e['age']}".strip())
     if sat.get("now"):
         bits.append(f"water {sat['now']['temp_f']:.0f}°F, panel {sat['now']['age']}".strip())
     return " · ".join(bits)
@@ -1042,13 +1197,19 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
     from . import chemicals as CH
     out = []
 
+    def liquid(floz):
+        """A liquid dose in both units the jug and the measuring cup carry:
+        "48 fl oz (0.38 gal)". Quarts were dropped -- nothing on a muriatic
+        acid or bleach label is marked in them."""
+        return f"{floz:.0f} fl oz ({floz/128:.2f} gal)"
+
     def dose(chem, target_effect, key):
         """How much of `chem` produces `target_effect` on `key`, in whole units
         someone can actually pour.
 
         Through chemicals.amount_for, and WITH the measured alkalinity. These
         cards carry the most prominent dose figure in the product — "Bring pH
-        down: 1.5 qt" is what somebody acts on — and they were computing it at
+        down: 48 fl oz (0.38 gal)" is what somebody acts on — and they were computing it at
         the 90 default like the copy in chemistry.py was.
         """
         # No volume, no dose. Every figure here multiplies through `gallons`,
@@ -1064,12 +1225,11 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
         if base is None:
             return None
         if c["phase"] == "liquid":
-            return f"{base/128:.2f} gal" if base >= 128 else (
-                   f"{base/32:.1f} qt" if base >= 32 else f"{base:.0f} fl oz")
+            return liquid(base)
         return f"{base:.1f} lb" if base >= 1 else f"{base*16:.0f} oz"
 
     def dose_line(chem, target_effect, key, of):
-        """The whole "1.4 qt of 31.45% muriatic acid" line, or nothing at all.
+        """The whole "45 fl oz (0.35 gal) of 31.45% muriatic acid" line, or nothing at all.
 
         Every call site used to interpolate dose() into an f-string, so a dose
         that could not be computed rendered as the literal text "None of 77%
@@ -1108,7 +1268,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
         for k in keys:
             e = LAB.get(k) or {}
             if e.get("measured"):
-                age = ago(e["measured"])          # ago() takes the ISO string
+                age = tested(e["measured"])       # tested() takes the ISO string
                 bits.append(f"{e.get('source', 'lab')} {age}".strip())
         return " · ".join(dict.fromkeys(bits))
 
@@ -1121,7 +1281,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
         e = (DAILY.get("free_cl") or DAILY.get("ph") or {})
         raw = e.get("measured") or latest.get("measured") or latest.get("fetched") or ""
         src = e.get("source") or "WaterGuru pod"
-        age = ago(raw)
+        age = tested(raw)
         bits = [f"{src} {age}".strip()] if age else []
         extra = prov(*also)
         if extra:
@@ -1206,8 +1366,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
         if floz is None:
             amt = ""
         else:
-            floz = abs(floz)
-            amt = f"{floz/32:.1f} qt" if floz >= 32 else f"{floz:.0f} fl oz"
+            amt = liquid(abs(floz))
         # WHERE THE ACID LANDS THE INDEX. Lowering pH lowers the saturation
         # index one-for-one, and on a pool whose calcium is only just holding
         # it up the dose this card prescribes is the one that tips the water
@@ -1436,7 +1595,8 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             out.append(dict(pri="fix", title=f"{h['label']} {h['text']}",
                 detail="Stale data looks exactly like current data on a dashboard, so this "
                        "is worth fixing before reading anything above as today's pool.",
-                dose="", note="" if public else h["fix"]))
+                dose="", note="" if public else h["fix"],
+                go=("collection", "See it on Collection")))
 
     if gallons is None:
         out.insert(0, dict(pri="fix", title="Nobody has said how big this pool is",
@@ -1444,10 +1604,10 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
                    "report what the water is doing but cannot say how much of anything to "
                    "add. This is the one number no sensor can supply.",
             dose="", src="",
-            note=("Work it out on the Pool Volume Calculator tab."
+            note=("Work it out on the Volume tab."
                   if public else
-                  "Set it in Settings, or work it out on the Pool Volume "
-                  "Calculator tab.")))
+                  "Set it in Settings, or work it out on the Volume tab."),
+            go=("volume", "Work it out on Volume")))
 
     if not chems:
         out.append(dict(pri="watch", title="No chemical additions logged yet",
@@ -1455,8 +1615,26 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
                    "missing is noise it has to absorb. This is the one input no sensor "
                    "can supply.",
             dose="", note=("" if public else
-                           "Log one on the Chemicals tab, or with bin/chem.")))
+                           "Log one on the Chemicals tab, or with bin/chem."),
+            go=("chemicals", "Log a dose")))
     return out
+
+def action_link(a):
+    """Where to act on one of Home's items, as a link to the tab that does it.
+
+    The list said what to do and left the reader to find where: "log it on
+    the Chemicals tab" in grey, with nothing to press. An item names its tab
+    in `go`; one that pours something goes to Chemicals, where the dose is
+    logged once it is in. An item with nowhere to go gets no link.
+    """
+    go = a.get("go") or (("chemicals", "Log the dose once it is in")
+                         if a.get("dose") else None)
+    if not go or go[0] not in TAB_ORDER:
+        return ""
+    tab, text = go
+    return (f'<p class="a-go"><a href="#{tab}" data-tab-link="{tab}">'
+            f'{html.escape(text)} &rarr;</a></p>')
+
 
 def stock_actions(summary):
     """Home's items for a shelf running low, LAST and as "keep an eye on".
@@ -1473,7 +1651,8 @@ def stock_actions(summary):
         out.append(dict(pri=_stock.HOME_PRI, title=title, detail=html.escape(detail),
                         dose="", src="",
                         note=("Record what you buy, or a count of what is on "
-                              "the shelf, on the Chemicals tab.")))
+                              "the shelf, on the Chemicals tab."),
+                        go=("chemicals", "Open Chemicals")))
     return out
 
 
@@ -1589,8 +1768,8 @@ def sample_spans(samples):
     them rest on. A sample stands for the quarter-hour after it, capped at
     SEG_MAX, so an outage is a gap and not hours of fictional pumping.
     """
-    S = sorted([(when(s.get("ts")), s) for s in samples if when(s.get("ts"))],
-               key=lambda p: p[0])
+    S = [(when(s.get("ts")), s) for s in samples]
+    S = sorted([p for p in S if p[0]], key=lambda p: p[0])
     for i, (t, s) in enumerate(S):
         nxt = S[i + 1][0] if i + 1 < len(S) else None
         span = min(nxt - t, SEG_MAX) if nxt else SEG_MAX
@@ -2174,7 +2353,7 @@ def lab_chart(measure, points, band, fmt="{:.0f}"):
     # As in line_chart: the raw measured string, so a point can find its row.
     keys = {when(p["d"]): str(p["d"]) for p in points if when(p["d"])}
     if not pts:
-        return (f'<div class="lab-mini"><h4>{html.escape(MEASURE_NAMES.get(measure, measure))}</h4>'
+        return (f'<div class="lab-mini"><h3>{html.escape(MEASURE_NAMES.get(measure, measure))}</h3>'
                 f'<p class="empty">no readings</p></div>')
     pts.sort()
 
@@ -2196,7 +2375,7 @@ def lab_chart(measure, points, band, fmt="{:.0f}"):
     def Y(v): return T + (hi - v) / max(hi - lo, 1e-9) * (H - T - B)
 
     # The six lab-history panels announced as bare number strings — "5496" then
-    # every dated tooltip — which never said WHICH measure they were. The <h4>
+    # every dated tooltip — which never said WHICH measure they were. The <h3>
     # beside each one carries the name; nothing tied it to the picture. It is
     # repeated into the title here rather than pointed at with aria-labelledby,
     # because the heading is a sibling of the svg and outside it, and a name
@@ -2283,7 +2462,7 @@ def lab_chart(measure, points, band, fmt="{:.0f}"):
         st, arrow = verdict(pts[-1][1], band)
         pill = f'<span class="pill p-{st}">{arrow} {st}</span>'
     return (f'<div class="lab-mini"><div class="lm-h">'
-            f'<h4>{html.escape(MEASURE_NAMES.get(measure, measure))}</h4>{pill}</div>'
+            f'<h3>{html.escape(MEASURE_NAMES.get(measure, measure))}</h3>{pill}</div>'
             + "".join(o) + '</div>')
 
 LANES = [("pump", C_PUMP, "Pump"), ("spa", C_SPA, "Spa"), ("sheer", C_SHEER, "Sheer descent")]
@@ -2474,10 +2653,26 @@ def _signout_url():
     return f"https://{proxy}/oauth2/sign_out?rd={back}"
 
 
-def _signout_domain():
-    """What to CALL the set of sites a sign-out covers, for the notice."""
-    host = _site("host")
-    return ".".join(host.split(".")[-2:]) if host.count(".") >= 1 else host
+def _signout_domain(host=None):
+    """What to CALL the set of sites a sign-out covers, for the notice.
+
+    CONSERVATIVELY. This was the last two labels, which for a host under a
+    two-part public suffix is the suffix itself -- a pool under a British
+    commercial domain was "the other" sites of the whole suffix, a claim about
+    half a country. Without a copy of
+    the public suffix list the honest move is to claim less: drop only the
+    leftmost label, and not even that when what remains looks like a suffix
+    (a two-letter country code under a label of three letters or fewer, the
+    shape of the British, Australian and New Zealand commercial suffixes). An
+    address is named as itself.
+    """
+    host = (_site("host") if host is None else host).strip().strip(".").lower()
+    labels = [p for p in host.split(".") if p]
+    if len(labels) <= 2 or all(p.isdigit() for p in labels) or ":" in host:
+        return host
+    rest = labels[1:]
+    looks_like_suffix = (len(rest) == 2 and len(rest[1]) == 2 and len(rest[0]) <= 3)
+    return host if looks_like_suffix else ".".join(rest)
 
 
 def _collection_badge():
@@ -2637,6 +2832,9 @@ def check_svg_styles(page):
 CARDS_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                          "docs", "screenshots", "cards")
 CARDS_DIR = "screenshots"          # under the site directory, and in the markup
+# WebP at quality 85: 286 KB for the eight cards against 507 KB as PNG, on the
+# one page every anonymous visitor loads. bin/screenshots writes them in it.
+CARD_EXT = ".webp"
 
 
 def copy_cards():
@@ -2658,7 +2856,7 @@ def copy_cards():
         dest = os.path.join(SITE, CARDS_DIR)
         os.makedirs(dest, exist_ok=True)
         for name in sorted(os.listdir(CARDS_SRC)):
-            if not name.endswith(".png"):
+            if not name.endswith(CARD_EXT):
                 continue
             src, dst = os.path.join(CARDS_SRC, name), os.path.join(dest, name)
             if (os.path.exists(dst)
@@ -2667,6 +2865,12 @@ def copy_cards():
                 continue
             shutil.copy2(src, dst)
             n += 1
+        # The PNG a card used to be, where its WebP now stands. Nothing links
+        # it any more; left, it is a second copy of the picture on the share.
+        for name in os.listdir(dest):
+            stem, ext = os.path.splitext(name)
+            if ext == ".png" and os.path.exists(os.path.join(CARDS_SRC, stem + CARD_EXT)):
+                os.remove(os.path.join(dest, name))
     except OSError:
         return n
     return n
@@ -2796,7 +3000,7 @@ def declared_tabs(html):
     return out
 
 
-def check_page(page):
+def check_page(page, whole_page=False):
     """Refuse to write a page whose scripts or embedded data are broken.
 
     Both halves of this have already failed in practice. An apostrophe in "the
@@ -2866,6 +3070,18 @@ def check_page(page):
             f"script tag(s) loading external source were not syntax checked: "
             f"{unchecked}. This page ships its own JavaScript; a src= here is "
             f"either a mistake or a dependency nothing validates.")
+    # ONE EXECUTABLE INLINE SCRIPT PER BUILD. headers.csp_for_text() hashes
+    # what it finds in the served file, so a second executable block would be
+    # allowed by the policy simply by being there. The served side refuses to
+    # hash more than one; this is the side that stops such a page being
+    # written. A fragment (the selftest's) may carry none; a build may not.
+    if len(scripts) > 1 or (whole_page and len(scripts) != 1):
+        raise ValueError(
+            f"the page carries {len(scripts)} executable inline <script> "
+            f"element(s); each build must carry exactly one, because the "
+            f"page's security policy allows whatever inline script it hashes. "
+            f"Move the code into the one script, or make a data block "
+            f"type=\"application/json\".")
 
     try:
         import shutil, subprocess, tempfile
@@ -3045,9 +3261,16 @@ def data_table(name, data, cols, note="", show=DEFAULT_SHOW, cap=MAX_RENDER,
         # reach control fills this table from /api/rows, whose rows are keyed
         # by name, and reading the visible header text instead would break the
         # moment a column is renamed for display.
-        f'<th tabindex="0" role="columnheader button" data-col="{i}" '
-        f'data-field="{html.escape(c)}" '
-        f'title="Sort by {html.escape(c)}">{html.escape(c)}</th>'
+        #
+        # A REAL BUTTON INSIDE THE HEADER CELL. The cell was itself
+        # `role="columnheader button"` with tabindex=0 -- two roles on one
+        # element, of which assistive technology honours one, so the header
+        # was announced either as a header that could not be pressed or as a
+        # button that headed nothing. aria-sort stays on the <th>, where the
+        # column semantics are; the button is what takes focus and Enter.
+        f'<th scope="col" data-col="{i}" data-field="{html.escape(c)}">'
+        f'<button type="button" class="th-sort" '
+        f'title="Sort by {html.escape(c)}">{html.escape(c)}</button></th>'
         for i, c in enumerate(cols))
 
     body = []
@@ -3362,6 +3585,22 @@ HOUSEHOLD_LSI_MARK = r'data-lsi="household"'
 # what says so if either stops being true.
 HOUSEHOLD_FIT_MARK = r'data-fit="household"'
 
+def build_all():
+    """BOTH builds, public first: [(public, path, bytes), ...].
+
+    The one spelling of "render the site". bin/render, the collectors, the
+    server's render thread and its first start each wrote this loop, and the
+    collectors wrote half of it -- `render.build()` alone, which rebuilt
+    admin.html and left the public page at whatever cron last drew. Public
+    first, because a failure in the authenticated build then leaves a fresh
+    public page beside a stale private one, which --check compares for.
+    """
+    out = []
+    for public in (True, False):
+        p, s = build(public=public)
+        out.append((public, p, s))
+    return out
+
 def build(public=False, out_name=None):
     """Render the page, one render at a time. See _build() for what it renders.
 
@@ -3402,6 +3641,12 @@ def _build(public=False, out_name=None):
     # offer a control that calls a route the public page may not call.
     global _PUBLIC
     _PUBLIC = public
+    # Chart ids count from one in every page. The counter is process-wide and
+    # was never reset, so admin.html's ids depended on how many charts the
+    # public build had drawn before it in the same process -- and in the
+    # serving process, on every render since it started. They only have to be
+    # unique within one page.
+    _SVG_SEQ[0] = 0
 
     # Pick up a configuration that changed since this process started. The server
     # renders in-process straight after writing config.toml, so without this the
@@ -3478,19 +3723,18 @@ def _build(public=False, out_name=None):
         lab_chart(m, HIST[m], TG.get(m), "{:.2f}" if m in ("copper", "iron", "saturation_index") else "{:.0f}")
         for m in ("ta", "ch", "cya", "salt", "phosphates", "copper")
         if HIST.get(m))
-    days     = by_day(samples, chems, readings)
+    # HOME IS NOT IN THE PUBLIC FILE, SO IT IS NOT COMPUTED FOR IT. The day
+    # strip, the trend charts, the right-now strip, the power card and the
+    # data tables all live in #tab-home, which the public build cuts whole --
+    # and by_day() over the whole history was a third of a public render, spent
+    # on a panel nobody would receive. The same `"" if public` guards the
+    # charts, the tables, the power card and the right-now strip below, and
+    # checks_review_perf holds that a public render calls none of them.
+    days     = [] if public else by_day(samples, chems, readings)
 
     fc_state, _ = verdict((DAILY.get("free_cl") or {}).get("value"), TG["free_cl"])
     ph_state, _ = verdict((DAILY.get("ph") or {}).get("value"), TG["ph"])
-    overall = (latest.get("status") or "unknown").lower()
-    # WaterGuru reports GREEN / YELLOW / RED. Printing that verbatim put a
-    # COLOUR NAME where a status word belongs: a badge reading "yellow" in
-    # amber says the same thing twice and means neither. Worse, it is the one
-    # element on the page that is genuinely colour-alone — the word adds no
-    # information a colourblind reader could use.
-    OVERALL_WORD = {"green": "all good", "yellow": "needs attention",
-                    "red": "act now", "unknown": "no reading"}
-    overall_word = OVERALL_WORD.get(overall, overall)
+    overall, overall_word, overall_title = verdict_pill(latest)
 
     # -- header ---------------------------------------------------------------
     # "LAST READING" HAD ONE NUMBER AND TWO SOURCES BEHIND IT, AND IT NAMED
@@ -3589,9 +3833,9 @@ def _build(public=False, out_name=None):
             return line_chart(pod, band, fmt_, unit_, title=title_, extra=ex)
         return ranged_chart(build)
 
-    fc_chart = _trend("free_cl", TG["free_cl"], "{:.1f}", " ppm",
-                      "Free chlorine over time")
-    ph_chart = _trend("ph", TG["ph"], "{:.2f}", "", "pH over time")
+    fc_chart = "" if public else _trend("free_cl", TG["free_cl"], "{:.1f}", " ppm",
+                                       "Free chlorine over time")
+    ph_chart = "" if public else _trend("ph", TG["ph"], "{:.2f}", "", "pH over time")
 
     # -- day rows -------------------------------------------------------------
     # Bounded at 30, and it SAYS SO. This is the same silent truncation
@@ -3662,8 +3906,8 @@ def _build(public=False, out_name=None):
              exists. -->
         <span class="swg">{" · ".join(x for x in (
             f'cell {d["swg"]:.0f}%' if d["swg"] is not None else "",
-            f'water {d["temp"]:.0f}\u00b0' if d["temp"] is not None else "",
-            f'spa {d["spa_temp"]:.0f}\u00b0' if d["spa_temp"] is not None else "",
+            f'water {d["temp"]:.0f}°' if d["temp"] is not None else "",
+            f'spa {d["spa_temp"]:.0f}°' if d["spa_temp"] is not None else "",
             f'salt {d["salt"]:.0f}' if d["salt"] is not None else "") if x)}</span>
         <!-- The day's weather, beside what the equipment did that day: the
              causes the fit cannot see from inside the pool. Text only, and
@@ -3819,6 +4063,7 @@ def _build(public=False, out_name=None):
                 # saying when it was measured goes stale silently.
                 + (f'<p class="a-src">from {html.escape(a["src"])}</p>'
                    if a.get("src") else "")
+                + action_link(a)
                 + '</li>')
         acts_block = f'<ol class="actions">{"".join(rows_)}</ol>'
     else:
@@ -3938,7 +4183,7 @@ def _build(public=False, out_name=None):
     def src(name):
         return None if public else name
 
-    tables = (data_table("WaterGuru pod readings", readings,
+    tables = "" if public else (data_table("WaterGuru pod readings", readings,
                     ["measured", "free_cl", "ph", "water_temp", "skimmer_flow", "status", "alerts"],
                     source=src("readings.csv"))
               + data_table("WaterGuru lab (mailed-in sample)", lab,
@@ -4003,6 +4248,7 @@ def _build(public=False, out_name=None):
                   if alerts else "")
 
     from . import chemistry, panels     # imported here: both read render's loaders
+    from . import markup as _markup
     from . import collection as _collection
     from . import info as _info
     from . import policies as _policies
@@ -4038,7 +4284,12 @@ def _build(public=False, out_name=None):
         equipment=_equipment.section(EQUIP, name_svg),
         equipment_js=_equipment.JS,
         chemistry_panel=wrap(chemistry.panel(public=public), "chem"),
-        control_panel=wrap(panels.control_panel(), "ctl", role_note=True),
+        # THE PRIVATE PANELS ARE NOT COMPUTED FOR THE PUBLIC BUILD. They were
+        # rendered in full and then cut out below -- Collection and Ask alone
+        # were about half of the public render's time. The excision still runs
+        # and still asserts, over panels that are now empty to begin with.
+        control_panel=("" if public else
+                       wrap(panels.control_panel(), "ctl", role_note=True)),
         help_panel=wrap(helpdoc.help_panel(public=public), "help"),
         volume_panel=wrap(panels.volume_panel(public=public), "vol"),
         # The public page had no way in at all: the control tab is simply absent,
@@ -4050,25 +4301,31 @@ def _build(public=False, out_name=None):
         signin=('<a class="signin" href="/admin.html" rel="nofollow">'
                 + icon("plug", 14) + '<span>Sign in</span></a>') if public else
                ('<span class="whobox" id="whobox" hidden>'
+                # A DISCLOSURE, NOT A MENU. role="menu" promised arrow keys,
+                # roving focus and menuitem semantics, none of which the page
+                # implemented; a button that shows a link is what this is.
                 '<button type="button" class="whoami" id="whoami" aria-expanded="false" '
-                'aria-haspopup="true" aria-controls="whomenu"></button>'
-                '<span class="whomenu" id="whomenu" hidden role="menu">'
+                'aria-controls="whomenu"></button>'
+                '<span class="whomenu" id="whomenu" hidden>'
                 # No URL means no entry. An anchor with href="" reloads the
                 # current page, so a menu item reading "Sign out" that silently
                 # does not is worse than the absence of one.
-                + (f'<a class="signout" role="menuitem" rel="nofollow" '
-                   f'href="{_signout_url()}">Sign out</a>' if _signout_url() else
-                   '<span class="signout dim" role="menuitem">Sign out is not '
+                + (f'<a class="signout" rel="nofollow" '
+                   f'href="{html.escape(_signout_url(), quote=True)}">Sign out</a>'
+                   if _signout_url() else
+                   '<span class="signout dim">Sign out is not '
                    'configured \u2014 set [site] proxy_host and host</span>')
                 + '</span></span>'),
         icon_volume=icon("shapes", 15),
         # Both filled from [site]; with nothing configured the notice says
         # "signed out of poolhound" and stops, rather than naming a domain the
         # reader has never heard of.
-        signout_scope=(f" and the other {_signout_domain()} sites"
-                       if _signout_domain() else ""),
-        signout_return=(f"?post_logout_redirect_uri=https%3A%2F%2F{_site('host')}%2F"
-                        if _site("host") else ""),
+        # AS DATA, NOT AS MARKUP. Both used to be pasted raw into a JS string
+        # that went into innerHTML -- config text becoming HTML and an href.
+        # They are JSON now, and the notice is built with DOM calls; the host
+        # is URL-encoded by the page, where the URL is assembled.
+        signout_scope=_markup.script_json(_signout_domain()),
+        signout_host=_markup.script_json(_site("host")),
         # THE MASTHEAD SAID HOW THE POOL WAS DOING, ON THE PAGE THAT NO LONGER
         # DOES. Moving Home behind the sign-in was a decision about whose
         # readings these are -- and then the header above it went on telling
@@ -4098,7 +4355,7 @@ def _build(public=False, out_name=None):
                    f'</span>'),
         verdict=("" if public else
                  f'<span class="grade {html.escape(overall)}" '
-                 f'title="WaterGuru reports {html.escape(overall.upper())}">'
+                 f'title="{html.escape(overall_title)}">'
                  f'{html.escape(overall_word)}</span>'),
         # What this is, and then the three things it does. The same block in
         # both builds — the public page and the signed-in page are the same
@@ -4120,10 +4377,13 @@ def _build(public=False, out_name=None):
         icon_policies=icon("shield", 15),
         policies_panel=wrap(_policies.panel(public=public), "policies"),
         policy_links=_policies.footer_links(),
-        chemicals_panel=wrap(panels.chemicals_panel(UPKEEP, STOCK), "dose", role_note=True),
-        collection_panel=wrap(_collection.panel(public=public), "col"),
+        chemicals_panel=("" if public else
+                         wrap(panels.chemicals_panel(UPKEEP, STOCK), "dose",
+                              role_note=True)),
+        collection_panel=("" if public else
+                          wrap(_collection.panel(public=public), "col")),
         info_panel=wrap(_info.panel(public=public), "info"),
-        ask_panel=wrap(_assistant.panel(public=public), "ask"),
+        ask_panel="" if public else wrap(_assistant.panel(public=public), "ask"),
         # THE MARK, ON THE TAB THAT IS NAMED AFTER IT. One drawing, from
         # brand.py, at the size the other tab glyphs use -- so the landing tab
         # is recognisable as this product rather than as another line icon.
@@ -4136,11 +4396,12 @@ def _build(public=False, out_name=None):
         # exactly this. It is the same drawing as the masthead now, and the
         # seam has a second pattern that would have caught it.
         favicon=_favicon_href(),
-        collection_badge=_collection_badge(),
-        settings_panel=wrap(panels.settings_panel(), "set", role_note=True),
-        catalogue=panels.catalogue_json(),
-        glossary=json.dumps(GLOSSARY),
-        saved_shape=panels.saved_shape_json(),
+        collection_badge="" if public else _collection_badge(),
+        settings_panel=("" if public else
+                        wrap(panels.settings_panel(), "set", role_note=True)),
+        catalogue=panels.catalogue_json(public=public),
+        glossary=_markup.script_json(GLOSSARY),
+        saved_shape=panels.saved_shape_json(public=public),
         templates=panels.templates_json(),
         refill_units=panels.refill_units_json(),
         spa_templates=panels.spa_templates_json(),
@@ -4149,7 +4410,7 @@ def _build(public=False, out_name=None):
         fc_chart=fc_chart, ph_chart=ph_chart,
         fc_state=fc_state, ph_state=ph_state,
         rows="".join(rowhtml), model=model, fit=FIT_HTML, tables=tables,
-        power=power_block(
+        power="" if public else power_block(
             energy(days, samples, rated=config.pump_watts(CFG),
                    cost=config.kwh_cost(CFG)),
             config.pump_watts(CFG), config.kwh_cost(CFG),
@@ -4157,7 +4418,7 @@ def _build(public=False, out_name=None):
             # The midpoint of this pool's own band, which knows about the salt
             # cell and the cyanuric acid, rather than a generic 3 ppm.
             fc_target=(TG.get("free_cl") or [None, None, None])[1]),
-        nowstrip=now_strip(samples),
+        nowstrip="" if public else now_strip(samples),
         cmp_html=cmp_html, trend_range=range_bar(),
         actions=acts_block, badge=badge,
         labcharts=labcharts or '<p class="empty">No lab results yet.</p>',
@@ -4413,7 +4674,7 @@ def _build(public=False, out_name=None):
                                 page, re.S)
         _outside_help = (page.replace(_help_panel.group(0), "")
                          if _help_panel else page)
-        _named = sorted({m for lbl in ("Pool control", "Chemicals", "Settings")
+        _named = sorted({m for lbl in ("Control", "Pool control", "Chemicals", "Settings")
                          for m in re.findall(rf"\b{lbl} tab\b", _outside_help)})
         if _named:
             raise ValueError(
@@ -4483,7 +4744,7 @@ def _build(public=False, out_name=None):
                           for pat, n, got in thin) +
                 ". Nothing cuts this build on purpose, but a panel that renders "
                 "empty empties it just as well.")
-    check_page(page)
+    check_page(page, whole_page=True)
     check_svg_styles(page)
     if public:
         # Only the public build: the authenticated one always has a token.
@@ -4502,4693 +4763,26 @@ def _build(public=False, out_name=None):
     copy_cards()
     return out, len(page)
 
-TEMPLATE = """<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="@@favicon@@">
-<!-- THE TAB SAYS WHAT THIS IS, not just what it is called. A title, a
-     bookmark and a search result are all title-only; "poolhound" names the
-     product to somebody who already knows it and nothing to anybody else.
-     Both this and the description come from info.CATEGORY, because a product
-     that types its category twice is a product that will shortly be calling
-     itself two things in one document. -->
-<title>@@page_title@@</title>
-<meta name="description" content="@@description@@">
-<style>
-@@css@@
-@@extra_css@@
-</style>
-</head><body>
-<div class="wrap">
-
-<a class="skip" href="#main">Skip to content</a>
-
-<header>
-  <h1>@@mark@@<span class="wordmark">poolhound</span></h1>
-  @@freshness@@
-  <!-- A visible way to the source. It was reachable before only as the words
-       "open source" in the footer and a row in a Help table, which is findable
-       rather than visible — and this repository is meant to be opened. -->
-  <a class="srclink" href="https://github.com/jchirayath/poolhound" rel="noopener"
-     title="poolhound on GitHub — MIT">
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>Source</span></a>
-  <div class="refresh-wrap">
-    <button type="button" id="refresh-btn" class="icon-btn refresh"
-            aria-expanded="false" aria-controls="refresh-menu"
-            title="Refresh the data sources"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 10-2 6M20 5v6h-6"/></svg><span>Refresh</span></button>
-    <div class="refresh-menu" id="refresh-menu" hidden>
-      <p>Both of these reach somebody else's server and are rationed, which is why
-      they are separate buttons. The controller is not here: it pushes to us.</p>
-      <button type="button" class="rsrc" data-src="waterguru">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c0 0-6 6.5-6 10a6 6 0 1012 0c0-3.5-6-10-6-10z"/></svg><span><b>WaterGuru</b><i>spends one of the two daily calls upstream asks for</i></span></button>
-      <button type="button" class="rsrc" data-src="leslies">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12M9 3v7l-4 8a2 2 0 002 3h10a2 2 0 002-3l-4-8V3"/></svg><span><b>Leslie's</b><i>logs in as a browser; returns the whole history</i></span></button>
-      <button type="button" class="rsrc all" data-src="waterguru,leslies">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 10-2 6M20 5v6h-6"/></svg><span><b>Everything</b><i>including the two that cost something</i></span></button>
-      <div class="rmsg" id="refresh-msg"></div>
-    </div>
-  </div>
-  <!-- THREE STATES, THREE ICONS, AND THE WORD FOR THE ONE YOU ARE IN.
-       The toggle became three-state and the affordance did not follow: one
-       fixed crescent served all three, so pressing it from "following your
-       system" on a light machine moved to "light" — identical pixels, no
-       feedback — and read as broken. The markup also still described two
-       states and depended on the script to correct it, so with JavaScript off,
-       or before it ran, the control said the wrong thing about itself.
-       It now ships in its default state, named: the un-stamped "follow the
-       system" one, which is what the page is in until the script says
-       otherwise. Never colour or shape alone — the state is also a word. -->
-  <button type="button" id="theme-toggle" class="icon-btn"
-          aria-label="Theme: following your system — press to change"
-          title="Theme: following your system">
-    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"
-         data-theme-icon="system">
-      <circle cx="8" cy="8" r="6.4" fill="none" stroke="currentColor" stroke-width="1.4"/>
-      <path d="M8 1.6a6.4 6.4 0 0 1 0 12.8z" fill="currentColor"/>
-    </svg>
-    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"
-         data-theme-icon="light" hidden>
-      <circle cx="8" cy="8" r="3.4" fill="currentColor"/>
-      <g stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-        <path d="M8 .8v2M8 13.2v2M.8 8h2M13.2 8h2M2.9 2.9l1.4 1.4M11.7 11.7l1.4 1.4M13.1 2.9l-1.4 1.4M4.3 11.7l-1.4 1.4"/>
-      </g>
-    </svg>
-    <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"
-         data-theme-icon="dark" hidden>
-      <path d="M8 1.6a6.4 6.4 0 1 0 6.4 6.4A5 5 0 0 1 8 1.6z" fill="currentColor"/>
-    </svg>
-    <!-- Inline, because style.CSS has no rule for this and .icon-btn is a bare
-         inline-flex square; .icon-btn.refresh does the same job with a class. -->
-    <span class="theme-word" style="font-size:11px;margin-left:5px">system</span>
-  </button>
-  @@signin@@
-  @@verdict@@
-</header>
-@@masthead@@
-
-<!-- THE LABELS ARE THE SHORT NAMES. "Pool control", "Pool chemistry" and
-     "Pool Volume Calculator" needed 1,223px of nav in a 1,038px column, so
-     Help sat off the right-hand edge of a 1,180px desktop with nothing saying
-     so — a scroll container with no visible overflow reads as a menu that ends
-     where it is cut. Every one of them is on a page headed "Pool", and each
-     panel still carries its full name in its own heading and everywhere prose
-     refers to it. -->
-<nav class="tabs" role="tablist" aria-label="Sections">
-  <button role="tab" data-tab="home" aria-selected="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11l9-8 9 8M5 9v11h14V9"/></svg><span class="lbl">Home</span>@@badge@@</button>
-  <button role="tab" data-tab="control" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v6M15 3v6M6 9h12v3a6 6 0 01-12 0zM12 18v3"/></svg><span class="lbl">Control</span></button>
-  <button role="tab" data-tab="volume" aria-selected="false">@@icon_volume@@<span class="lbl">Volume</span></button>
-  <button role="tab" data-tab="chemicals" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v6L4 20h16L15 9V3M9 3h6M8 14h8"/></svg><span class="lbl">Chemicals</span></button>
-  <button role="tab" data-tab="chemistry" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5a2 2 0 012-2h12v18H6a2 2 0 01-2-2z M8 7h8M8 11h6"/></svg><span class="lbl">Chemistry</span></button>
-  <button role="tab" data-tab="collection" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21a9 9 0 100-18 9 9 0 000 18zM12 7v5l3 2"/></svg><span class="lbl">Collection</span>@@collection_badge@@</button>
-  <button role="tab" data-tab="settings" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M8 15v4"/></svg><span class="lbl">Settings</span></button>
-  <button role="tab" data-tab="ask" aria-selected="false"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 11-3.2-6.9M12 17v.01M12 14c0-2 2.5-2.2 2.5-4A2.5 2.5 0 0010 9.6"/></svg><span class="lbl">Ask AI</span></button>
-  <button role="tab" data-tab="info" aria-selected="false">@@mark_tab@@<span class="lbl">Poolhound info</span></button>
-  <button role="tab" data-tab="help" aria-selected="false">@@icon_help@@<span class="lbl">Guide</span></button>
-  <button role="tab" data-tab="policies" aria-selected="false">@@icon_policies@@<span class="lbl">Safety &amp; privacy</span></button>
-</nav>
-
-<main id="main">
-<div class="panel" id="tab-home" role="tabpanel">
-
-<section id="what-to-do">
-  <h2>What to do next</h2>
-  <p class="sub">Derived from the readings above and this pool's volume, ordered by
-  consequence rather than by how far a number sits outside its band — aggressive
-  water damages plaster permanently, while a high pH reverses the moment it is
-  corrected. Doses are estimates to start from, not prescriptions; log what you
-  actually add and the estimates improve.</p>
-  @@actions@@
-  <!-- BELOW the list, not above it. The pod's raw alert string used to be the
-       first thing a new owner read on Home: the vendor's undifferentiated text
-       placed above the thing that exists to replace it. Its clauses are parsed
-       into the list above now; this is kept as the pod's own words, where a
-       reader can check what was said against what was made of it. -->
-  @@alert_html@@
-</section>
-
-<section>
-  <h2>Where the water is now</h2>
-  <p class="sub">Free chlorine and pH come from whichever source measured them
-  most recently — usually the WaterGuru pod, which reads every day, but a lab
-  result or a test you entered by hand wins if it is newer. The rest come from a
-  laboratory — WaterGuru's, on a posted sample, or Leslie's, on one carried into
-  the store. Each tile names its source and its age, and the most recent result
-  wins whichever produced it.</p>
-  <div class="tiles">@@tiles@@</div>
-  <p class="sub" style="margin:12px 0 0">Every one of these is pushed by something —
-  the cell, the spillover, the sun, the last thing poured in.
-  <a href="#chemistry" data-tab-link="chemistry">What raises and lowers each factor →</a></p>
-</section>
-
-<section>
-  <h2>Trend</h2>
-  <p class="sub">Two measures, two charts, one shared clock. The shaded band is the
-  acceptable range and the dashed line the aim.</p>
-  <!-- THE LEGEND IS THE CONTROL. Two rows of the same information — a legend
-       saying what a mark means and a switch turning it off — is one row too
-       many, and the second would have to repeat the mark to be usable. So each
-       button carries the shape the chart draws for that source. -->
-  <div class="chartbar">
-    @@trend_range@@
-    <div class="srcbar" role="group" aria-label="Which sources are drawn">
-      <button type="button" class="sbtn" data-src="s-pod" aria-pressed="true"><svg width="13" height="13" aria-hidden="true"><circle cx="6.5" cy="6.5" r="4.5" fill="var(--pump)"/></svg>WaterGuru pod</button>
-      <button type="button" class="sbtn" data-src="s-les" aria-pressed="true"><svg width="15" height="13" aria-hidden="true"><path d="M7.5,1.5 L13,6.5 L7.5,11.5 L2,6.5 Z" fill="none" stroke="var(--ink2)" stroke-width="1.6"/></svg>Leslie's lab</button>
-      <button type="button" class="sbtn" data-src="s-man" aria-pressed="true"><svg width="13" height="13" aria-hidden="true"><rect x="2" y="2" width="9" height="9" fill="none" stroke="var(--spa)" stroke-width="1.6"/></svg>By hand</button>
-    </div>
-    <span class="sub" style="margin:0">shaded band = target range</span>
-  </div>
-  <div class="two">
-    <div class="card">
-      <div class="ch-h"><h3>Free chlorine</h3><span class="pill p-@@fc_state@@">@@fc_state@@</span></div>
-      @@fc_chart@@
-    </div>
-    <div class="card">
-      <div class="ch-h"><h3>pH</h3><span class="pill p-@@ph_state@@">@@ph_state@@</span></div>
-      @@ph_chart@@
-    </div>
-  </div>
-</section>
-
-<section id="lab-history">
-  <h2>Lab history</h2>
-  <p class="sub">Two laboratories measure this pool: WaterGuru analyses a sample
-  posted to them, Leslie's runs a photometer on one carried into the store. Each
-  lab is drawn as <b>its own line</b> — never joined into one — because a single
-  line through both would assert that a step between consecutive points is the
-  pool moving, when it may just as easily be the two labs disagreeing. Where the
-  lines sit apart on the same date, that separation <em>is</em> the disagreement.
-  Each panel keeps its own scale: alkalinity near 80 and salt near 3,500 share no
-  axis.</p>
-  <div class="card"><div class="labgrid">@@labcharts@@</div>
-    <div class="chartbar" style="margin:14px 0 0">
-      <div class="srcbar" role="group" aria-label="Which sources are drawn">
-        <button type="button" class="sbtn" data-src="s-wg" aria-pressed="true"><svg width="30" height="13" aria-hidden="true"><line x1="0" y1="6.5" x2="30" y2="6.5" stroke="var(--pump)" stroke-width="1.8"/><circle cx="15" cy="6.5" r="4" fill="var(--pump)"/></svg>WaterGuru lab</button>
-        <button type="button" class="sbtn" data-src="s-les" aria-pressed="true"><svg width="30" height="13" aria-hidden="true"><line x1="0" y1="6.5" x2="30" y2="6.5" stroke="var(--ink2)" stroke-width="1.8" stroke-dasharray="5 3"/><path d="M15,1.5 L20,6.5 L15,11.5 L10,6.5 Z" fill="var(--panel)" stroke="var(--ink2)" stroke-width="1.6"/></svg>Leslie's lab</button>
-        <button type="button" class="sbtn" data-src="s-man" aria-pressed="true"><svg width="30" height="13" aria-hidden="true"><line x1="0" y1="6.5" x2="30" y2="6.5" stroke="var(--spa)" stroke-width="1.8" stroke-dasharray="2 3"/><rect x="10.5" y="2" width="9" height="9" fill="var(--panel)" stroke="var(--spa)" stroke-width="1.6"/></svg>By hand</button>
-      </div>
-      <span class="sub" style="margin:0">shaded band = target range</span>
-    </div>
-  </div>
-</section>
-
-<section id="two-instruments">
-  <h2>What changed between the last two lab results</h2>
-  <p class="sub">The two most recent lab results, side by side. A difference here
-  has two possible causes and this table cannot separate them: the pool moved, or
-  the labs read differently. That is the reason for logging every dose.</p>
-  @@cmp_html@@
-</section>
-
-<section id="right-now">
-  <h2>Running right now</h2>
-  <p class="sub">The state the panel last reported. Amber means a command has
-  gone through but the panel has not been read since — samples arrive every
-  fifteen minutes, so a switch just turned on can sit like that for a few
-  minutes before it confirms.</p>
-  @@nowstrip@@
-</section>
-
-<section>
-  <h2>What the pool did</h2>
-  <p class="sub">One row per day, midnight to midnight. The salt cell only makes
-  chlorine while the pump runs, and the spa spillover aerates the whole time it
-  does — so pump hours drive chlorine up and pH up together. The sheer descent
-  adds aeration on top. Chemical additions appear as a marker above the lanes.</p>
-  <div class="card">
-    <div class="legend">
-      <span><i style="background:@@c_pump@@"></i>Pump</span>
-      <span><i style="background:@@c_spa@@"></i>Spa</span>
-      <span><i style="background:@@c_sheer@@"></i>Sheer descent</span>
-      <span style="color:var(--ink3)">▼ chemical added</span>
-    </div>
-    <div class="hours"><div></div>
-      <div><span>0</span><span>3</span><span>6</span><span>9</span><span>12</span>
-           <span>15</span><span>18</span><span>21</span><span>24</span></div>
-      <div></div></div>
-    @@rows@@
-  </div>
-</section>
-
-<section id="home-power">
-  <h2>Power and runtime</h2>
-  <p class="sub">What the pump costs to run, and whether it needs to run that
-  long. Hours come from the samples above; the energy figure says on its face
-  whether it was measured at the pump or estimated from a rating you entered.</p>
-  @@power@@
-</section>
-
-@@anomalies@@
-
-@@equipment@@
-
-<section id="what-moves">
-  <h2>What moves this pool</h2>
-  <p class="sub">The coefficients THEORY.md says this record should recover:
-  how much chlorine the cell makes and the sun takes, how far each hour of
-  pump, sheer descent and spa pushes pH, and what a fluid ounce of acid does
-  here. Each is fitted from this pool&rsquo;s own days, and each says whether
-  the record has actually pinned it down &mdash; two things that always move
-  together are reported together, not split by arithmetic.</p>
-  @@model@@
-  @@fit@@
-</section>
-
-<details>
-  <summary>Every number on this page, as tables</summary>
-  @@tables@@
-</details>
-</div><!-- /home -->
-
-<div class="panel" id="tab-volume" role="tabpanel" hidden>@@volume_panel@@</div><!-- /volume -->
-<div class="panel" id="tab-control" role="tabpanel" hidden>@@control_panel@@</div><!-- /control -->
-<div class="panel" id="tab-chemicals" role="tabpanel" hidden>@@chemicals_panel@@</div><!-- /chemicals -->
-<div class="panel" id="tab-chemistry" role="tabpanel" hidden>@@chemistry_panel@@</div><!-- /chemistry -->
-<div class="panel" id="tab-collection" role="tabpanel" hidden>@@collection_panel@@</div><!-- /collection -->
-<div class="panel" id="tab-settings"  role="tabpanel" hidden>@@settings_panel@@</div><!-- /settings -->
-<div class="panel" id="tab-ask" role="tabpanel" hidden>@@ask_panel@@</div><!-- /ask -->
-<div class="panel" id="tab-info" role="tabpanel" hidden>@@info_panel@@</div><!-- /info -->
-<div class="panel" id="tab-help" role="tabpanel" hidden>@@help_panel@@</div><!-- /help -->
-<div class="panel" id="tab-policies" role="tabpanel" hidden>@@policies_panel@@</div><!-- /policies -->
-</main>
-
-<footer>
-  <span class="ver"><b>poolhound</b> @@version@@</span>
-  <span>generated @@generated@@</span>
-  <span>@@nsamples@@ equipment samples</span>
-  <span title="@@source@@" class="priv">config loaded</span>
-  <span id="api-state">read-only</span>
-  <span>@@policy_links@@</span>
-</footer>
-<!-- On every tab, not buried in Help. None of the equipment data exists without
-     AqualinkD and none of the water data without the two labs; a product that
-     is mostly other people's work should say so where it is actually read. -->
-<p class="thanks">Built on
-  <a href="https://github.com/sfeakes/AqualinkD" rel="noopener">AqualinkD</a>,
-  which speaks the panel's undocumented RS485 protocol. Water tests by
-  <a href="https://waterguru.com/" rel="noopener">WaterGuru</a> and
-  <a href="https://lesliespool.com/" rel="noopener">Leslie&rsquo;s</a>.
-  poolhound is <a href="https://github.com/jchirayath/poolhound" rel="noopener">open
-  source</a>.</p>
-</div>
-
-<div id="tip"></div>
-<!-- Drill-down. A table row, a chart point and a day in the strip all resolve to
-     ONE record, and this is where that record is shown in full. The samples
-     table is twenty columns wide and scrolls sideways, so "what did this row
-     actually say" was a question the page could not answer without a horizontal
-     scrollbar and a good memory. -->
-<dialog id="detail">
-  <form method="dialog" class="d-head">
-    <b id="detail-title">Reading</b>
-    <button class="btn d-close" aria-label="Close">Close</button>
-  </form>
-  <div id="detail-body"></div>
-</dialog>
-<script id="catalogue" type="application/json">@@catalogue@@</script>
-<script id="glossary" type="application/json">@@glossary@@</script>
-<script id="saved-shape" type="application/json">@@saved_shape@@</script>
-<script id="pool-templates" type="application/json">@@templates@@</script>
-<script id="refill-units" type="application/json">@@refill_units@@</script>
-<script id="spa-templates" type="application/json">@@spa_templates@@</script>
-<script>
-/* Hover layer. Charts are SVG, so the tooltip is a fixed div positioned from
-   the dot's screen rect — no coordinate maths against the viewBox. */
-(function () {
-  var tip = document.getElementById('tip');
-  document.querySelectorAll('.dot').forEach(function (d) {
-    function show() {
-      var r = d.getBoundingClientRect();
-      /* Never render the word "undefined" at somebody: a point with no label
-         is a bug, and the honest thing is to show nothing rather than to show
-         a broken string that looks like data. */
-      var lab = d.dataset.label || '', val = d.dataset.value || '';
-      if (!lab && !val) return;
-      /* DOM, not innerHTML — the same rule the drill-down dialog forty lines
-         below is built on, and this layer was the exception. A dataset read
-         DECODES the escaping the server applied, exactly as textContent does,
-         so a server-escaped "&lt;img&gt;" in a dot's label comes back as a live
-         tag and innerHTML re-parses it: the escaping is undone in transit, on a
-         page whose script holds the token that can switch the pool. Both
-         attributes feed only strftime output today, which makes this one commit
-         — a series named after a lab string — from being live rather than safe. */
-      tip.textContent = '';
-      if (lab) {
-        var b = document.createElement('b');
-        b.textContent = lab;
-        tip.appendChild(b);
-      }
-      tip.appendChild(document.createTextNode(val));
-      tip.style.opacity = 1;
-      var w = tip.offsetWidth;
-      tip.style.left = Math.max(6, Math.min(window.innerWidth - w - 6, r.left + r.width / 2 - w / 2)) + 'px';
-      tip.style.top = (r.top - tip.offsetHeight - 9) + 'px';
-    }
-    d.addEventListener('mouseenter', show);
-    d.addEventListener('focus', show);
-    d.addEventListener('mouseleave', function () { tip.style.opacity = 0; });
-    d.addEventListener('blur', function () { tip.style.opacity = 0; });
-    d.setAttribute('tabindex', '0');
-  });
-})();
-
-/* ------------------------------------------------------------ drill-down ---
-   Click a row, a chart point or a day and see THAT one thing, in full.
-   Everything needed is already in the page; this only has to find it and lay
-   it out, so there is no second source that could disagree with the table. */
-(function () {
-  var dlg = document.getElementById('detail');
-  if (!dlg || !dlg.showModal) return;          /* no <dialog>: leave rows inert */
-  var title = document.getElementById('detail-title');
-  var body  = document.getElementById('detail-body');
-
-  /* BUILT WITH DOM APIS, NEVER innerHTML.
-     The values here are read back out of the table with textContent, and
-     textContent DECODES the escaping the server applied — so "&lt;img&gt;" comes
-     back as a real "<img>" tag. Putting that into innerHTML re-parses it and the
-     server's escaping has been undone in transit. It is exploitable: a WaterGuru
-     alert string, a Leslie's issues field, or a note somebody typed will execute
-     when the row is clicked, on a page whose script holds the session token that
-     can switch the pool. (script-src carries 'unsafe-inline' for the page's own
-     script, so the CSP does not catch it either.)
-     Demonstrated before this was written: clicking a row whose alerts field held
-     <img src=x onerror=...> ran the handler.
-     textContent for every value; elements for every tag. */
-  function show(heading, pairs, foot) {
-    title.textContent = heading;
-    body.textContent = '';
-
-    var dl = document.createElement('dl');
-    dl.className = 'dl';
-    pairs.forEach(function (p) {
-      var k = document.createElement('dt');
-      k.textContent = p[0];
-      var v = document.createElement('dd');
-      if (p[1] === '' || p[1] == null) v.textContent = '\u2014';
-      else v.textContent = p[1];
-      dl.appendChild(k);
-      dl.appendChild(v);
-    });
-    body.appendChild(dl);
-
-    /* The footer is a list of segments rather than a string of markup, so a
-       filename or a label can never be read as a tag: {t: plain} | {b: bold}. */
-    if (foot && foot.length) {
-      var pEl = document.createElement('p');
-      pEl.className = 'd-foot';
-      foot.forEach(function (seg) {
-        if (seg.b != null) {
-          var b = document.createElement('b');
-          b.textContent = seg.b;
-          pEl.appendChild(b);
-        } else {
-          pEl.appendChild(document.createTextNode(seg.t == null ? '' : seg.t));
-        }
-      });
-      body.appendChild(pEl);
-    }
-    dlg.showModal();
-  }
-  window.showDetail = show;
-
-  /* Table rows. The header cells name the fields, so the dialog stays correct
-     if a column is ever added or reordered — reading them beats a second copy
-     of the column list here. */
-  document.querySelectorAll('.dtable').forEach(function (dt) {
-    var heads = [].slice.call(dt.querySelectorAll('thead th'))
-                  .map(function (th) { return th.textContent.trim(); });
-    var name = (dt.querySelector('.dt-name') || {}).textContent || 'Row';
-    var tb = dt.querySelector('tbody');
-    if (!tb) return;
-    tb.classList.add('rows-clickable');
-    tb.addEventListener('click', function (e) {
-      var tr = e.target.closest('tr');
-      if (!tr || tr.classList.contains('empty')) return;
-      var cells = [].slice.call(tr.children).map(function (td) { return td.textContent.trim(); });
-      var pairs = heads.map(function (h, i) { return [h, cells[i]]; })
-                       .filter(function (p) { return p[0]; });
-      show(name, pairs, dt.dataset.csv
-           ? [{t: 'Every row of this table is in '}, {b: dt.dataset.csv}, {t: '.'}]
-           : null);
-    });
-    /* Keyboard: a row you can click is a row you must be able to reach. */
-    [].slice.call(tb.querySelectorAll('tr')).forEach(function (tr) {
-      if (tr.classList.contains('empty')) return;
-      tr.tabIndex = 0;
-      tr.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); tr.click(); }
-      });
-    });
-  });
-
-  /* Chart points resolve to THE ROW, like everything else that drills.
-     This used to open a dialog holding the two strings the tooltip had shown a
-     second earlier, plus a sentence telling the reader to go and find the row
-     themselves — a click and a dismissal to learn nothing. The dot carries the
-     measured timestamp it was drawn from, which is the same string the tables
-     print, so the row can be found by matching a cell exactly. No table
-     identity is needed and none is assumed: the public build carries no CSV
-     names, and this works there too. */
-  function rowByKey(key) {
-    var found = null;
-    [].slice.call(document.querySelectorAll('.dtable')).some(function (dt) {
-      var tb = dt.querySelector('tbody');
-      if (!tb) return false;
-      return [].slice.call(tb.rows).some(function (tr) {
-        return [].slice.call(tr.cells).some(function (td) {
-          if (td.textContent.trim() !== key) return false;
-          found = {dt: dt, tr: tr};
-          return true;
-        });
-      });
-    });
-    return found;
-  }
-
-  document.querySelectorAll('svg.chart .dot').forEach(function (d) {
-    d.style.cursor = 'pointer';
-    d.addEventListener('click', function () {
-      var lab = d.dataset.label || '', val = d.dataset.value || '';
-      if (!lab && !val) return;
-      var hit = d.dataset.key ? rowByKey(d.dataset.key) : null;
-      if (hit) {
-        var heads = [].slice.call(hit.dt.querySelectorAll('thead th'))
-                      .map(function (th) { return th.textContent.trim(); });
-        var cells = [].slice.call(hit.tr.cells)
-                      .map(function (td) { return td.textContent.trim(); });
-        var name = (hit.dt.querySelector('.dt-name') || {}).textContent || 'Reading';
-        show(name, heads.map(function (h, i) { return [h, cells[i]]; })
-                        .filter(function (p) { return p[0]; }),
-             hit.dt.dataset.csv
-               ? [{t: 'Every row of this table is in '}, {b: hit.dt.dataset.csv}, {t: '.'}]
-               : null);
-        return;
-      }
-      /* Not in the page. Say that, rather than pointing at a table that does
-         not hold it — a reading older than the rendered window is in the CSV,
-         and the reader should not go hunting for a row that is not there. */
-      show('Reading', [['When', lab], ['Value', val]],
-           [{t: 'This reading is older than the rows rendered in the tables '},
-            {t: 'below, so there is nothing further to open here.'}]);
-    });
-  });
-
-  /* A day in the strip drills into the samples table: filter it to that date,
-     open it, and scroll it into view. Real drill-down rather than a summary —
-     it lands on the rows themselves. */
-  var samples = [].slice.call(document.querySelectorAll('.dtable')).filter(function (t) {
-    return (t.dataset.csv || '') === 'samples.csv';
-  })[0];
-  /* :not(.drow-far) — the day rows the rendered samples window cannot reach are
-     not buttons and must not behave like them. The server decides which those
-     are, because it is the half that knows how far the window goes. */
-  document.querySelectorAll('.drow[data-date]:not(.drow-far)').forEach(function (row) {
-    row.tabIndex = 0;
-    row.classList.add('drow-click');
-    function open() {
-      if (!samples) return;
-      var det = samples.closest('details');
-      if (det) det.open = true;
-      var f = samples.querySelector('.dt-filter');
-      if (f) {
-        f.value = row.dataset.date;
-        f.dispatchEvent(new Event('input', {bubbles: true}));
-      }
-      /* Smooth only where motion is welcome. Every other animation on this
-         page honours the preference; a scroll is no different, and this one is
-         triggered by a click rather than chosen. */
-      var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      samples.scrollIntoView({behavior: calm ? 'auto' : 'smooth', block: 'start'});
-    }
-    row.addEventListener('click', open);
-    row.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
-    });
-  });
-})();
-
-/* ------------------------------------------------------------------ tabs ---
-   The tab is in the URL hash, so a tab is linkable, the back button works, and
-   a reload after saving returns to where the reader was rather than to Home. */
-(function () {
-  var tabs = [].slice.call(document.querySelectorAll('.tabs [data-tab]'));
-  var names = tabs.map(function (b) { return b.dataset.tab; });
-  /* WHICH TAB THIS PAGE OPENS ON, READ FROM THE PAGE.
-     It used to be the name of the Home tab, spelled out as a literal, twice
-     -- a second copy of a decision the build makes, since
-     render.set_default_tab() writes exactly one selected button and exactly
-     one visible panel, and then this overrode it on load. On the
-     authenticated build it reopened that tab over the controls. On the public
-     build, which does not contain that tab at all, it matched nothing: every
-     panel was hidden and no tab was selected, so a page that had rendered
-     correctly went blank a frame later and looked fine in any screenshot
-     taken of the file rather than of the browser.
-
-     NOTHING IN THIS COMMENT MAY SPELL A TAB NAME IN QUOTES. The check that
-     keeps this honest reads the router for quoted tab names, and a comment
-     naming the defect is indistinguishable from the defect. That has now
-     happened five times in this project, always this way round.
-     Read before anything calls show(), so it is the markup's answer. */
-  var FIRST = (document.querySelector('.tabs [data-tab][aria-selected="true"]')
-               || tabs[0]).dataset.tab;
-
-  function show(name, push) {
-    /* A hash that is not a tab may still be a SECTION inside one.
-       The chemistry page links to #ph, #free_cl, #ta and so on, and those all
-       fell through to the fallback and dumped the reader on Home — the tab
-       router treating "not a tab" as "not anything". Resolving the id to its
-       panel makes every in-page anchor work, and makes a shared link to
-       #free_cl open the right tab at the right place instead of the front
-       page. */
-    var target = null;
-    if (names.indexOf(name) < 0) {
-      var el = name && document.getElementById(name);
-      var panel = el && el.closest('.panel');
-      if (panel && panel.id.indexOf('tab-') === 0) {
-        target = el;
-        name = panel.id.slice(4);
-      } else {
-        name = FIRST;
-      }
-    }
-    tabs.forEach(function (b) {
-      var on = b.dataset.tab === name;
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-      document.getElementById('tab-' + b.dataset.tab).hidden = !on;
-    });
-    if (push && location.hash.slice(1) !== name) history.pushState(null, '', '#' + name);
-    /* Scrolling to the top of a section only makes sense once its panel is
-       visible — before that it has no position. */
-    if (target) {
-      target.scrollIntoView({block: 'start'});
-    } else {
-      window.scrollTo(0, 0);
-    }
-  }
-  tabs.forEach(function (b) {
-    b.addEventListener('click', function () { show(b.dataset.tab, true); });
-  });
-  document.addEventListener('click', function (e) {
-    var a = e.target.closest('[data-tab-link]');
-    if (!a) return;
-    e.preventDefault();
-    show(a.dataset.tabLink, true);
-  });
-  /* role="tab" is a promise that arrow keys work. Without this the markup
-     claims an interaction the page does not implement, which is worse for a
-     screen-reader user than plain buttons would have been. */
-  document.querySelector('.tabs').addEventListener('keydown', function (e) {
-    var i = tabs.indexOf(document.activeElement);
-    if (i < 0) return;
-    var to = null;
-    if (e.key === 'ArrowRight') to = (i + 1) % tabs.length;
-    else if (e.key === 'ArrowLeft') to = (i - 1 + tabs.length) % tabs.length;
-    else if (e.key === 'Home') to = 0;
-    else if (e.key === 'End') to = tabs.length - 1;
-    if (to === null) return;
-    e.preventDefault();
-    tabs[to].focus();
-    show(tabs[to].dataset.tab, true);
-  });
-  tabs.forEach(function (b) { b.tabIndex = 0; });
-
-  window.addEventListener('popstate', function () { show(location.hash.slice(1), false); });
-  /* Plain <a href="#section"> anchors change the hash without firing popstate,
-     so without this they moved the URL and nothing else — and the next
-     navigation then resolved the stale hash to Home. */
-  window.addEventListener('hashchange', function () {
-    show(location.hash.slice(1), false);
-  });
-  show(location.hash.slice(1) || FIRST, false);
-})();
-
-/* ------------------------------------------------------- chart controls ---
-   Two controls, one mechanism: show and hide what the server already drew.
-
-   The time window picks between variants rendered at build time, so there is
-   no drawing engine here and no series data in the page. The source toggles
-   set a class on the enclosing section, which the stylesheet turns into
-   display:none for every element of that source at once.
-
-   Both are delegated from the document, because the charts are replaced
-   wholesale by a re-render and a listener bound to a button would go with it. */
-(function () {
-  function pickRange(bar, key) {
-    Array.prototype.forEach.call(bar.querySelectorAll('.rbtn'), function (b) {
-      b.setAttribute('aria-pressed', b.dataset.range === key ? 'true' : 'false');
-    });
-    /* EVERY chart in the section, not the one nearest the button. The two
-       trend charts are stacked on a shared x axis, so a window that applied to
-       one of them would break the only reason they are drawn together. */
-    var scope = bar.closest('section') || document;
-    Array.prototype.forEach.call(scope.querySelectorAll('.ranged .rv'), function (v) {
-      v.hidden = v.dataset.range !== key;
-    });
-  }
-
-  document.addEventListener('click', function (e) {
-    var r = e.target.closest && e.target.closest('.rbtn');
-    if (r) { pickRange(r.parentNode, r.dataset.range); return; }
-
-
-    var sbtn = e.target.closest && e.target.closest('.sbtn');
-    if (!sbtn) return;
-    /* The scope is the section, so toggling a source on the trend charts
-       reaches both of them — they are two views of the same instruments and
-       hiding a lab on one while it is drawn on the other is a page arguing
-       with itself. */
-    var scope = sbtn.closest('section') || document;
-    var on = sbtn.getAttribute('aria-pressed') !== 'true';
-    sbtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    scope.classList.toggle('hide-' + sbtn.dataset.src, !on);
-  });
-})();
-
-/* ----------------------------------------------------------- canvas paint ---
-   The tracing canvas was painted with literal colours: an #e8edf2 ground and
-   #fff handles, plus a THIRD hand-typed copy of the series palette. In dark mode
-   that is a near-white slab with white handles on it, and a re-picked palette
-   would have left these behind — style.SERIES and the CSS are one source and
-   this was a second one wearing the same numbers.
-
-   Read from the live custom properties instead, so the canvas is whatever the
-   theme currently says, and redraw when the theme changes. */
-var PAINT = (function () {
-  function tok(name, fallback) {
-    try {
-      var v = getComputedStyle(document.documentElement).getPropertyValue(name);
-      return (v || '').trim() || fallback;
-    } catch (e) { return fallback; }
-  }
-  return {
-    ground: function () { return tok('--line2', '#e8edf2'); },
-    handle: function () { return tok('--panel', '#ffffff'); },
-    ink:    function () { return tok('--ink',   '#16202b'); },
-    /* The fallbacks come from style.SERIES, not retyped here. They were the
-       palette written a second time, in the one place bin/contrast cannot
-       measure and a screenshot cannot show: re-picking a colour in style.py
-       left the charts drawing the old one whenever the CSS token was missing,
-       which is the state the series spent several commits in. Invisible to
-       the seams gate until it stopped blanking render.TEMPLATE. */
-    pump:   function () { return tok('--pump',  '@@c_pump@@'); },
-    spa:    function () { return tok('--spa',   '@@c_spa@@'); },
-    sheer:  function () { return tok('--sheer', '@@c_sheer@@'); }
-  };
-})();
-
-/* ------------------------------------------------------------------ theme ---
-   The CSS already supports an explicit choice in both directions; without a
-   control, that half of it was unreachable. The preference is per-browser and
-   never leaves it. */
-(function () {
-  var btn = document.getElementById('theme-toggle');
-  if (!btn) return;
-  var KEY = 'poolhound-theme';
-  function apply(v) {
-    if (v) document.documentElement.setAttribute('data-theme', v);
-    else document.documentElement.removeAttribute('data-theme');
-  }
-  var saved = null;
-  try { saved = localStorage.getItem(KEY); } catch (e) {}
-  apply(saved);
-  /* THREE states, because there are three. The stylesheet is built around the
-     un-stamped "follow the system" state being the common case, and the toggle
-     used to flip between light and dark only \u2014 so the first press was a
-     one-way door out of the default and nothing could ever get back to it. A
-     reader whose phone switches to dark at sunset lost that the moment they
-     looked at the page in daylight and pressed once. */
-  var ORDER = [null, 'light', 'dark'];
-  function label(v) {
-    return v === 'light' ? 'Theme: light' :
-           v === 'dark'  ? 'Theme: dark'  : 'Theme: following your system';
-  }
-  function setLabel(v) {
-    btn.setAttribute('aria-label', label(v) + ' \u2014 press to change');
-    btn.setAttribute('title', label(v));
-    /* The icon and the word follow the state too. A control whose only signal
-       of which of three states it is in is a hover title is a control that
-       reads as broken the first time pressing it changes nothing visible. */
-    var want = v || 'system';
-    btn.querySelectorAll('[data-theme-icon]').forEach(function (ic) {
-      /* setAttribute, not .hidden: `hidden` is an HTMLElement property and
-         these are SVG elements, so `ic.hidden = true` sets a JavaScript
-         property nothing renders from and every icon stays visible. Found by
-         asking the browser for the computed display rather than by reading
-         this — which is the whole reason that rule exists. */
-      if (ic.dataset.themeIcon === want) ic.removeAttribute('hidden');
-      else ic.setAttribute('hidden', '');
-    });
-    var word = btn.querySelector('.theme-word');
-    if (word) word.textContent = want;
-  }
-  setLabel(saved);
-  btn.addEventListener('click', function () {
-    var cur = null;
-    try { cur = localStorage.getItem(KEY); } catch (e) {}
-    var next = ORDER[(ORDER.indexOf(cur === 'light' || cur === 'dark' ? cur : null) + 1)
-                     % ORDER.length];
-    apply(next);
-    setLabel(next);
-    try {
-      if (next) localStorage.setItem(KEY, next); else localStorage.removeItem(KEY);
-    } catch (e) {}
-  });
-})();
-
-/* ------------------------------------------------------------- inline help ---
-   Terms like CYA, LSI and HOCl are load-bearing here and opaque to anyone who
-   has not read the chemistry tab. Each is marked up once, explained in place,
-   and still readable with JavaScript off because the definition is in the
-   title attribute as well. */
-(function () {
-  var GLOSS = JSON.parse(document.getElementById('glossary').textContent);
-  document.querySelectorAll('[data-help]').forEach(function (el) {
-    var k = el.dataset.help.toLowerCase();
-    if (GLOSS[k]) el.title = GLOSS[k];
-  });
-})();
-
-/* priv:start */
-/* ------------------------------------------------------------------ ask ---
-   One question, one answer, nothing stored. Inside priv:start/priv:end
-   because /api/ask is a gated route and the public build must not carry a
-   call it would be refused for making — the build refuses to write a public
-   page containing a fetch of anything outside the three public routes. */
-(function () {
-  var form = document.getElementById('ask-form');
-  if (!form) return;
-  var q = document.getElementById('ask-q');
-  var msg = document.getElementById('ask-msg');
-  var out = document.getElementById('ask-answer');
-  var btn = form.querySelector('button[type=submit]');
-
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) { msg.textContent = 'Needs the write API — start bin/serve.'; return; }
-    var text = (q.value || '').trim();
-    if (!text) { msg.textContent = 'Ask something first.'; return; }
-    btn.disabled = true;
-    msg.textContent = 'thinking…'; msg.className = 'fmsg';
-    out.hidden = true;
-    fetch('/api/ask', {method: 'POST', headers: postHeaders(),
-                       body: JSON.stringify({question: text})})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        /* textContent, never innerHTML. This string came from a third party
-           and lands in a page that can switch a gas heater on. */
-        out.textContent = res.j.answer || '';
-        out.hidden = false;
-        msg.textContent = (res.j.left != null)
-          ? res.j.left + ' question(s) left this hour' : '';
-        msg.className = 'fmsg ok';
-      })
-      .catch(function (e) {
-        msg.textContent = String(e.message || e); msg.className = 'fmsg bad';
-      })
-      .then(function () { btn.disabled = false; });
-  });
-})();
-/* priv:end */
-
-/* priv:start */   /* delete a dose */
-/* ------------------------------------------------------- delete a dose --- */
-document.addEventListener('click', function (e) {
-  var b = e.target.closest('[data-del]');
-  if (!b || !API) return;
-  if (!confirm('Remove this entry from the log? The model will no longer attribute any change to it.')) return;
-  b.disabled = true;
-  fetch('/api/chemical/delete', {method: 'POST', headers: postHeaders(),
-      /* Keyed by id where the row has one: two doses in one minute share a
-         ts, and neither could be addressed by it -- both rows were
-         permanently undeletable while this button went on being rendered. */
-      body: JSON.stringify(b.dataset.delKind === 'id'
-                           ? {id: b.dataset.del} : {ts: b.dataset.del})})
-    .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-    .then(function (res) {
-      if (!res.ok) throw new Error(res.j.error || 'refused');
-      location.reload();
-    })
-    .catch(function (err) { b.disabled = false; alert('Could not remove it: ' + err.message); });
-});
-/* priv:end */
-
-/* priv:start */   /* mark a cleaning done -- equipment.JS */
-@@equipment_js@@
-/* priv:end */
-
-/* priv:start */   /* doses, by month */
-/* ------------------------------------------------------ doses, by month ---
-   Adds up what Python already worked out. Each dose arrives from
-   upkeep.ledger() with its month, its amount in the unit it is sold by and its
-   cost at the price it was priced at; nothing here converts a unit or knows a
-   price. This picks the months, groups and sums -- and trims the period to the
-   months the log covers, saying so, rather than drawing a year of empty rows
-   in front of the first dose. */
-(function () {
-  var src = document.getElementById('dose-ledger');
-  var table = document.getElementById('dm-table');
-  if (!src || !table) return;
-  var L = JSON.parse(src.textContent);
-  var preset = document.getElementById('dm-preset'),
-      from = document.getElementById('dm-from'),
-      to = document.getElementById('dm-to'),
-      note = document.getElementById('dm-note');
-  var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep',
-             'Oct', 'Nov', 'Dec'];
-  function pad(n) { return (n < 10 ? '0' : '') + n; }
-  function ym(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1); }
-  function shift(m, n) {
-    var k = (+m.slice(0, 4)) * 12 + (+m.slice(5, 7) - 1) + n;
-    return Math.floor(k / 12) + '-' + pad(k % 12 + 1);
-  }
-  function name(m) { return MON[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4); }
-  /* A month input that the browser does not support is a text box, so what
-     comes back is checked for its shape rather than trusted. */
-  function ok(m) { return /^[0-9]{4}-(0[1-9]|1[0-2])$/.test(m || ''); }
-  var now = ym(new Date());
-  function range(p) {
-    var y = now.slice(0, 4);
-    if (p === 'r12') return [shift(now, -11), now];
-    if (p === 'ytd') return [y + '-01', now];
-    if (p === 'prev') return [(y - 1) + '-01', (y - 1) + '-12'];
-    if (p === 'all') return [L.first || now, now];
-    return null;
-  }
-  /* The unit is in the column's heading, so a cell is the number alone. */
-  function qty(v, u) {
-    return u === 'gal' ? v.toFixed(2) : (v < 10 ? v.toFixed(1) : v.toFixed(0));
-  }
-  function money(v) {
-    return '$' + v.toLocaleString('en-US', {minimumFractionDigits: 2,
-                                            maximumFractionDigits: 2});
-  }
-  function el(tag, text, cls) {
-    var c = document.createElement(tag);
-    if (text != null) c.textContent = text;
-    if (cls) c.className = cls;
-    return c;
-  }
-  function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
-  function say(parts) { note.textContent = parts.join(' '); }
-
-  function draw() {
-    var a = from.value, b = to.value;
-    var head = table.tHead, body = table.tBodies[0], foot = table.tFoot;
-    clear(head); clear(body); clear(foot);
-    if (!ok(a) || !ok(b)) { say(['Pick a month for both ends of the period, as YYYY-MM.']); return; }
-    if (a > b) { var t = a; a = b; b = t; }
-    if (!L.first) { say(['Nothing has been logged yet.']); return; }
-    var lo = a < L.first ? L.first : a, hi = b > now ? now : b;
-    var parts = [lo === hi ? 'Showing ' + name(lo) + '.'
-                           : 'Showing ' + name(lo) + ' to ' + name(hi) + '.'];
-    if (a < L.first) parts.push('The log begins in ' + name(L.first) + ', so nothing earlier can be shown.');
-    if (b > now) parts.push('Months after this one have not happened yet.');
-    if (lo > hi) { say(['Nothing was logged between ' + name(a) + ' and ' + name(b) + '.']); return; }
-
-    var inr = L.doses.filter(function (d) { return d.ym >= lo && d.ym <= hi; });
-    var keys = L.order.filter(function (k) {
-      return inr.some(function (d) { return d.chem === k; });
-    });
-    var months = [];
-    for (var m = lo; m <= hi; m = shift(m, 1)) months.push(m);
-
-    var hr = el('tr');
-    hr.appendChild(el('th', 'Month'));
-    keys.forEach(function (k) {
-      var th = el('th', L.chems[k].name + ' ');
-      th.appendChild(el('i', L.chems[k].unit));
-      hr.appendChild(th);
-    });
-    hr.appendChild(el('th', 'Cost'));
-    head.appendChild(hr);
-
-    var tq = {}, tc = {}, all = 0, unpriced = 0;
-    keys.forEach(function (k) { tq[k] = 0; tc[k] = 0; });
-    months.forEach(function (mo) {
-      var tr = el('tr'), cost = 0, any = false;
-      tr.appendChild(el('td', name(mo)));
-      keys.forEach(function (k) {
-        var q = 0, seen = false;
-        inr.forEach(function (d) {
-          if (d.ym !== mo || d.chem !== k) return;
-          seen = true; q += d.qty;
-          if (d.cost == null) unpriced += 1; else { cost += d.cost; tc[k] += d.cost; }
-        });
-        tq[k] += q; any = any || seen;
-        tr.appendChild(el('td', seen ? qty(q, L.chems[k].unit) : '—', 'n'));
-      });
-      all += cost;
-      tr.appendChild(el('td', any ? money(cost) : '—', 'n'));
-      body.appendChild(tr);
-    });
-
-    var t1 = el('tr', null, 'dm-total'), t2 = el('tr', null, 'dm-total');
-    t1.appendChild(el('th', 'Total'));
-    t2.appendChild(el('th', 'Cost'));
-    keys.forEach(function (k) {
-      t1.appendChild(el('td', qty(tq[k], L.chems[k].unit), 'n'));
-      t2.appendChild(el('td', money(tc[k]), 'n'));
-    });
-    t1.appendChild(el('td', money(all), 'n'));
-    t2.appendChild(el('td', ''));
-    foot.appendChild(t1); foot.appendChild(t2);
-
-    if (!keys.length) parts.push('Nothing was logged in that period.');
-    if (unpriced) parts.push(unpriced + (unpriced === 1 ? ' dose has' : ' doses have') +
-                             ' no price and is left out of the cost; enter one in Settings.');
-    if (L.skipped) parts.push(L.skipped + ' logged ' + (L.skipped === 1 ? 'entry' : 'entries') +
-                              ' could not be read and ' + (L.skipped === 1 ? 'is' : 'are') + ' not counted.');
-    say(parts);
-  }
-
-  function apply(p) {
-    var r = range(p);
-    if (r) { from.value = r[0]; to.value = r[1]; }
-    draw();
-  }
-  preset.addEventListener('change', function () { apply(preset.value); });
-  [from, to].forEach(function (i) {
-    i.addEventListener('change', function () { preset.value = 'custom'; draw(); });
-  });
-  apply(preset.value);
-})();
-/* priv:end */
-
-
-/* ---- the signed-out notice --------------------------------------------
-   Shown only when arriving back from a sign-out. It exists because
-   oauth2-proxy can clear its own cookie and nothing more: its `rd` parameter
-   is whitelisted to the install's own domain, so the sign-out cannot chain
-   onward to Microsoft's logout. The Entra session therefore survives, and
-   pressing Sign in again lets you straight back in with no prompt.
-
-   On your own machine that is convenient. On a borrowed one it is the
-   opposite of what "sign out" implies, so the page says so plainly and
-   offers the second step rather than letting somebody assume it happened. */
-(function () {
-  if (!/[?&]signedout=1/.test(location.search)) return;
-  var el = document.createElement('div');
-  el.className = 'signedout';
-  /* The domain and the return address come from [site] in config.toml, filled
-     in at render. They used to be one household's, compiled into every copy. */
-  el.innerHTML = '<b>Signed out of poolhound</b>@@signout_scope@@ on ' +
-    'this browser. <span>Microsoft still has you signed in, so choosing Sign in ' +
-    'again will not prompt you. On a shared computer, ' +
-    '<a href="https://login.microsoftonline.com/common/oauth2/v2.0/logout' +
-    '@@signout_return@@" ' +
-    'rel="nofollow">sign out of Microsoft too</a>.</span>';
-  var h = document.querySelector('header');
-  if (h && h.parentNode) h.parentNode.insertBefore(el, h.nextSibling);
-  /* Take the marker out of the URL so a reload or a shared link does not
-     re-announce a sign-out that is not happening again. */
-  history.replaceState(null, '', location.pathname + location.hash);
-})();
-
-
-/* ---------------------------------------------------- status on the tabs ---
-   A tab strip that looks identical whether or not something needs doing is a
-   tab strip nobody checks. Each tab gets a dot when its own panel contains
-   something wrong.
-
-   DERIVED FROM THE RENDERED PANELS, not assigned by hand. The tiles already
-   carry their verdict as a class, so reading those means the dot cannot
-   disagree with the thing it is summarising — a hand-maintained list would
-   drift the first time a measure was added.
-
-   NEVER COLOUR ALONE. The dot carries a title, the tab gets an aria-label
-   saying what is wrong, and the colour is the third signal rather than the
-   only one. "over" is deliberately not counted: it means more than the pool
-   needs with nothing going wrong, and colouring it would train people to
-   ignore the dot. */
-(function () {
-  function scan() {
-    document.querySelectorAll('[role="tab"]').forEach(function (tab) {
-      var panel = document.getElementById('tab-' + tab.dataset.tab);
-      if (!panel) return;
-
-      var bad  = panel.querySelectorAll('.s-low, .s-high, .p-low, .p-high').length;
-      var warn = panel.querySelectorAll('.v-warn:not([hidden])').length;
-      var level = bad ? 'bad' : (warn ? 'warn' : '');
-
-      /* The Home tab already carries a count badge, which says strictly more
-         than a dot. Two indicators side by side is clutter that makes the
-         reader work out whether they mean different things — they do not. */
-      if (tab.querySelector('.badge')) return;
-
-      var dot = tab.querySelector('.tdot');
-      if (!level) { if (dot) dot.remove(); tab.removeAttribute('aria-label'); return; }
-      if (!dot) {
-        dot = document.createElement('span');
-        dot.className = 'tdot';
-        tab.appendChild(dot);
-      }
-      dot.className = 'tdot ' + level;
-      var what = bad ? (bad + (bad === 1 ? ' reading is' : ' readings are') +
-                        ' outside the target')
-                     : 'something needs attention';
-      dot.title = what;
-      var name = (tab.querySelector('.lbl') || tab).textContent.trim();
-      tab.setAttribute('aria-label', name + ' — ' + what);
-    });
-  }
-  scan();
-  /* The control tab's banners resolve after a fetch, so re-scan once they have. */
-  setTimeout(scan, 1500);
-})();
-
-/* -------------------------------------------------------------- data tables ---
-   Filter, sort and reveal, for every .dtable on the page.
-
-   All of it client-side and all of it over rows already in the document. That
-   is a deliberate ceiling: the server renders a bounded slice and says so, so
-   this never has to paginate over data it does not have. The moment that stops
-   being enough, the answer is an endpoint that queries the CSV — not a bigger
-   page.
-
-   Filtering hides rows rather than removing them, so sorting and clearing the
-   filter are both reversible without re-reading anything. */
-(function () {
-  document.querySelectorAll('.dtable').forEach(function (dt) {
-    var tbody  = dt.querySelector('tbody');
-    if (!tbody) return;
-
-/* priv:start */
-    /* ---- reaching past the rendered window --------------------------------
-       The count says "showing 40 of 9,463" and the filter says how many rows
-       it could not search. Both are honest and neither was a way to SEE those
-       rows: the controller writes 96 a day, so the page's reach ran out within
-       a fortnight and the only route to last month was downloading the file.
-
-       Rows come back from /api/rows, which is gated at `view` -- hence
-       priv:start, since the public build must not carry a call it may not
-       make, and the build asserts that. Built with textContent: these are the
-       household's own CSV cells, but they are still values from a file and the
-       row builder beside this one had to be rewritten once for exactly that. */
-    var reach = dt.querySelector('.dt-reach');
-    if (reach) {
-      var fetchBtn = reach.querySelector('.dt-fetch');
-      var saidEl   = reach.querySelector('.dt-fetched');
-      var csvName  = dt.dataset.csv || '';
-      fetchBtn.addEventListener('click', function () {
-        var from = (reach.querySelector('.dt-from') || {}).value || '';
-        var to   = (reach.querySelector('.dt-to')   || {}).value || '';
-        if (!from && !to) {
-          saidEl.textContent = 'pick a date first';
-          return;
-        }
-        saidEl.textContent = 'fetching\u2026';
-        fetchBtn.disabled = true;
-        var qs = '?file=' + encodeURIComponent(csvName)
-               + (from ? '&since=' + encodeURIComponent(from) : '')
-               + (to   ? '&until=' + encodeURIComponent(to)   : '');
-        fetch('/api/rows' + qs, {cache: 'no-store'})
-          .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
-          .then(function (j) {
-            var cols = [].slice.call(dt.querySelectorAll('thead th'))
-                         .map(function (th) { return th.dataset.field || ''; });
-            tbody.textContent = '';
-            j.rows.forEach(function (row) {
-              var tr = document.createElement('tr');
-              cols.forEach(function (c) {
-                var td = document.createElement('td');
-                td.textContent = row[c] == null ? '' : String(row[c]);
-                tr.appendChild(td);
-              });
-              tbody.appendChild(tr);
-            });
-            rows = [].slice.call(tbody.rows);
-            /* Say what came back, including when it was capped -- the server
-               reports `truncated` rather than leaving the page to infer it
-               from a count that happens to equal the limit. */
-            saidEl.textContent = j.truncated
-              ? ('showing ' + j.returned + ' of ' + j.matched.toLocaleString()
-                 + ' in that range \u2014 narrow the dates to see the rest')
-              : (j.matched.toLocaleString() + ' row'
-                 + (j.matched === 1 ? '' : 's') + ' in that range');
-            if (more) more.hidden = true;
-          })
-          .catch(function (e) {
-            saidEl.textContent = (e === 401 || e === 403)
-              ? 'this account may not read the history'
-              : 'could not fetch those rows';
-          })
-          .then(function () { fetchBtn.disabled = false; });
-      });
-    }
-/* priv:end */
-
-    var rows   = [].slice.call(tbody.rows);
-    var filter = dt.querySelector('.dt-filter');
-    var more   = dt.querySelector('.dt-more');
-    var none   = dt.querySelector('.dt-none');
-    var shown  = dt.querySelector('.dt-shown');
-    var truthEl  = dt.querySelector('.dt-truth');
-    var searchEl = dt.querySelector('.dt-search');
-    var limit  = parseInt(dt.dataset.show, 10) || 40;
-    var all    = false;
-    var sortCol = -1, sortDir = 1;
-
-    /* Row text cached once. Recomputing textContent per keystroke across a few
-       hundred rows is the difference between a filter that feels instant and
-       one that stutters as you type. */
-    rows.forEach(function (r) { r._t = r.textContent.toLowerCase(); });
-
-    function apply() {
-      var q = (filter ? filter.value : '').trim().toLowerCase();
-      var terms = q ? q.split(/\\s+/) : [];
-      var seen = 0;
-      rows.forEach(function (r) {
-        var hit = terms.every(function (t) { return r._t.indexOf(t) !== -1; });
-        if (!hit) { r.hidden = true; return; }
-        seen++;
-        /* A filter shows everything it matches. Capping filtered results at the
-           same limit would hide the very rows somebody just searched for. */
-        r.hidden = (!all && !q && seen > limit);
-      });
-      var visible = rows.filter(function (r) { return !r.hidden; }).length;
-      var total = parseInt(dt.dataset.total, 10) || rows.length;
-      var drawn = parseInt(dt.dataset.rendered, 10) || rows.length;
-
-      /* A SEARCH THAT FINDS SOMETHING MUST SAY WHAT IT SEARCHED.
-         The honesty below was written for the empty result and fired nowhere
-         else, so filtering 11,520 rows for "2026-09-1" returned five days of
-         hits under a bar still reading "showing the most recent 400 of 400
-         rendered · 11,520 on file" — a sentence about the UNFILTERED render.
-         Zero results warn you; partial results look successful, which makes
-         them the more dangerous case. While a filter is active the count
-         describes the filter. */
-      if (truthEl && searchEl) {
-        if (q && visible > 0) {
-          var smsg = visible.toLocaleString() +
-                     (visible === 1 ? ' match' : ' matches');
-          if (total > drawn) {
-            smsg += ' in the ' + drawn.toLocaleString() + ' most recent rows — ' +
-                    (total - drawn).toLocaleString() + ' older rows were not searched.';
-            if (dt.dataset.csv) {
-              smsg += ' Download the CSV to search all ' + total.toLocaleString() + '.';
-            }
-          } else {
-            smsg += ' of ' + total.toLocaleString() + '.';
-          }
-          searchEl.textContent = smsg;
-        } else if (q) {
-          /* The whole explanation is in .dt-none directly below; saying it
-             twice in two places is worse than saying it once. */
-          searchEl.textContent = 'no matches';
-        }
-        truthEl.hidden = !!q;
-        searchEl.hidden = !q;
-      }
-
-      if (none) {
-        none.hidden = visible !== 0;
-        /* "Nothing matches that filter." was a lie on the table that grows:
-           filtering searches the rows IN THE PAGE, which is the most recent
-           window, so a date older than it answered as though the pool had
-           recorded nothing that day. Say which rows were actually searched,
-           and point at the file that holds the rest. */
-        if (visible === 0) {
-          var msg = 'Nothing matches that filter';
-          if (total > drawn) {
-            msg += ' in the ' + drawn.toLocaleString() + ' most recent rows — ' +
-                   'the other ' + (total - drawn).toLocaleString() + ' are on file ' +
-                   'but not in this page.';
-            if (dt.dataset.csv) {
-              msg += ' Download the CSV to search all ' + total.toLocaleString() + '.';
-            }
-          } else {
-            msg += '.';
-          }
-          none.textContent = msg;
-        }
-      }
-      if (shown) shown.textContent = visible;
-      if (more) more.hidden = !!q;
-    }
-
-    if (filter) filter.addEventListener('input', apply);
-
-    if (more) more.addEventListener('click', function () {
-      all = !all;
-      more.textContent = all ? 'Show fewer' : 'Show all';
-      apply();
-    });
-
-    dt.querySelectorAll('th[data-col]').forEach(function (th) {
-      function sort() {
-        var col = +th.dataset.col;
-        sortDir = (col === sortCol) ? -sortDir : 1;
-        sortCol = col;
-        dt.querySelectorAll('th[data-col]').forEach(function (o) {
-          o.removeAttribute('aria-sort');
-        });
-        th.setAttribute('aria-sort', sortDir === 1 ? 'ascending' : 'descending');
-
-        rows.sort(function (a, b) {
-          var x = a.cells[col].textContent.trim();
-          var y = b.cells[col].textContent.trim();
-          /* Blanks sink, whichever way the column is sorted. A missing reading
-             is not the smallest reading, and letting empties win the ascending
-             sort buries the actual minimum under rows that say nothing — which
-             is exactly what somebody sorting a column is looking for. */
-          if (x === '' && y === '') return 0;
-          if (x === '') return 1;
-          if (y === '') return -1;
-          /* Numbers compare as numbers; everything else as text. A column of
-             pump watts sorted lexically puts 9 after 1000, which looks like a
-             broken table rather than a sorting choice. */
-          var nx = parseFloat(x), ny = parseFloat(y);
-          var numeric = !isNaN(nx) && !isNaN(ny) &&
-                        /^-?[\\d.]+$/.test(x) && /^-?[\\d.]+$/.test(y);
-          if (numeric) return (nx - ny) * sortDir;
-          return x.localeCompare(y) * sortDir;
-        });
-        rows.forEach(function (r) { tbody.appendChild(r); });
-        apply();
-      }
-      th.addEventListener('click', sort);
-      th.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sort(); }
-      });
-    });
-
-    apply();
-  });
-})();
-
-/* ------------------------------------------------------- the running total ---
-   Pool and spa are measured separately and by whichever method suits each: a
-   spa is nearly always a manufactured shell with a diameter somebody can read
-   off a tape, while the pool is the thing worth tracing. So the two can come
-   from different tools, and on different photographs, and this is where they
-   are added up.
-
-   Kept in the page rather than on the server because nothing here is saved
-   until somebody presses the button that saves it. A visitor working out a
-   volume for a pool that is not this one gets the same arithmetic and leaves
-   no trace. */
-(function () {
-  var card = document.getElementById('vol-total');
-  if (!card) return;
-
-  var state = {pool: null, spa: null};
-
-  function fmt(n) { return Math.round(n).toLocaleString(); }
-
-  /* ---- what it costs to put the water back ----
-     The rate UNITS come from pool_shape.REFILL_RATE_UNITS through a JSON
-     block, not from numbers typed here: a bill quotes per CCF, a CCF is a
-     hundred cubic feet of water, and how many gallons that is already has an
-     owner. No conversion is spelled out in this file -- a selftest asserts
-     that, so the digits are deliberately absent rather than merely absent. */
-  var rateEl = document.getElementById('vol-rate');
-  var unitEl = document.getElementById('vol-rate-unit');
-  var UNITS = [];
-  try {
-    var ru = document.getElementById('refill-units');
-    if (ru) UNITS = JSON.parse(ru.textContent);
-  } catch (e) { UNITS = []; }
-
-  if (unitEl && UNITS.length && !unitEl.options.length) {
-    UNITS.forEach(function (u) {
-      var o = document.createElement('option');
-      o.value = u.key;
-      o.textContent = u.label;
-      unitEl.appendChild(o);
-    });
-  }
-
-  /* Remembered per browser, because somebody checking two pool designs should
-     not retype their water rate. Wrapped because storage throws in a private
-     window, and the page has to render the same either way. */
-  function remember() {
-    try {
-      localStorage.setItem('ph.rate', rateEl.value);
-      localStorage.setItem('ph.rateUnit', unitEl.value);
-    } catch (e) { /* a forgotten rate is not a broken page */ }
-  }
-  try {
-    var r0 = localStorage.getItem('ph.rate');
-    var u0 = localStorage.getItem('ph.rateUnit');
-    if (rateEl && r0) rateEl.value = r0;
-    if (unitEl && u0) unitEl.value = u0;
-  } catch (e) { /* ditto */ }
-
-  function gallonsPer(key) {
-    for (var i = 0; i < UNITS.length; i++) {
-      if (UNITS[i].key === key) return UNITS[i].gallons;
-    }
-    return null;
-  }
-
-  function money(n) {
-    /* Cents below a hundred dollars, whole dollars above it. A refill is
-       rarely precise to the penny and "$1,247" reads faster than
-       "$1,246.83" — but at $4.20 the pennies are the whole figure. */
-    return '$' + (n < 100
-      ? n.toFixed(2)
-      : Math.round(n).toLocaleString());
-  }
-
-  function paintCost(gal) {
-    var el = card.querySelector('[data-t=cost]');
-    if (!el) return;
-    var rate = rateEl ? parseFloat(rateEl.value) : NaN;
-    var per = unitEl ? gallonsPer(unitEl.value) : null;
-    /* A DASH, NOT $0.00, until there is something to say. A confident zero
-       over an empty rate field is a figure somebody could believe. */
-    if (!(gal > 0) || !(rate >= 0) || isNaN(rate) || !per) {
-      el.textContent = '—';
-      return;
-    }
-    el.textContent = money(gal / per * rate);
-  }
-
-  function paint() {
-    var p = state.pool, s = state.spa;
-    var elP = card.querySelector('[data-t=pool]');
-    var elS = card.querySelector('[data-t=spa]');
-    var elT = card.querySelector('[data-t=total]');
-    var note = card.querySelector('.vt-note');
-
-    elP.textContent = p === null ? '—' : fmt(p.gal);
-    elS.textContent = s === null ? '—' : fmt(s.gal);
-
-    if (p === null && s === null) {
-      elT.textContent = '—';
-      note.textContent = 'Work out the pool above, and the spa if there is one. ' +
-                         'Each answer lands here.';
-      /* ON THIS PATH TOO. An early return that skipped the cost would leave
-         the last figure on screen after Clear, next to a total reading "—". */
-      paintCost(0);
-      return;
-    }
-    var totalGal = (p ? p.gal : 0) + (s ? s.gal : 0);
-    elT.textContent = fmt(totalGal);
-    /* The SAME total the row above shows, not a second sum of the same two
-       numbers — the cost and the volume cannot disagree. */
-    paintCost(totalGal);
-
-    if (p === null) {
-      note.textContent = 'Spa only so far — the pool figure is still missing, so ' +
-                         'this is not a pool volume yet.';
-    } else if (s === null) {
-      note.textContent = 'Pool only. If there is a spa plumbed into the same water, ' +
-                         'work it out above and it will be added here.';
-    } else {
-      note.textContent = 'A spillover spa shares one body of water with the pool, so ' +
-                         'every dose is diluted by the total and this is the number ' +
-                         'to use. A spa isolated behind a valve is a second body of ' +
-                         'water — dose it on its own figure, not this one.';
-    }
-  }
-
-  /* Called by whichever calculator just produced a figure. Last one wins per
-     kind, deliberately: re-tracing an outline is how you correct it, and an
-     average of your first attempt and your corrected one would be worse than
-     either. */
-  window.recordVolume = function (kind, gallons, method) {
-    if (!(gallons > 0)) return;
-    state[kind] = {gal: gallons, method: method || ''};
-    paint();
-    card.classList.add('vt-live');
-  };
-
-  var reset = card.querySelector('.vt-reset');
-  if (reset) reset.addEventListener('click', function () {
-    state.pool = state.spa = null;
-    card.classList.remove('vt-live');
-    paint();
-  });
-
-  /* Typing a rate repaints the cost without touching the volume. `input`
-     rather than `change`, so the figure moves as the digits arrive. */
-  if (rateEl) rateEl.addEventListener('input', function () {
-    remember(); paint();
-  });
-  if (unitEl) unitEl.addEventListener('change', function () {
-    remember(); paint();
-  });
-
-  paint();
-})();
-
-/* --------------------------------------------------------- the spa shell ---
-   Scales a chosen shell to the measurements given and asks the server for the
-   volume, the same way the pool tools do. The arithmetic is NOT repeated here:
-   the browser sends an outline in feet and the answer comes back from
-   pool_shape.py, so the figure on screen and the figure that could be saved
-   cannot disagree.
-
-   A spa is sent as `spa` rather than as the main outline, because the server
-   models it differently — flat floor, perimeter bench — and feeding it through
-   the pool path would apply a depth slope no spa has. */
-(function () {
-  /* The spa section is two tools now, mirroring the pool: a shell picker and a
-     photograph. Scope to the section rather than one tool, or the picker's
-     handlers disappear the moment the markup is split again. */
-  var wrap = document.getElementById('vol-spa') || document.getElementById('spa-design-tool');
-  if (!wrap) return;
-  var SPA = JSON.parse((document.getElementById('spa-templates') || {}).textContent || '{}');
-
-  var chosen = null;
-  var note   = document.getElementById('spa-note');
-  var calc   = document.getElementById('spa-calc');
-  var save   = document.getElementById('spa-save');
-  var msg    = document.getElementById('spa-msg');
-  var out    = document.getElementById('spa-result');
-  var ver    = document.getElementById('spa-verdict');
-
-  function val(id) { return parseFloat((document.getElementById(id) || {}).value) || 0; }
-
-  function record() {
-    /* A traced rim beats a stock shell: somebody who went to the trouble of
-       tracing meant it, and the shell is the fallback for when they did not. */
-    var traced = window.__spaTrace && window.__spaTrace();
-    if (traced) {
-      return {points: [], scale_ft_per_px: 1, unit_feet: true,
-              spa: {points: traced, unit_feet: true, depth_ft: val('s-depth'),
-                    bench_width_ft: val('s-bench-w') / 12,
-                    bench_depth_ft: val('s-bench-d') / 12}};
-    }
-    var t = SPA[chosen];
-    var L = val('s-length'), W = val('s-width');
-    /* Feet on both axes, so a round shell asks for the diameter twice rather
-       than pretending one number describes an ellipse. */
-    var pts = t.pts.map(function (p) { return [p[0] * L, p[1] * W]; });
-    return {
-      /* No pool outline: this is the spa on its own, and the server has a path
-         for exactly that. Sending a token pool would make it compute a pool
-         volume of nearly zero and add it to the answer. */
-      points: [],
-      scale_ft_per_px: 1, unit_feet: true,
-      spa: {
-        points: pts, unit_feet: true,
-        depth_ft: val('s-depth'),
-        bench_width_ft: val('s-bench-w') / 12,
-        bench_depth_ft: val('s-bench-d') / 12
-      }
-    };
-  }
-
-  function spaNeed(m) {
-    var n = document.getElementById('spa-need');
-    if (n) { n.textContent = m || ''; n.hidden = !m; }
-  }
-
-  function preview() {
-    if (window.__spaTrace && window.__spaTrace()) {
-      out.innerHTML = '<span class="ph">Rim traced and scaled. Set the depth and the ' +
-        'bench, then calculate.</span>';
-      var okDepth = val('s-depth') > 0;
-      calc.disabled = !okDepth;
-      spaNeed(okDepth ? '' : 'Set the water depth.');
-      return;
-    }
-    if (!chosen) {
-      calc.disabled = true;
-      spaNeed('Pick a shell above, or trace the rim on a photograph.');
-      return;
-    }
-    var t = SPA[chosen];
-    var L = val('s-length'), W = val('s-width'), d = val('s-depth');
-    if (!(L > 0 && W > 0 && d > 0)) {
-      out.innerHTML = '<span class="ph">Set the measurements and the depth.</span>';
-      spaNeed('Give it a size across, the other way, and a water depth.');
-      calc.disabled = true; return;
-    }
-    spaNeed('');
-    /* A local estimate only, and labelled as one — the bench is not in it. It
-       exists so the box is not blank while you type, not to be the answer. */
-    var area = t.unit_area * L * W;
-    var rough = area * d * 7.48052;
-    out.innerHTML = '<div class="eff"><i>About</i><b>' +
-      Math.round(rough).toLocaleString() + '</b>gallons before the bench</div>' +
-      '<div class="eff"><b>' + Math.round(area) + '</b>sq ft of water surface</div>' +
-      '<span class="ph">Calculate for the figure that accounts for the bench.</span>';
-    calc.disabled = false;
-  }
-
-  wrap.querySelectorAll('.spa-design').forEach(function (b) {
-    b.addEventListener('click', function () {
-      chosen = b.dataset.spaDesign;
-      wrap.querySelectorAll('.spa-design').forEach(function (o) {
-        o.setAttribute('aria-pressed', o === b ? 'true' : 'false');
-      });
-      note.innerHTML = '<b>' + SPA[chosen].name + '.</b> ' + SPA[chosen].note;
-      preview();
-    });
-  });
-
-  ['s-length', 's-width', 's-depth', 's-bench-w', 's-bench-d'].forEach(function (id) {
-    var e = document.getElementById(id);
-    if (e) e.addEventListener('input', preview);
-  });
-
-
-  /* ------------------------------------------------ tracing the spa itself ---
-     Its own canvas, because a spa can be nowhere near the pool. Forcing one
-     photograph to hold both is how you end up measuring a spa eleven pixels
-     across, and the scale that suits a 32 ft pool is the wrong scale for a 7 ft
-     shell even when they ARE in the same frame.
-
-     A small tracer rather than a second copy of the pool one: no detection, no
-     camera geometry, no rectification, no depth model — a spa is one depth and
-     the shape is a rim. Everything it does not need is everything that made the
-     pool tool large. */
-  var sCanvas = document.getElementById('spa-canvas');
-  if (sCanvas) (function () {
-    var ctx = sCanvas.getContext('2d');
-    var img = null, pts = [], scalePts = [], mode = 'trace';
-    var stage = document.getElementById('spa-stage');
-    var pmsg = document.getElementById('spa-photo-msg');
-    var hint = document.getElementById('spa-hint');
-    var ftIn = document.getElementById('spa-scale-ft');
-
-    function setMode(m) {
-      mode = m;
-      document.getElementById('spa-mode-trace').setAttribute('aria-pressed', m === 'trace');
-      document.getElementById('spa-mode-scale').setAttribute('aria-pressed', m === 'scale');
-      hint.textContent = m === 'trace'
-        ? 'Click around the rim of the spa.'
-        : 'Click two points you have measured, then type the distance.';
-    }
-
-    function draw() {
-      ctx.clearRect(0, 0, sCanvas.width, sCanvas.height);
-      if (img) ctx.drawImage(img, 0, 0, sCanvas.width, sCanvas.height);
-      function poly(list, colour, close) {
-        if (!list.length) return;
-        ctx.lineWidth = 2; ctx.strokeStyle = colour; ctx.fillStyle = colour;
-        ctx.beginPath();
-        list.forEach(function (p, i) { i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); });
-        if (close && list.length > 2) ctx.closePath();
-        ctx.stroke();
-        list.forEach(function (p) {
-          ctx.beginPath(); ctx.arc(p[0], p[1], 4, 0, 7); ctx.fill();
-        });
-      }
-      /* PAINT, not literals. The pool tracer beside this one resolves all
-         sixteen of its canvas colours through PAINT, so they follow the theme
-         and stay tied to style.SERIES -- the single source the palette is
-         validated as a set from. This canvas was added later and hardcoded
-         two, so the spa outline and its scale line paint the light theme's hex
-         on a dark page, and would silently keep the OLD colour if the series
-         were re-picked. "Re-picking one in isolation means re-running
-         bin/contrast" only works if nothing holds a private copy. */
-      poly(pts, PAINT.spa(), true);
-      poly(scalePts, PAINT.sheer(), false);
-    }
-
-    function load(src, label) {
-      var i = new Image();
-      i.onload = function () {
-        img = i; stage.hidden = false;
-        pts = []; scalePts = [];
-        /* The canvas keeps the photograph's aspect so a rim traced on it is the
-           rim, not a stretched one. */
-        sCanvas.height = Math.round(900 * (i.naturalHeight / i.naturalWidth));
-        draw(); setMode('trace');
-        pmsg.textContent = label; pmsg.className = 'fmsg ok';
-        preview();
-      };
-      i.onerror = function () { pmsg.textContent = 'could not read that image'; pmsg.className = 'fmsg bad'; };
-      i.src = src;
-    }
-
-    document.getElementById('spa-use-pool-photo').addEventListener('click', function () {
-      var pool = document.getElementById('shape-canvas');
-      if (!pool || !window.__poolPhotoSrc) {
-        pmsg.textContent = 'load a photograph in the pool section first';
-        pmsg.className = 'fmsg bad'; return;
-      }
-      load(window.__poolPhotoSrc, 'using the pool photograph');
-    });
-
-    document.getElementById('spa-file').addEventListener('change', function (e) {
-      var f = e.target.files && e.target.files[0];
-      if (!f) return;
-      pmsg.textContent = 'reading…'; pmsg.className = 'fmsg';
-      var fr = new FileReader();
-      fr.onload = function () { load(fr.result, 'using a separate photograph of the spa'); };
-      fr.readAsDataURL(f);
-    });
-
-    sCanvas.addEventListener('click', function (e) {
-      if (!img) return;
-      var r = sCanvas.getBoundingClientRect();
-      var p = [(e.clientX - r.left) * sCanvas.width / r.width,
-               (e.clientY - r.top) * sCanvas.height / r.height];
-      if (mode === 'trace') pts.push(p);
-      else { if (scalePts.length >= 2) scalePts = []; scalePts.push(p); }
-      draw(); preview();
-    });
-
-    document.getElementById('spa-mode-trace').addEventListener('click', function () { setMode('trace'); });
-    document.getElementById('spa-mode-scale').addEventListener('click', function () { setMode('scale'); });
-    document.getElementById('spa-undo').addEventListener('click', function () {
-      (mode === 'trace' ? pts : scalePts).pop(); draw(); preview();
-    });
-    document.getElementById('spa-clear').addEventListener('click', function () {
-      pts = []; scalePts = []; draw(); preview();
-    });
-    if (ftIn) ftIn.addEventListener('input', preview);
-
-    /* Exposed so the shell picker and the tracer feed the same calculation:
-       whichever produced an outline last is the one that counts. */
-    window.__spaTrace = function () {
-      if (pts.length < 3 || scalePts.length < 2) return null;
-      var d = Math.hypot(scalePts[0][0] - scalePts[1][0], scalePts[0][1] - scalePts[1][1]);
-      var ft = parseFloat(ftIn.value) || 0;
-      if (!(d > 0 && ft > 0)) return null;
-      var k = ft / d;
-      return pts.map(function (p) { return [p[0] * k, p[1] * k]; });
-    };
-  })();
-
-  calc.addEventListener('click', function () {
-    if (!API) return;
-    msg.textContent = 'calculating…'; msg.className = 'fmsg';
-    fetch('/api/pool-shape/compute', {method: 'POST', headers: postHeaders(),
-                                      body: JSON.stringify(record())})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        var s = res.j.spa;
-        if (!s) throw new Error('the server did not return a spa figure');
-        ver.hidden = false;
-        ver.innerHTML =
-          '<div class="v-head"><b>' + Math.round(s.gallons).toLocaleString() +
-          ' gal</b><span>the spa on its own</span></div>' +
-          '<div class="v-split"><span class="eff"><b>' + Math.round(s.area_sqft) +
-          '</b>sq ft of water</span><span class="eff"><b>' +
-          Math.round(s.bench_sqft) + '</b>sq ft of bench, ' +
-          Math.round(s.bench_sqft / s.area_sqft * 100) + '% of it</span></div>' +
-          '<p class="v-why">Treated as a plain box it would read ' +
-          Math.round(s.as_box_gallons).toLocaleString() + ' gal — ' +
-          Math.round((s.as_box_gallons / s.gallons - 1) * 100) +
-          '% high. The bench is the difference, and it is why spa volumes are ' +
-          'usually overstated.</p>';
-        msg.textContent = save ? 'calculated — not saved yet' : 'calculated';
-        msg.className = 'fmsg ok';
-        if (save) save.disabled = false;
-        if (window.recordVolume) window.recordVolume('spa', s.gallons, 'shell');
-        ver.scrollIntoView({behavior: 'smooth', block: 'center'});
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-})();
-
-/* ------------------------------------------------- pending control state ---
-   A command can succeed and the page still show the old state, because what
-   the page shows is the last SAMPLE and samples arrive every fifteen minutes.
-   For up to a quarter of an hour a switch that was just turned on reads as
-   off — which looks exactly like a command that failed, and is the single
-   most misleading thing this interface could do.
-
-   So anything asked for but not yet seen in a reading is marked waiting, in
-   the same amber everywhere it appears: the control card, the pill on it, and
-   the strip on Home. The server works out which devices those are by comparing
-   the command log against the newest sample; the browser only paints it. */
-(function () {
-  /* Paints BOTH facts: what is still waiting, and what the panel currently
-     says. It used to paint only "waiting" and lean on location.reload() to
-     deliver the confirmed state — which made the whole mechanism depend on a
-     page load landing and being fresh. A browser holding the pre-command
-     render then showed "waiting" for ever with nothing wrong anywhere else.
-     Painting the confirmed state directly removes that dependency, and keeps
-     scroll position and anything half-typed. */
-  function paint(pending, states, setpoints) {
-    pending = pending || {};
-    states  = states  || {};
-    /* The setpoint VALUES, which are a different question from the on/off
-       states beside them and used to be compared against them. */
-    setpoints = setpoints || {};
-
-    function set(el, state, label) {
-      if (!el) return;
-      el.className = 'st st-' + state;
-      el.textContent = label;
-    }
-
-    /* WHAT THIS PAGE ASKED FOR OUTRANKS WHAT THE SERVER REMEMBERS.
-       `marked` is what somebody pressed in THIS tab. A device stays waiting
-       until the panel's own reported state matches what was asked — not until
-       the server stops listing it as pending.
-
-       Both symptoms came from trusting the server's list alone. Between
-       pressing a control and the server registering the command there is a
-       window where it is absent from `pending`, and the stale sample in
-       `states` then overwrote "waiting" with the OLD value — a control that
-       had just been switched on read as off. The same list is lost entirely
-       when the container restarts, since it lives in memory. And in the other
-       direction a reported state can run ahead of the fixture, which is how a
-       light showed on before it visibly was.
-
-       Matching on the value is the only rule that is right in all three
-       cases. */
-    function stateOf(dev) {
-      var want = marked[dev];
-      var got  = states[dev];
-      if (want !== undefined) {
-        if (got === undefined) {
-          /* No column reports this device, so there is nothing to match
-             against; defer to the server, which expires them. */
-          return pending[dev] !== undefined ? ['pending', want] : null;
-        }
-        if (String(got) !== String(want)) return ['pending', want];
-        return [got, got];              /* the panel agrees: confirmed */
-      }
-      if (pending[dev] !== undefined) return ['pending', pending[dev]];
-      if (got) return [got, got];
-      return null;
-    }
-
-    /* A setpoint is confirmed by the panel reporting THAT SETPOINT back, not by
-       its on/off column. This compared the commanded '88' against the heater's
-       state 'on', never matched, and left the card reading "set to 88, waiting"
-       until the twenty-minute cap while the panel had agreed within a second. */
-    function setpointOf(dev) {
-      var want = markedSet[dev];
-      var got  = setpoints[dev];
-      if (want === undefined) return null;
-      if (got === undefined || got === '') {
-        return pending[dev] !== undefined ? ['pending', want] : null;
-      }
-      return Number(got) === Number(want) ? ['ok', got] : ['pending', want];
-    }
-
-    document.querySelectorAll('.ctl[data-device]').forEach(function (row) {
-      var dev = row.dataset.device;
-      var isSet = row.classList.contains('set');
-
-      if (isSet) {
-        /* The on/off badge keeps saying whether the heater is RUNNING. It used
-           to be overwritten by setpoint progress, so for twenty minutes the one
-           card that could answer "is the most expensive thing in the pool on"
-           answered a different question instead. */
-        /* And now that a heater has a switch of its own, its badge follows a
-           press the way a switch's does: "on, waiting" until the panel says so,
-           rather than the last report's "off" a second after "Spa heater on". */
-        var rs = stateOf(dev);
-        if (rs) {
-          row.dataset.state = rs[0];
-          set(row.querySelector('.st'), rs[0],
-              rs[0] === 'pending' ? rs[1] + ', waiting'
-            : rs[0] === 'unknown' ? 'no reading' : rs[1]);
-        }
-        /* "now 88" was baked into the file by whichever process rendered it and
-           never refreshed, so an open tab showed an arbitrarily old setpoint --
-           the rule CLAUDE.md states, broken for exactly the four numbers added
-           to make setpoints readable. */
-        var cur = setpoints[dev];
-        var note = row.querySelector('.c-note');
-        if (note && cur !== undefined) {
-          if (cur === '') { note.textContent = 'setpoint not reported'; note.className = 'c-note dim'; }
-          else            { note.textContent = 'now ' + cur;            note.className = 'c-note'; }
-          row.dataset.current = cur;
-        }
-        /* Refill the box only when nobody is typing in it and nothing is
-           waiting -- overwriting a half-typed number would be worse than a
-           stale one. */
-        var inp = row.querySelector('.ctl-val');
-        if (inp && document.activeElement !== inp && markedSet[dev] === undefined
-            && cur !== undefined && cur !== '') inp.value = cur;
-
-        var r = setpointOf(dev);
-        var wait = row.querySelector('.sp-wait');
-        if (wait) {
-          if (!r)                  { wait.hidden = true; }
-          else if (r[0] === 'ok')  { wait.hidden = false; wait.className = 'st st-on sp-wait';
-                                     wait.textContent = 'set to ' + r[1]; }
-          else                     { wait.hidden = false; wait.className = 'st st-pending sp-wait';
-                                     wait.textContent = 'set to ' + r[1] + ', waiting'; }
-        }
-        return;
-      }
-
-      var r2 = stateOf(dev);
-      if (!r2) return;
-      row.dataset.state = r2[0];
-      set(row.querySelector('.st'), r2[0],
-          r2[0] === 'pending' ? 'set to ' + r2[1] + ', waiting'
-        : r2[0] === 'unknown' ? 'no reading' : r2[1]);
-    });
-
-    /* The strip on Home carries the control name alongside the sample column,
-       so this needs no second mapping table. */
-    document.querySelectorAll('.nowstrip .st[data-device]').forEach(function (chip) {
-      var r = stateOf(chip.dataset.device);
-      if (!r) return;
-      chip.className = 'st st-' + r[0];
-      var i = chip.querySelector('i');
-      if (i) i.textContent = r[0] === 'pending' ? r[1] + ', waiting'
-                           : r[0] === 'unknown' ? 'no reading' : r[1];
-    });
-  }
-
-  fetch('/api/health', {cache: 'no-store'})
-    .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
-    .then(function (j) {
-      paint(j.pending, j.states, (j.states || {}).setpoints);
-      /* Painted once and then abandoned, which is how a command issued from
-         another tab, another device, or before this page loaded came to sit
-         amber for ever. The poll below only ever started from markPending(),
-         so "waiting" that this tab did not itself create was never watched by
-         anything and never cleared. Adopt the server's list and watch it the
-         same way. */
-      adoptPending(j.pending);
-    })
-    .catch(function () {});
-
-  /* Pressing a button marks its own card immediately rather than waiting for
-     the next /api/health. The optimistic mark is safe because it only ever
-     says "waiting", never "on" — the confirmed state still comes from a
-     reading, and if the command silently did nothing this reverts to the real
-     state on the next load rather than lying persistently. */
-  /* Which devices this page has optimistically marked. A single boolean was
-     wrong: it guarded ONE poll loop, so pressing a second control while the
-     first was still confirming marked the second pending and started nothing
-     to watch it — and when the first resolved the flag cleared, leaving the
-     second painted "waiting" for ever with no poll left running. A set, and
-     one loop that runs while the set is non-empty. */
-  var marked = {};
-  /* Setpoint marks are kept apart from switch marks because they are confirmed
-     against a different field. Merging them is what let '88' be compared to
-     'on'. */
-  var markedSet = {};
-  var looping = false;
-
-  function loop(t0) {
-    if (Object.keys(marked).length === 0 && Object.keys(markedSet).length === 0) {
-      looping = false; return; }
-    /* The server's number, shipped into the page rather than a second one
-       typed here. This watch ran for 20 minutes against a server that gives up
-       after 4, so the tab that sent a command claimed it was still waiting for
-       sixteen minutes after every other view had stopped saying so. */
-    if (Date.now() - t0 > PENDING_GIVES_UP_MS) {
-      /* Giving up is a result too, and the sentence beside the badge has to
-         hear about it -- otherwise it keeps promising a confirmation that is
-         no longer coming. */
-      Object.keys(marked).concat(Object.keys(markedSet)).forEach(function (d) {
-        note(d, false);
-      });
-      marked = {}; markedSet = {}; looping = false; return; }
-
-    /* Fast at first, then slow down. The Pi reads the panel back and pushes a
-       reading within a second or two of obeying, so the answer is usually
-       already there by the second check. A minute between checks would make a
-       one-second confirmation feel like a one-minute one; checking fast for
-       ever would hammer the server all night over a command that did not take. */
-    var age = Date.now() - t0;
-    var wait = age < 30000 ? 1500 : (age < 180000 ? 10000 : 60000);
-
-    fetch('/api/health', {cache: 'no-store'})
-      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
-      .then(function (j) {
-        /* Paint on EVERY check, not only at the end: the confirmed state lands
-           in the page the moment the panel reports it, with no reload, so
-           nothing depends on a page load being fresh. */
-        paint(j.pending, j.states, (j.states || {}).setpoints);
-        /* Drop a device only when the PANEL agrees with what was asked. The
-           server dropping it from `pending` is not enough — it does that on a
-           restart too, and on the four-minute give-up. */
-        var sps = (j.states || {}).setpoints || {};
-        Object.keys(markedSet).forEach(function (d) {
-          if (sps[d] !== undefined && sps[d] !== ''
-              && Number(sps[d]) === Number(markedSet[d])) {
-            delete markedSet[d]; note(d, true);
-          }
-        });
-        var st = j.states || {};
-        Object.keys(marked).forEach(function (d) {
-          if (st[d] !== undefined && String(st[d]) === String(marked[d])) {
-            delete marked[d]; note(d, true);
-          } else if (st[d] === undefined &&
-                     (!j.pending || j.pending[d] === undefined)) {
-            /* No column reports this device, so the server dropping it is the
-               only signal there is. That is not the panel agreeing, and the
-               message must not claim it was. */
-            delete marked[d]; note(d, null);
-          }
-        });
-        setTimeout(function () { loop(t0); }, wait);
-      })
-      .catch(function () { setTimeout(function () { loop(t0); }, wait); });
-  }
-
-  /* ---------------------------------------- the command log, fetched ---
-     Rendered empty on purpose. It used to be baked in from the rendering
-     process's in-memory ring, and cron renders from a DIFFERENT process whose
-     ring is empty -- so twice a day the page wiped the history and announced a
-     restart that had not happened.
-
-     Two sources, labelled. The session ring carries what the agent replied,
-     which audit.csv does not; audit.csv survives the restart, which the ring
-     does not. Showing only one of them is how the table came to promise a
-     durable record it gave nobody a way to read. */
-/* priv:start */
-  /* The command log is an authenticated-build panel. paint() and the Home strip
-     above it are deliberately shared -- the public page shows equipment state --
-     but this fetches a gated endpoint for a section the public build does not
-     contain, so it is stripped rather than left to 403 into a dead table. */
-  /* THE PAGE CURSOR LIVES OUT HERE, and that is not a style choice. Declared
-     inside loadHistory() it was reset to 1 by the very function the Older
-     button calls, so the table redrew page one for ever and the button looked
-     broken rather than being broken. */
-  var page = 1;
-
-  function loadHistory() {
-    var tb = document.getElementById('ctl-hist');
-    var note = document.getElementById('ctl-hist-note');
-    if (!tb) return;
-
-    /* Built as DOM nodes with textContent, not as an HTML string. Every value
-       here came off the wire -- a command's `by` is an identity from a proxy
-       header and a refusal is the agent's own words -- and there is no escaper
-       in this script to reach for. textContent cannot be talked into markup. */
-    /* A CELL IS A STRING OR {cls, text}, AND THE TEST WAS ON THE WRONG KEY.
-       `if (c && c.cls)` asks whether the cell carries a CLASS, not whether it
-       is an object -- so {cls: '', text: 'no reply recorded'} fell through to
-       String(c) and the table printed "[object Object]". That is precisely the
-       cell a command with no recorded acknowledgement produces, which is every
-       command in audit.csv whose ack is outside the window. Measured in
-       Chromium on the row a restart leaves behind. */
-    function row(cells, cls) {
-      var tr = document.createElement('tr');
-      if (cls) tr.className = cls;
-      cells.forEach(function (c) {
-        var td = document.createElement('td');
-        if (c && typeof c === 'object') {
-          if (c.cls) td.className = c.cls;
-          td.textContent = c.text == null ? '' : String(c.text);
-        } else td.textContent = c == null ? '' : String(c);
-        tr.appendChild(td);
-      });
-      return tr;
-    }
-
-    /* Retried once. This server speaks HTTP/1.0 -- it cannot speak 1.1 while
-       the agent's SSE stream sends no Content-Length -- so every response closes
-       its socket, and a browser reusing a connection for the burst of fetches
-       this page fires at load loses one of them outright (ERR_EMPTY_RESPONSE).
-       The pending poll never noticed because it retries on a timer; a one-shot
-       load did, and reported "the command log could not be read" on nearly
-       every visit while the endpoint was answering perfectly. One retry, then
-       the honest message. */
-    function ask(tries) {
-      return fetch('/api/commands' + params(), {cache: 'no-store'})
-        .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
-        .catch(function (e) {
-          if (tries > 0 && typeof e !== 'number') {
-            return new Promise(function (res) { setTimeout(res, 250); }).then(function () {
-              return ask(tries - 1);
-            });
-          }
-          return Promise.reject(e);
-        });
-    }
-
-    /* THE SERVER MERGES, FILTERS AND PAGINATES, and this draws what comes
-       back. It used to merge three sources here and cap each one separately --
-       which is fine until there is a filter, and then it is not: a filter
-       applied to the slice the page happens to hold searches part of the
-       record and reports a count for the whole of it. See switchlog.activity.
-
-       The cells arrive composed, for the same reason the control banners are
-       rendered in Python: one language per sentence. */
-    function params() {
-      var g = function (id) {
-        var el = document.getElementById(id);
-        return el ? el.value : '';
-      };
-      var q = ['page=' + page];
-      if (g('ctl-f-device')) q.push('device=' + encodeURIComponent(g('ctl-f-device')));
-      if (g('ctl-f-how')) q.push('how=' + encodeURIComponent(g('ctl-f-how')));
-      /* "all" is the absence of a window, not a value to send. */
-      if (g('ctl-f-days') && g('ctl-f-days') !== 'all') {
-        q.push('days=' + encodeURIComponent(g('ctl-f-days')));
-      }
-      return '?' + q.join('&');
-    }
-
-    ask(1)
-      .then(function (j) {
-        var a = j.activity || {rows: [], matched: 0, total: 0, page: 1, pages: 1,
-                               from: 0, to: 0};
-        tb.textContent = '';
-        a.rows.forEach(function (r) {
-          tb.appendChild(row([r.when, r.what, r.how, r.by,
-                              {cls: r.cls, text: r.result}], r.dim ? 'dim' : ''));
-        });
-        if (!a.rows.length) {
-          var tr = document.createElement('tr');
-          var td = document.createElement('td');
-          td.colSpan = 5; td.className = 'empty';
-          /* TWO EMPTY STATES, BECAUSE THEY MEAN DIFFERENT THINGS. "nothing
-             matched" is a filter to widen; "nothing happened" is a claim about
-             the pool. Rendering one sentence for both is how a filter comes to
-             look like an outage. */
-          td.textContent = a.total
-            ? 'No activity matches these filters — ' + a.total
-              + ' change(s) are in the record.'
-            : 'No circuit has changed state in the record — nothing through '
-              + 'poolhound, and nothing the fifteen-minute samples caught at '
-              + 'the panel.';
-          tr.appendChild(td); tb.appendChild(tr);
-        }
-        var pg = document.getElementById('ctl-page');
-        if (pg) {
-          pg.textContent = a.matched
-            ? 'Showing ' + a.from + '–' + a.to + ' of ' + a.matched
-              + (a.matched === a.total ? '' : ' matching, out of ' + a.total)
-              + ' · page ' + a.page + ' of ' + a.pages
-            : '';
-        }
-        var prev = document.getElementById('ctl-prev');
-        var next = document.getElementById('ctl-next');
-        /* DISABLED, not hidden: a control that vanishes at the end of the list
-           moves the one beside it under the pointer. */
-        if (prev) prev.disabled = a.page <= 1;
-        if (next) next.disabled = a.page >= a.pages;
-        page = a.page;
-        if (note) {
-          note.textContent =
-            'The process log is held in memory and starts empty after a '
-            + 'restart; audit.csv on the share is the record that survives, and '
-            + 'changes made at the panel are read back out of samples.csv. '
-            + (a.note || '');
-        }
-      })
-      .catch(function (e) {
-        tb.textContent = '';
-        var tr = document.createElement('tr');
-        var td = document.createElement('td');
-        td.colSpan = 5; td.className = 'empty';
-        td.textContent = 'The switch log could not be read'
-          + (e === 403 ? ' — this account may not see it.' : '.');
-        tr.appendChild(td); tb.appendChild(tr);
-      });
-  }
-
-  /* WIRED ONCE, NOT ON EVERY LOAD. loadHistory() runs again on every filter
-     change and after every command, so binding inside it would stack a
-     listener per reload and fire the fetch 2, 4, 8 times. A flag on the
-     element is the cheapest honest guard. */
-  ['ctl-f-device', 'ctl-f-how', 'ctl-f-days'].forEach(function (id) {
-    var el = document.getElementById(id);
-    if (!el || el.dataset.wired) return;
-    el.dataset.wired = '1';
-    /* Back to the first page: page 7 of an unfiltered log is rarely a page of
-       the filtered one, and landing past the end would read as "nothing
-       matched" when the filter had matched plenty. */
-    el.addEventListener('change', function () { page = 1; loadHistory(); });
-  });
-  [['ctl-prev', -1], ['ctl-next', 1]].forEach(function (pair) {
-    var el = document.getElementById(pair[0]);
-    if (!el || el.dataset.wired) return;
-    el.dataset.wired = '1';
-    el.addEventListener('click', function () {
-      page = Math.max(1, page + pair[1]);
-      loadHistory();
-    });
-  });
-
-  loadHistory();
-  window.reloadHistory = loadHistory;
-/* priv:end */
-
-  /* The one place that tells a control form how its command ended.
-     `agreed` is true when the PANEL reported what was asked, false when the
-     twenty-minute watch expired without that, and null when the device reports
-     no state at all and there is nothing to confirm against. Three outcomes,
-     three sentences -- rather than one sentence written at send time and never
-     revisited. */
-  function note(device, agreed) {
-    if (window.notePanelResult) window.notePanelResult(device, agreed);
-  }
-
-  /* A command this tab did not send is still a command somebody is waiting on.
-     Seeds the watch from the server's own pending list so the amber badge that
-     /api/health painted on load is actually followed to its conclusion. */
-  function adoptPending(pending) {
-    if (!pending) return;
-    var found = false;
-    document.querySelectorAll('.ctl[data-device]').forEach(function (row) {
-      var dev = row.dataset.device;
-      if (pending[dev] === undefined) return;
-      /* A heater card is both: "on"/"off" is its switch, a number its setpoint. */
-      var isState = pending[dev] === 'on' || pending[dev] === 'off';
-      if (row.classList.contains('set') && !isState) {
-        if (markedSet[dev] === undefined) { markedSet[dev] = String(pending[dev]); found = true; }
-      } else if (marked[dev] === undefined) {
-        marked[dev] = String(pending[dev]); found = true;
-      }
-    });
-    if (found && !looping) { looping = true; loop(Date.now()); }
-  }
-
-  window.markPending = function (device, want, isSetpoint) {
-    var o = {}; o[device] = want;
-    if (isSetpoint) { markedSet[device] = want; paint(o, null, null); }
-    else            { marked[device] = want;    paint(o, null, null); }
-    if (looping) return;
-    looping = true;
-    loop(Date.now());
-  };
-})();
-
-
-/* --------------------------------------------------- the identity menu ---
-   Clicking your own name is where people look for the way out, so that is
-   what it does. The menu closes on Escape, on a click elsewhere and on
-   losing focus, because a popover that only closes by reopening it is the
-   kind of thing that gets left hanging over the page. */
-(function () {
-  var btn = document.getElementById('whoami');
-  var menu = document.getElementById('whomenu');
-  if (!btn || !menu) return;
-
-  function open(on) {
-    menu.hidden = !on;
-    btn.setAttribute('aria-expanded', on ? 'true' : 'false');
-  }
-  btn.addEventListener('click', function (e) {
-    e.stopPropagation();
-    open(menu.hidden);
-  });
-  document.addEventListener('click', function (e) {
-    if (!menu.hidden && !menu.contains(e.target)) open(false);
-  });
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && !menu.hidden) { open(false); btn.focus(); }
-  });
-})();
-
-/* priv:start */
-/* ------------------------------------------------------ lab corrections ---
-   Recording that a reading is wrong. The field row only appears for the one
-   action that needs it, because three inputs that are irrelevant two thirds of
-   the time is how a form teaches people to ignore it. */
-(function () {
-  var save = document.getElementById('corr-save');
-  if (!save) return;
-  var act = document.getElementById('corr-action');
-  var setrow = document.getElementById('corr-setrow');
-  var msg = document.getElementById('corr-msg');
-
-  function sync() { setrow.hidden = act.value !== 'set'; }
-  act.addEventListener('change', sync); sync();
-
-  save.addEventListener('click', function () {
-    if (!API) { msg.textContent = 'Needs the write API.'; msg.className = 'fmsg bad'; return; }
-    var body = {
-      source:   document.getElementById('corr-source').value,
-      measured: document.getElementById('corr-measured').value.trim(),
-      action:   act.value,
-      field:    document.getElementById('corr-field').value.trim(),
-      value:    document.getElementById('corr-value').value.trim(),
-      note:     document.getElementById('corr-note').value.trim()
-    };
-    if (!body.measured) {
-      msg.textContent = 'Which reading? Copy its date from the table.';
-      msg.className = 'fmsg bad'; return;
-    }
-    /* A drop changes what every chart and every target is computed from, so it
-       is worth one sentence of friction. */
-    if (body.action === 'drop' && !confirm(
-          'This reading will be left out of the tiles, the charts, the targets ' +
-          'and the tables.\\n\\nThe original stays in the file and this can be ' +
-          'undone.\\n\\nIgnore the reading from ' + body.measured + '?')) return;
-
-    msg.textContent = 'recording…'; msg.className = 'fmsg';
-    fetch('/api/lab-correction', {method: 'POST', headers: postHeaders(),
-                                  body: JSON.stringify(body)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        if (wroteOk(msg, res.j, 'recorded')) {
-          setTimeout(function () { location.reload(); }, 900);
-        }
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-})();
-
-/* --------------------------------------------------------- editing a dose ---
-   Unlike a lab result this row is OUR record of something we did, so it is
-   edited in place: nothing will put a wrong amount back. Clicking Edit loads
-   the row into the form above rather than opening a second one, so there is
-   one set of inputs and one set of validation. */
-(function () {
-  var form = document.getElementById('chem-form');
-  if (!form) return;
-
-  document.querySelectorAll('.dose-edit').forEach(function (b) {
-    b.addEventListener('click', function () {
-      var r = b.closest('tr');
-      var g = function (n) { return (r.querySelector('[data-f=' + n + ']') || {}).textContent || ''; };
-      form.querySelector('[name=chemical]').value = b.dataset.chemical || '';
-      form.querySelector('[name=amount]').value = b.dataset.amount || '';
-      form.querySelector('[name=unit]').value = b.dataset.unit || '';
-      var pct = form.querySelector('[name=pct]'); if (pct) pct.value = b.dataset.pct || '';
-      var note = form.querySelector('[name=note]'); if (note) note.value = b.dataset.note || '';
-      /* The field is name="ts" (panels.py). This looked for [name=when], matched
-         nothing, and left the box showing the render-time "now" while the
-         message beside it named the dose being edited — then dropped the typed
-         time on submit and said "changed". */
-      var when = form.querySelector('[name=ts]'); if (when) when.value = (b.dataset.ts || '').slice(0, 16);
-      form.dataset.editing = b.dataset.ts;
-      /* The row's own id, which is what the server matches on. Kept beside the
-         timestamp rather than replacing it: the timestamp is what the message
-         below shows a person, and what they may edit. */
-      if (b.dataset.id) { form.dataset.editingId = b.dataset.id; }
-      else { delete form.dataset.editingId; }
-      var sub = form.querySelector('button[type=submit]');
-      if (sub) sub.textContent = 'Save the change';
-      var m = document.getElementById('chem-msg');
-      if (m) { m.textContent = 'editing the dose from ' + (b.dataset.ts || '').slice(0, 16) +
-                               ' — press Escape to start a new one instead';
-               m.className = 'fmsg'; }
-      form.scrollIntoView({behavior: 'smooth', block: 'center'});
-      form.querySelector('[name=amount]').focus();
-    });
-  });
-
-  /* Escape abandons the edit. Without it the only way out of edit mode is to
-     save something, which is a trap when you opened it by mistake. */
-  document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Escape' || !form.dataset.editing) return;
-    delete form.dataset.editing;
-    delete form.dataset.editingId;
-    var sub = form.querySelector('button[type=submit]');
-    if (sub) sub.textContent = 'Log it';
-    var m = document.getElementById('chem-msg');
-    if (m) { m.textContent = 'new dose'; m.className = 'fmsg'; }
-  });
-})();
-/* priv:end */
-
-/* ------------------------------------------------- write API, if it is up ---
-   The forms are useless without somewhere to write. Rather than show a Save
-   button that silently does nothing when the page is opened off disk, ask once
-   and let the CSS switch the forms into their command-line equivalent. */
-/* Three different facts, kept apart because they used to be one.
-   API      the server answered, so the calculator's public routes will work
-   CANWRITE we hold a session token, so a gated write will be accepted
-   PUBLIC   this is the public deployment rather than a workstation
-   Conflating the first two told an anonymous visitor "saving enabled" while
-   every write they attempted would be refused; separating them keeps the
-   calculator working for everybody, which is the point of it being public. */
-var API = false, TOKEN = null, CANWRITE = false, PUBLIC = false, ROLE = 'view';
-/* The levels in order, from access.LEVELS, so the page and the server cannot
-   disagree about which of them outranks which. RANK is set once the answer
-   arrives; until then the page assumes the least, because a control enabled
-   before we know is a control enabled for somebody who may not use it. */
-var LEVELS = @@role_levels@@, RANK = 0;
-/* How long the server will go on calling a command "waiting". commands.py owns
-   it; this is the same number, not a second opinion. */
-var PENDING_GIVES_UP_MS = @@pending_gives_up_ms@@;
-fetch('/api/health', {cache: 'no-store'})
-  .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
-  .then(function (j) {
-    API = true;
-    /* The token is minted per server process and handed out only here. A
-       cross-origin page cannot read this response — no CORS headers are sent —
-       which is what makes requiring it on writes a real defence rather than a
-       formality. */
-    TOKEN = j.token;
-    CANWRITE = !!j.token;
-    PUBLIC = !!j.public;
-    /* What this reader may DO, as opposed to whether they are signed in. The
-       page is one file for everybody -- a render serves all of them -- so it
-       cannot be built per person and has to ask. The server refuses regardless;
-       this only stops somebody pressing a button that was always going to be
-       refused, the same relationship the two builds have with the proxy. An
-       older server sends no role, and 'admin' keeps it behaving as it did. */
-    /* Clamped to the levels the server declares. This used to fall back to the
-       HIGHEST level when the answer was not one it recognised, and the two
-       tests below it named only the two levels it knew -- so any other value
-       locked NOTHING and left every control on the page enabled. A fourth level
-       added to the server, a typo in a config, a truncated response: each of
-       them read as full access. The point of asking is to be more careful than
-       the page can be on its own, and it was less.
-       (The selftest asserts the old spelling is absent from this file, so it is
-       described here rather than quoted -- a comment naming it would fail the
-       very check that keeps it gone.) */
-    ROLE = LEVELS.indexOf(j.role) >= 0 ? j.role : 'view';
-    RANK = LEVELS.indexOf(ROLE);
-    document.body.classList.add(CANWRITE ? 'has-api' : 'no-api');
-    document.body.classList.add('role-' + ROLE);
-    /* THREE LEVELS, NOT TWO. This tested only for 'view', so an `operate` user
-       -- who may switch the spa and log a dose but not change settings or touch
-       credentials -- was shown Settings, Notifications and the credential store
-       fully enabled, with "saving enabled" in the status line, and then got
-       `403 this needs admin access and you have operate` on submit. The server
-       was right; the page was the half that lied.
-
-       Disabled rather than hidden, deliberately: a control that is missing reads
-       as a product that cannot do the thing, and somebody who may not change a
-       setting should still see that the setting exists. The refusal is still the
-       boundary -- this only stops a press that was always going to be refused. */
-    /* DERIVED, NOT TYPED. These two strings were written by hand here, and a
-       hand-written list of "every control that writes" is wrong the moment
-       somebody adds one -- three already were: the Refresh control, which
-       spends WaterGuru API calls; the lab-correction form, which changes what
-       every chart and every target is computed from; and the calculator's two
-       Save buttons, which set the volume every dose is figured against. Each
-       was live for a `view` reader and answered 403 on press, which reads as a
-       broken button rather than as a permission.
-       They now come from access.ROLE_UI, keyed by route, and the build refuses
-       to render if a gated route the script fetches has no entry there. */
-    var OPERATE = @@role_operate@@;
-    var ADMIN   = @@role_admin@@;
-    /* A LATCH, NOT A ONE-SHOT.
-       This ran once, when /api/health answered, and set .disabled = true. Six
-       later handlers set .disabled = false on the same elements and each undid
-       it for a reader who may not use them:
-         - the agent-connection poll re-enables every control button the moment
-           an agent connects, so a `view` reader's whole control panel came back
-           to life a few seconds after it was dimmed -- the worst of the six, and
-           the one that made the dimming look like it worked;
-         - the calculator's two Save buttons ship disabled and are enabled once
-           a volume has been computed, so a `view` reader who drew a shape got a
-           live "Use it as the pool volume";
-         - the refresh menu's per-source options, the credential "forget"
-           button, and the dose-delete button on its error path.
-       Ordering cannot fix this -- the re-enables are asynchronous and happen
-       whenever the pool's state changes. So the element itself refuses: an own
-       accessor that reports disabled and swallows writes, shadowing the
-       prototype's. The other handlers go on doing what they do and it has no
-       effect. The refusal at the server is still the boundary; this is the
-       courtesy actually behaving like one. */
-    function lockOut(sel) {
-      document.querySelectorAll(sel).forEach(function (el) {
-        el.disabled = true;
-        try {
-          Object.defineProperty(el, 'disabled', {
-            configurable: true,
-            get: function () { return true; },
-            set: function () {}
-          });
-        } catch (e) { /* the plain disable above still stands */ }
-      });
-    }
-    /* An anchor has no .disabled -- setting it is a silent no-op, which is how a
-       view-only reader kept a working "download the whole history" link. The
-       download links are hidden instead.
-
-       Selected by CLASS, not by href. Naming the export route here put its
-       literal path into the shared page script and the public build refused to
-       be written -- correctly: that assertion exists so a gated endpoint cannot
-       be spelled out in a file served to anonymous readers, and the right
-       answer is to stop spelling it rather than to spell it more cleverly.
-       (The first version of this comment named the route too, and was caught
-       by the same check. The assertion does not care why the string is there.) */
-    function hideDownloads() {
-      document.querySelectorAll('a.dt-get').forEach(
-        function (el) { el.hidden = true; });
-    }
-    /* Stated as what this reader MAY do, not as what each named role may not.
-       The old spelling tested `=== 'view'` and `=== 'operate'` and so left an
-       unknown role with everything enabled; asking whether we are at least
-       `operate` locks the unknown out by default, which is the direction the
-       server already fails in (a route missing from NEEDS requires admin). */
-    if (RANK < LEVELS.indexOf('operate')) lockOut(OPERATE);
-    if (RANK < LEVELS.indexOf('admin'))   { lockOut(ADMIN); hideDownloads(); }
-    /* The note says which level, because it used to say "view-only access" to
-       everybody below admin -- so an `operate` reader, looking at a Pool
-       control tab that was fully enabled FOR THEM, was told they could not use
-       it. A sentence contradicting the controls beside it is worse than no
-       sentence: it teaches people the page is wrong about permissions, which
-       is the one thing it has to be believed about. */
-    if (RANK < LEVELS.indexOf('admin')) {
-      document.querySelectorAll('.role-note').forEach(function (el) {
-        var w = el.querySelector('.role-note-what');
-        if (w) w.textContent = (ROLE === 'view')
-          ? 'view-only access: you can read this tab and change nothing on it.'
-          : 'operate access: you can act on the pool, and not change settings, '
-          + 'credentials or the stored history.';
-        el.hidden = false;
-      });
-    }
-    /* "AM I SIGNED IN" IS ASKED BEFORE "WHAT MAY I DO". This tested ROLE first
-       and fell through to the read-only cases last, which was survivable only
-       while an unknown role defaulted to 'admin'. The moment that default was
-       corrected to 'view' -- to stop an unrecognised role unlocking everything
-       -- this line began telling every anonymous visitor to the PUBLIC site
-       "signed in - view only". They are not signed in, and the page saying so
-       is exactly the kind of thing that makes a reader distrust everything else
-       on it. Two independent facts were being read off one variable.
-
-       CANWRITE is the right first question: it means a session token was
-       issued, which the server does only for somebody it will accept writes
-       from. A workstation (`local`, not "signed in", but holding a token)
-       therefore still reads "saving enabled", as it did before. */
-    var s = document.getElementById('api-state');
-    if (s) s.textContent =
-          !CANWRITE            ? (PUBLIC ? 'read-only'
-                                         : 'read-only (run bin/serve to enable saving)')
-        : (ROLE === 'view')    ? 'signed in \u2014 view only'
-        : (ROLE === 'operate') ? 'signed in \u2014 pool and doses, not settings'
-        :                        'saving enabled';
-    /* Show who the proxy says you are. Not decoration: if this is blank on a
-       page reached over the internet, the Entra layer in front is not passing
-       an identity and every write is about to be refused — far easier to
-       understand here than as a 401 after filling in a form.
-
-       THE SERVER SAYS WHETHER YOU ARE SIGNED IN; the page does not work it out
-       from the name. This compared j.user against the loopback sentinel,
-       which is a test the OTHER not-a-person answer also passes — so an
-       anonymous visitor saw that word where a username goes and was handed
-       a sign-out control, which the comment just below already called out
-       as the thing not to do. Five Python call sites had the same bug; this
-       was the sixth, and the only one on this side of the wire. */
-    var w   = document.getElementById('whoami');
-    var box = document.getElementById('whobox');
-    if (w && j.signed_in && j.user) {
-      w.textContent = j.user;
-      /* The name IS the control. Revealed only once there is a session to end —
-         a sign-out shown to somebody who is not signed in is a dead control
-         that makes the page look broken. */
-      if (box) box.hidden = false;
-    } else if (w && j.public) {
-      w.textContent = 'not signed in';
-      w.className = 'whoami warn';
-      w.disabled = true;
-      if (box) box.hidden = false;
-    }
-  })
-  .catch(function () {
-    document.body.classList.add('no-api');
-    var s = document.getElementById('api-state');
-    /* Two different readers see this. On a workstation it means somebody has
-       not started the write API; on the public site it means the visitor is
-       not signed in, and telling THEM to run bin/serve is advice about a
-       machine they do not have. The calculator is offered to anybody, so the
-       public wording has to make sense to anybody. */
-    if (s) s.textContent = PUBLIC ? 'read-only' : 'read-only (run bin/serve to enable saving)';
-  });
-
-function postHeaders() {
-  return {'Content-Type': 'application/json', 'X-Poolhound-Token': TOKEN || ''};
-}
-
-/* A write can succeed while the re-render that follows it fails. The server
-   reports that in render_error — and nothing on either page read the field, so
-   the browser announced success and then reloaded onto a page that did not
-   contain the change. Reloading is the part that must not happen: it presents
-   stale content as confirmation, and the owner's natural response is to enter it
-   again, which CLAUDE.md notes damages the fit worse than the missing row did.
-
-   Returns true when it is safe to reload. */
-function wroteOk(el, j, done) {
-  if (j && j.render_error) {
-    el.textContent = done + ', but the page could not be rebuilt — reload to see '
-                   + 'the current state (' + j.render_error + ')';
-    el.className = 'fmsg bad';
-    return false;
-  }
-  el.textContent = done + ' — reloading';
-  el.className = 'fmsg ok';
-  return true;
-}
-
-/* priv:start */   /* chemicals form */
-/* -------------------------------------------------------- chemicals form ---
-   The effect preview multiplies factors exported by chemicals.py rather than
-   reimplementing the arithmetic, so the browser and the CLI cannot disagree
-   about what a dose does. Every effect in that catalogue is linear in strength,
-   which is asserted on the Python side. */
-(function () {
-  var form = document.getElementById('chem-form');
-  if (!form) return;
-  var CAT = JSON.parse(document.getElementById('catalogue').textContent);
-  var sel = document.getElementById('chem-select'),
-      amt = document.getElementById('chem-amount'),
-      unit = document.getElementById('chem-unit'),
-      pct = document.getElementById('chem-pct'),
-      plabel = document.getElementById('pct-label'),
-      blurb = document.getElementById('chem-blurb'),
-      out = document.getElementById('chem-preview'),
-      cli = document.getElementById('chem-cli'),
-      msg = document.getElementById('chem-msg');
-
-  function chem() { return CAT.chemicals[sel.value]; }
-
-  function fillUnits() {
-    var c = chem();
-    var keep = unit.value;
-    unit.innerHTML = c.units.map(function (u) {
-      return '<option value="' + u + '">' + u + '</option>';
-    }).join('');
-    /* "oz" means fluid ounces for a liquid and weight ounces for a solid, so it
-       is offered for both — but a unit that does not apply is never offered. */
-    unit.value = c.units.indexOf(keep) >= 0 ? keep
-               : (c.phase === 'liquid' ? 'floz' : 'lb');
-    pct.value = c.default_pct;
-    plabel.textContent = c.pct_label.charAt(0).toUpperCase() + c.pct_label.slice(1);
-    blurb.textContent = c.blurb;
-  }
-
-  function preview() {
-    var c = chem();
-    var table = c.phase === 'liquid' ? CAT.volume_units : CAT.weight_units;
-    var base = parseFloat(amt.value) * (table[unit.value] || 0);
-    var strength = parseFloat(pct.value);
-    if (!isFinite(base) || base <= 0 || !isFinite(strength) || strength <= 0) {
-      out.innerHTML = '<span class="ph">Enter an amount and a strength.</span>';
-      return;
-    }
-    var scale = base * (strength / c.ref_pct);
-    var parts = Object.keys(c.per_unit).map(function (k) {
-      var lab = CAT.effect_labels[k] || {name: k, fmt: '{:+.2f}'};
-      var v = c.per_unit[k] * scale;
-      /* Given, not guessed. These used to be recovered from the Python format
-         spec by substring search, which quietly rounds to the wrong place the
-         first time a measure wants three decimals or a unit that is not ppm.
-         The || branches keep an older catalogue working. */
-      var dp = (lab.decimals !== undefined) ? lab.decimals
-             : (lab.fmt.indexOf('.0f') > 0 ? 0 : (lab.fmt.indexOf('.1f') > 0 ? 1 : 2));
-      var unitTxt = (lab.unit !== undefined) ? (lab.unit ? ' ' + lab.unit : '')
-             : (lab.fmt.indexOf('ppm') > 0 ? ' ppm' : '');
-      return '<span class="eff"><b>' + (v > 0 ? '+' : '') + v.toFixed(dp) + unitTxt +
-             '</b>' + lab.name + '</span>';
-    });
-    /* AN EMPTY EFFECT MAP IS NOT AN EFFECT OF ZERO. A phosphate remover has no
-       predicted change, because how much it removes depends on how much is
-       there to bind. Rendering the empty list prints nothing, which reads as
-       "this does nothing" — the opposite of what the product does. The
-       catalogue carries the reason and it is shown instead.
-       textContent, not innerHTML: this string comes from the catalogue, but so
-       did every other string that has ever been interpolated into a page. */
-    if (!parts.length && c.no_effect) {
-      out.textContent = 'No estimate — ' + c.no_effect;
-      return;
-    }
-    /* Never quote an effect "on 15,000 gal" to somebody who has not said their
-       pool is 15,000 gallons. The figure every dose multiplies through is the
-       one thing here that cannot be guessed on the reader's behalf. */
-    if (CAT.gallons_known === false) {
-      out.innerHTML = '<span class="pl">Set your pool volume in Settings before ' +
-        'logging a dose — every figure here multiplies through it.</span>';
-      cli.textContent = '';
-      return;
-    }
-    out.innerHTML = '<span class="pl">Estimated effect on ' +
-      CAT.gallons.toLocaleString() + ' gal</span>' + parts.join('');
-    cli.textContent = 'bin/chem ' + sel.value + ' ' + amt.value + ' ' + unit.value +
-      ' --pct ' + pct.value;
-  }
-
-  sel.addEventListener('change', function () { fillUnits(); preview(); });
-  [amt, unit, pct].forEach(function (el) {
-    el.addEventListener('input', preview);
-    el.addEventListener('change', preview);
-  });
-  fillUnits(); preview();
-
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) return;
-    var data = {};
-    new FormData(form).forEach(function (v, k) { data[k] = v; });
-    /* One form, two destinations. The edit endpoint runs the same catalogue
-       checks as logging, so an edit cannot write a unit the CLI would refuse. */
-    var editing = form.dataset.editing;
-    var url = editing ? '/api/chemical/edit' : '/api/chemical';
-    /* Order matters: read what was typed BEFORE ts is overwritten with the row
-       key. The server implements new_ts fully, duplicate refusal included — only
-       the page could not reach it. */
-    if (editing) {
-      if (data.ts && data.ts !== editing) { data.new_ts = data.ts; }
-      data.ts = editing;
-      if (form.dataset.editingId) { data.id = form.dataset.editingId; }
-    }
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch(url, {method: 'POST', headers: postHeaders(),
-                body: JSON.stringify(data)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        if (wroteOk(msg, res.j, editing ? 'changed' : 'logged')) {
-          setTimeout(function () { location.reload(); }, 600);
-        }
-      })
-      .catch(function (err) {
-        msg.textContent = String(err.message || err); msg.className = 'fmsg bad';
-      });
-  });
-})();
-/* priv:end */
-
-/* priv:start */   /* stock form */
-/* ------------------------------------------------------------- stock form ---
-   A purchase or a count of what is on the shelf. The units come from the
-   catalogue chemicals.py exports, so a solid is never OFFERED a volume -- and
-   the server refuses one anyway, through the validator bin/chem uses. Edit
-   loads a row into this same form, as a dose's Edit does, so there is one set
-   of inputs and one set of checks. Nothing here computes a stock figure:
-   that is stock.py's, and the page is re-rendered after every write. */
-(function () {
-  var form = document.getElementById('stock-form');
-  if (!form) return;
-  var CAT = JSON.parse(document.getElementById('catalogue').textContent);
-  var kind = document.getElementById('stock-kind'),
-      sel = document.getElementById('stock-chem'),
-      unit = document.getElementById('stock-unit'),
-      pct = document.getElementById('stock-pct'),
-      paidF = document.getElementById('stock-paid-f'),
-      paid = document.getElementById('stock-paid'),
-      when = document.getElementById('stock-ts'),
-      msg = document.getElementById('stock-msg'),
-      sub = form.querySelector('button[type=submit]');
-  var fresh = when.value;
-
-  function fillUnits(keepPct) {
-    var c = CAT.chemicals[sel.value];
-    if (!c) return;
-    var keep = unit.value;
-    /* createElement, not an HTML string: no markup is built from data here. */
-    unit.textContent = '';
-    c.units.forEach(function (u) {
-      var o = document.createElement('option');
-      o.value = u; o.textContent = u; unit.appendChild(o);
-    });
-    /* Bought by the jug or the bag, so the default is the unit it is sold by. */
-    unit.value = c.units.indexOf(keep) >= 0 ? keep : (c.phase === 'liquid' ? 'gal' : 'lb');
-    if (!keepPct) pct.value = c.default_pct;
-  }
-  /* A count has no price. The box is hidden rather than left to be typed
-     into and silently dropped by the server. */
-  function fillKind() {
-    var buying = kind.value === 'purchase';
-    paidF.hidden = !buying;
-    if (!buying) paid.value = '';
-  }
-  sel.addEventListener('change', function () { fillUnits(false); });
-  kind.addEventListener('change', fillKind);
-  fillUnits(false); fillKind();
-
-  function stopEditing() {
-    delete form.dataset.editingId;
-    sub.textContent = 'Record it';
-    when.value = fresh;
-  }
-
-  document.querySelectorAll('.stock-edit').forEach(function (b) {
-    b.addEventListener('click', function () {
-      kind.value = b.dataset.kind || 'purchase';
-      sel.value = b.dataset.chemical || '';
-      unit.value = '';
-      fillUnits(true);
-      unit.value = b.dataset.unit || unit.value;
-      form.querySelector('[name=amount]').value = b.dataset.amount || '';
-      pct.value = b.dataset.pct || '';
-      paid.value = b.dataset.paid || '';
-      form.querySelector('[name=note]').value = b.dataset.note || '';
-      when.value = (b.dataset.ts || '').slice(0, 16);
-      fillKind();
-      form.dataset.editingId = b.dataset.id || '';
-      form.dataset.editingTs = (b.dataset.ts || '').slice(0, 16);
-      sub.textContent = 'Save the change';
-      msg.textContent = 'editing the entry from ' + (b.dataset.ts || '').slice(0, 16).replace('T', ' ') +
-                        ' — press Escape to record a new one instead';
-      msg.className = 'fmsg';
-      form.scrollIntoView({behavior: 'smooth', block: 'center'});
-      form.querySelector('[name=amount]').focus();
-    });
-  });
-
-  document.addEventListener('keydown', function (e) {
-    if (e.key !== 'Escape' || !form.dataset.editingId) return;
-    stopEditing();
-    msg.textContent = ''; msg.className = 'fmsg';
-  });
-
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) return;
-    var data = {};
-    new FormData(form).forEach(function (v, k) { data[k] = v; });
-    var editing = form.dataset.editingId;
-    if (editing) {
-      data.id = editing;
-      /* The time is sent as new_ts only when it was changed, so an amount-only
-         edit cannot move the row by the seconds the form does not show. */
-      if (data.ts !== form.dataset.editingTs) { data.new_ts = data.ts; }
-      delete data.ts;
-    }
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch(editing ? '/api/chemical/stock/edit' : '/api/chemical/stock',
-          {method: 'POST', headers: postHeaders(), body: JSON.stringify(data)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        if (wroteOk(msg, res.j, editing ? 'changed' : 'recorded')) {
-          setTimeout(function () { location.reload(); }, 600);
-        }
-      })
-      .catch(function (err) {
-        msg.textContent = String(err.message || err); msg.className = 'fmsg bad';
-      });
-  });
-})();
-
-document.addEventListener('click', function (e) {
-  var b = e.target.closest('[data-stock-del]');
-  if (!b || !API) return;
-  if (!confirm('Remove this purchase or count from the record? What is on hand will be worked out without it.')) return;
-  b.disabled = true;
-  fetch('/api/chemical/stock/delete', {method: 'POST', headers: postHeaders(),
-                                       body: JSON.stringify({id: b.dataset.stockDel})})
-    .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-    .then(function (res) {
-      if (!res.ok) throw new Error(res.j.error || 'refused');
-      location.reload();
-    })
-    .catch(function (err) { b.disabled = false; alert('Could not remove it: ' + err.message); });
-});
-/* priv:end */
-
-
-
-/* ------------------------------------------------- finding the water itself ---
-   Pool water in a daylit photograph is the one large region that is decisively
-   blue: decking is grey or tan, lawn is green, and shadow is dark but not blue.
-   That is enough to segment on directly, with no model and nothing downloaded —
-   threshold for blue, group the pixels that touch, and walk the boundary of each
-   group.
-
-   The spa falls out of the same pass rather than needing its own. It is water,
-   so it is found; it is small and round, so it is told apart from the pool by
-   size and compactness rather than by colour. Where a spillway joins the two
-   they may arrive as one region, which is what the waist detection downstream is
-   for.
-
-   Everything it produces is an ordinary editable outline. The detector is a way
-   to avoid forty clicks, not an authority — a reflection of sky in a window can
-   look exactly like water, and the person looking at their own pool is the one
-   who can say so. */
-var Detect = (function () {
-
-  function waterMask(d, w, h) {
-    var m = new Uint8Array(w * h), n = 0;
-    for (var i = 0, p = 0; i < m.length; i++, p += 4) {
-      var r = d[p], g = d[p + 1], b = d[p + 2];
-      var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-      var sat = mx === 0 ? 0 : (mx - mn) / mx;
-      /* Blue must actually dominate, not merely be present: grey decking has
-         r≈g≈b and would otherwise pass on a cool white balance. */
-      var blueLead = b - Math.max(r, g);
-      var cyan = (b + g) / 2 - r;
-      /* The saturation floor sat at 0.18 and a pale sunlit spa measured 0.20 on
-         the test image — close enough that half its pixels fell out and the rest
-         did not survive erosion. Small pale features are exactly what a spa is. */
-      var ok = (blueLead > 12 || cyan > 26) && sat > 0.15 && mx > 40 && mx < 252;
-      /* Sky is blue, large, and often the biggest blue thing in a photograph,
-         so pale bright blue is refused. But the first version of this rule threw
-         away a sunlit spa along with it: bright turquoise reads as high value
-         and modest saturation, exactly like haze.
-         What separates them is GREEN. Pool water is cyan — measured on a real
-         satellite image, the spa ran rgb(185,228,232), a green lead of +43 over
-         red — while pale sky keeps red and green close. So brightness alone no
-         longer condemns a pixel; it has to be uncyan as well. */
-      if (ok && mx > 205 && sat < 0.34 && (g - r) < 30) ok = false;
-
-      /* Rooftop solar is the other blue thing in an overhead shot of a house,
-         and it passes every colour test water does — rgb(84,107,146) on that
-         same image. It is much darker than sunlit water, so a floor on
-         brightness separates them without touching a pool in shade, which still
-         reads far lighter than a panel. */
-      if (ok && mx < 155 && (g - r) < 45) ok = false;
-      if (ok) { m[i] = 1; n++; }
-    }
-    return {mask: m, count: n};
-  }
-
-  /* How rippled a region is. Water in daylight carries surface texture and
-     specular glitter; sky and a painted wall do not. Measured as the mean
-     absolute Laplacian inside the region, which needs no extra passes over the
-     image and tells the two apart when colour alone cannot. */
-  function texture(d, w, h, lab, id) {
-    var sum = 0, n = 0;
-    for (var y = 1; y < h - 1; y += 2) {
-      for (var x = 1; x < w - 1; x += 2) {
-        var i = y * w + x;
-        if (lab[i] !== id) continue;
-        var c = (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3;
-        var s = 0;
-        s += (d[(i - 1) * 4] + d[(i - 1) * 4 + 1] + d[(i - 1) * 4 + 2]) / 3;
-        s += (d[(i + 1) * 4] + d[(i + 1) * 4 + 1] + d[(i + 1) * 4 + 2]) / 3;
-        s += (d[(i - w) * 4] + d[(i - w) * 4 + 1] + d[(i - w) * 4 + 2]) / 3;
-        s += (d[(i + w) * 4] + d[(i + w) * 4 + 1] + d[(i + w) * 4 + 2]) / 3;
-        sum += Math.abs(s - 4 * c); n++;
-      }
-    }
-    return n ? sum / n / 4 : 0;
-  }
-
-  /* Remove single stray pixels and close pinholes, so a sun-glint on the water
-     does not punch a hole in the outline and a speck of blue tile does not
-     become its own "pool". */
-  function morph(m, w, h, op, passes) {
-    for (var k = 0; k < (passes || 1); k++) {
-      var out = new Uint8Array(m.length);
-      for (var y = 1; y < h - 1; y++) {
-        for (var x = 1; x < w - 1; x++) {
-          var i = y * w + x, c = 0;
-          for (var dy = -1; dy <= 1; dy++)
-            for (var dx = -1; dx <= 1; dx++)
-              c += m[i + dy * w + dx];
-          out[i] = op === 'erode' ? (c === 9 ? 1 : 0) : (c > 0 ? 1 : 0);
-        }
-      }
-      m = out;
-    }
-    return m;
-  }
-
-  function components(m, w, h, minPx) {
-    var lab = new Int32Array(m.length), next = 1, out = [];
-    var stack = new Int32Array(m.length);
-    for (var s = 0; s < m.length; s++) {
-      if (!m[s] || lab[s]) continue;
-      var top = 0, count = 0, id = next++;
-      stack[top++] = s; lab[s] = id;
-      var minx = w, maxx = 0, miny = h, maxy = 0, seed = s;
-      while (top > 0) {
-        var i = stack[--top]; count++;
-        var x = i % w, y = (i - x) / w;
-        if (x < minx) { minx = x; }
-        if (x > maxx) maxx = x;
-        if (y < miny) { miny = y; seed = i; }
-        if (y > maxy) maxy = y;
-        if (x > 0     && m[i - 1] && !lab[i - 1]) { lab[i - 1] = id; stack[top++] = i - 1; }
-        if (x < w - 1 && m[i + 1] && !lab[i + 1]) { lab[i + 1] = id; stack[top++] = i + 1; }
-        if (y > 0     && m[i - w] && !lab[i - w]) { lab[i - w] = id; stack[top++] = i - w; }
-        if (y < h - 1 && m[i + w] && !lab[i + w]) { lab[i + w] = id; stack[top++] = i + w; }
-      }
-      if (count >= minPx) out.push({id: id, px: count, seed: seed,
-                                    bbox: [minx, miny, maxx, maxy]});
-    }
-    return {labels: lab, blobs: out};
-  }
-
-  /* Moore-neighbour boundary tracing. Walks the outside edge of one region,
-     which gives the points in order — a set of edge pixels would not. */
-  function contour(lab, w, h, id, seed) {
-    var D = [[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1]];
-    var sx = seed % w, sy = (seed - sx) / w;
-    var pts = [], cx = sx, cy = sy, dir = 6, guard = 0;
-    do {
-      pts.push([cx, cy]);
-      var found = false;
-      for (var k = 0; k < 8; k++) {
-        var nd = (dir + 6 + k) % 8;
-        var nx = cx + D[nd][0], ny = cy + D[nd][1];
-        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-        if (lab[ny * w + nx] === id) { cx = nx; cy = ny; dir = nd; found = true; break; }
-      }
-      if (!found) break;
-    } while ((cx !== sx || cy !== sy) && ++guard < 400000);
-    return pts;
-  }
-
-  /* Douglas-Peucker: keep the points that carry the shape, drop the ones that
-     only carry pixel noise. A traced boundary is one point per pixel; a pool
-     outline needs a few dozen. */
-  function simplify(pts, eps) {
-    if (pts.length < 3) return pts;
-    var keep = new Uint8Array(pts.length); keep[0] = keep[pts.length - 1] = 1;
-    var stack = [[0, pts.length - 1]];
-    while (stack.length) {
-      var seg = stack.pop(), a = seg[0], b = seg[1];
-      var ax = pts[a][0], ay = pts[a][1], bx = pts[b][0], by = pts[b][1];
-      var dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
-      var worst = -1, wi = -1;
-      for (var i = a + 1; i < b; i++) {
-        var d = Math.abs(dy * pts[i][0] - dx * pts[i][1] + bx * ay - by * ax) / len;
-        if (d > worst) { worst = d; wi = i; }
-      }
-      if (worst > eps && wi > 0) { keep[wi] = 1; stack.push([a, wi], [wi, b]); }
-    }
-    var out = [];
-    for (var j = 0; j < pts.length; j++) if (keep[j]) out.push(pts[j]);
-    return out;
-  }
-
-  function shoelaceAbs(p) {
-    var s = 0;
-    for (var i = 0; i < p.length; i++) {
-      var a = p[i], b = p[(i + 1) % p.length];
-      s += a[0] * b[1] - b[0] * a[1];
-    }
-    return Math.abs(s) / 2;
-  }
-  function periOf(p) {
-    var s = 0;
-    for (var i = 0; i < p.length; i++) {
-      var a = p[i], b = p[(i + 1) % p.length];
-      s += Math.hypot(b[0] - a[0], b[1] - a[1]);
-    }
-    return s;
-  }
-
-  function run(img) {
-    /* Work small: segmentation gains nothing from twelve megapixels and the
-       flood fill would crawl. Coordinates are scaled back at the end. */
-    var scale = Math.min(1, 700 / Math.max(img.width, img.height));
-    var w = Math.max(1, Math.round(img.width * scale));
-    var h = Math.max(1, Math.round(img.height * scale));
-    var c = document.createElement('canvas'); c.width = w; c.height = h;
-    var x = c.getContext('2d', {willReadFrequently: true});
-    x.drawImage(img, 0, 0, w, h);
-    var d = x.getImageData(0, 0, w, h).data;
-
-    var wm = waterMask(d, w, h);
-    if (wm.count < w * h * 0.004) return {error: 'no water-coloured region found'};
-    /* A balanced opening: erode then dilate by the same amount. The earlier
-       1-then-2 was a net GROWTH, which bridged scattered bluish shadow pixels
-       under a row of trees into one region large enough to outscore the pool
-       itself. Removing specks must not also glue them together. */
-    /* One pass each way. A balanced opening still removes specks, but two passes
-       of erosion take four pixels off the diameter of every feature, and a spa is
-       only about forty across at working scale — it was being destroyed to remove
-       noise that one pass already handles. */
-    var m = morph(morph(wm.mask, w, h, 'erode', 1), w, h, 'dilate', 1);
-
-    var cc = components(m, w, h, Math.max(60, Math.round(w * h * 0.002)));
-    if (!cc.blobs.length) return {error: 'water found, but no region large enough to be a pool'};
-    cc.blobs.sort(function (a, b) { return b.px - a.px; });
-
-    var shapes = cc.blobs.slice(0, 8).map(function (bl) {
-      var raw = contour(cc.labels, w, h, bl.id, bl.seed);
-      var pts = simplify(raw, Math.max(1.6, Math.sqrt(bl.px) * 0.035));
-      var a = shoelaceAbs(pts), p = periOf(pts);
-      var bb = bl.bbox;
-      /* A pool is something the photographer framed; it sits inside the picture.
-         A region running off the top of the frame is sky, and one running off any
-         edge is usually background that happens to be blue. */
-      var touchTop = bb[1] <= 1;
-      var touchEdge = touchTop || bb[0] <= 1 || bb[2] >= w - 2 || bb[3] >= h - 2;
-      var tex = texture(d, w, h, cc.labels, bl.id);
-      var compact = p > 0 ? 4 * Math.PI * a / (p * p) : 0;
-
-      /* Score rather than filter: any one of these can be wrong on a real photo,
-         and a hard rule on the wrong one throws away the pool. */
-      var score = a * (0.35 + compact);
-      if (touchTop) score *= 0.05;
-      else if (touchEdge) score *= 0.45;
-      if (tex < 1.2) score *= 0.3;
-      if (compact < 0.12) score *= 0.4;
-
-      return {pts: pts.map(function (q) { return [q[0] / scale, q[1] / scale]; }),
-              area: a, compact: compact, texture: tex,
-              touchTop: touchTop, touchEdge: touchEdge, score: score};
-    }).filter(function (s) { return s.pts.length >= 6 && s.area > 0; });
-
-    if (!shapes.length) return {error: 'could not trace a boundary'};
-    shapes.sort(function (a, b) { return b.score - a.score; });
-
-    var pool = shapes[0], spa = null;
-
-    function centroid(pts) {
-      var x = 0, y = 0;
-      pts.forEach(function (p) { x += p[0]; y += p[1]; });
-      return [x / pts.length, y / pts.length];
-    }
-
-    /* Confidence, reported rather than enforced.
-       Measured against sixteen photographs pulled off Wikimedia and hand
-       labelled, this finds the pool in EVERY picture that contains one — seven
-       of seven, none missed — and also outlines something blue in most pictures
-       that do not: a roof, a television in a doorway, a slide in the snow.
-
-       Those two facts are not equally important here. The tool is pointed at a
-       photograph of a pool by someone who owns it, so recall is what matters and
-       a false alarm on a hillside is a picture nobody will feed it. But it does
-       mean this cannot be read as "yes, that is a pool" — the score below says
-       how pool-LIKE the region is, and confirming it is the pool is the reader's
-       job, which is why the outline is always shown and always editable. */
-    var frac = pool.area / (w * h);
-    var conf = 0;
-    if (pool.compact > 0.25) conf += 2; else if (pool.compact > 0.15) conf += 1;
-    if (pool.texture > 2.5) conf += 2; else if (pool.texture > 1.2) conf += 1;
-    if (!pool.touchEdge) conf += 2; else if (!pool.touchTop) conf += 1;
-    if (frac > 0.03) conf += 2; else if (frac > 0.008) conf += 1;
-    pool.confidence = conf >= 6 ? 'high' : (conf >= 4 ? 'fair' : 'low');
-    pool.confScore = conf;
-    /* A spa is BESIDE the pool. That is the strongest signal available and it
-       was not being used — the first pass picked a round shrub at the far corner
-       of the garden simply because it was round and came first by area. Ranking
-       candidates by roundness, water-likeness AND nearness, then taking the best
-       rather than the first, is what makes the choice defensible. */
-    var pc = centroid(pool.pts), poolR = Math.sqrt(pool.area / Math.PI);
-    shapes.slice(1).forEach(function (s) {
-      var c = centroid(s.pts);
-      s.gap = Math.hypot(c[0] - pc[0], c[1] - pc[1]) / (poolR || 1);
-    });
-    /* A spa is water, smaller than the pool but not a puddle, and round enough
-       to be a spa rather than a sliver of reflection along a wall. */
-    for (var i = 1; i < shapes.length; i++) {
-      var s = shapes[i], frac = s.area / pool.area;
-      if (s.gap === undefined) continue;
-      /* Texture is judged RELATIVE to the pool. The absolute threshold was tuned
-         on phone photographs, where sunlit water glitters; satellite imagery is
-         resampled and smooth, and a real pool measured 0.9 on one — its spa was
-         being discarded for matching it. Whatever the imaging looks like, the
-         spa is in the same picture as the pool and should read similarly. */
-      var texFloor = Math.min(1.2, pool.texture * 0.6);
-      if (frac > 0.015 && frac < 0.35 && s.compact > 0.45 && !s.touchTop &&
-          s.texture >= texFloor && s.gap < 2.2) {
-        s.spaScore = s.compact * (1 / (0.4 + s.gap));
-        if (!spa || s.spaScore > spa.spaScore) spa = s;
-      }
-    }
-    return {pool: pool, spa: spa, considered: shapes.length};
-  }
-
-  return {run: run};
-})();
-
-/* --------------------------------------------------- pool shape from a photo ---
-   Points are stored in IMAGE pixel coordinates, never in canvas coordinates, so
-   the geometry survives the canvas being resized or the window changing. The
-   canvas is only ever a viewport onto the image. */
-(function () {
-  var stage = document.getElementById('shape-stage');
-  if (!stage) return;
-  var cv = document.getElementById('shape-canvas'), ctx = cv.getContext('2d');
-  var img = null, scaleDisp = 1;
-  var S = {points: [], spaPts: [], scalePts: [], rectPts: [], ft_per_px: 0,
-           mode: 'trace', flip: false, exif: null, camTilt: null, camRoll: 0};
-
-  var HINTS = {
-    camera:  'No tape needed. The water is a plane, so the camera geometry places every pixel on it — ' +
-             'the only thing missing is how high above the water you were standing.',
-    trace:   'Click around the pool waterline. Ten to twenty points is plenty for a curve.',
-    spa:     'Click around the spa waterline, the same as the pool. Eight to twelve points is plenty. It is measured on its own terms — flat floor, perimeter bench — and then added.',
-    scale:   'Click the two ends of a distance you have measured, then type it below.',
-    rectify: 'Click four corners of something you know is a rectangle on the water surface, clockwise from the near-left.'
-  };
-
-  function setMode(m) {
-    S.mode = m;
-    document.querySelectorAll('.modes .mode').forEach(function (b) {
-      b.setAttribute('aria-pressed', b.dataset.mode === m ? 'true' : 'false');
-    });
-    document.getElementById('shape-hint').textContent = HINTS[m];
-    document.getElementById('scale-row').hidden = m !== 'scale';
-    document.getElementById('cam-row').hidden = m !== 'camera';
-    document.getElementById('rect-row').hidden = m !== 'rectify';
-    draw();
-  }
-  document.querySelectorAll('.modes .mode').forEach(function (b) {
-    b.addEventListener('click', function () { setMode(b.dataset.mode); });
-  });
-
-  document.getElementById('shape-file').addEventListener('change', function (e) {
-    var f = e.target.files && e.target.files[0];
-    if (!f) return;
-    var ex = document.getElementById('shape-exif');
-
-    /* HEIC is what an iPhone writes by default, and Chrome and Firefox cannot
-       decode it at all — the file simply never appears. When the local server is
-       running it converts with sips, which macOS ships, and reads the EXIF with
-       real tools rather than the hand-rolled MakerNote walker below. */
-    if (API) {
-      ex.textContent = 'reading the photo…';
-      fetch('/api/photo', {method: 'POST',
-                           headers: {'Content-Type': 'application/octet-stream',
-                                     'X-Poolhound-Token': TOKEN || ''},
-                           body: f})
-        .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-        .then(function (res) {
-          if (!res.ok) throw new Error(res.j.error || 'could not read that image');
-          var j = res.j, i2 = new Image();
-          i2.onload = function () { adopt(i2); };
-          i2.src = j.data_url;
-          /* Kept so the spa section can offer the same photograph without a
-             second upload and a second round trip through the server. */
-          window.__poolPhotoSrc = j.data_url;
-          S.exif = {focal35: j.focal35, model: j.model};
-          var bits = [];
-          if (j.model) bits.push(j.model);
-          if (j.focal35) bits.push(j.focal35 + 'mm equivalent');
-          if (j.converted_from_heic) bits.push('HEIC converted');
-          var cn = document.getElementById('cam-note');
-          if (j.tilt_deg !== null && j.tilt_deg !== undefined) {
-            S.camTilt = j.tilt_deg; S.camRoll = j.roll_deg || 0;
-            var ti = document.getElementById('cam-tilt');
-            if (ti) ti.value = j.tilt_deg.toFixed(0);
-            bits.push('tilt ' + j.tilt_deg.toFixed(0) + '° from the accelerometer');
-            if (cn) cn.textContent = 'Tilt read from the photo. Only the height is missing.';
-          } else if (cn) {
-            cn.textContent = j.focal35 ? 'No tilt in this file — set it by hand.'
-                                       : 'No focal length in this file.';
-          }
-          ex.textContent = bits.join(' · ') || 'no camera information in this file';
-        })
-        .catch(function (err) {
-          ex.textContent = String(err.message || err) + ' — trying the browser instead';
-          localRead(f);
-        });
-      return;
-    }
-    localRead(f);
-  });
-
-  function adopt(i) {
-    img = i;
-    var maxW = 900, maxH = 620;
-    scaleDisp = Math.min(maxW / i.width, maxH / i.height, 1);
-    cv.width = Math.round(i.width * scaleDisp);
-    cv.height = Math.round(i.height * scaleDisp);
-    stage.hidden = false;
-    setMode('trace');
-    recompute();
-  }
-
-  function localRead(f) {
-    var fr = new FileReader();
-    fr.onload = function () {
-      readExif(fr.result);
-      var i = new Image();
-      i.onerror = function () {
-        document.getElementById('shape-exif').textContent = PUBLIC
-          ? 'this browser cannot display that file. If it came from an iPhone it is '
-            + 'probably HEIC — set Camera > Formats to Most Compatible, or export it '
-            + 'as JPEG and try again.'
-          : 'this browser cannot display that file — if it is a HEIC, start bin/serve '
-            + 'and it will be converted, or export it as JPEG on the phone';
-      };
-      i.onload = function () {
-        img = i;
-        /* Fit the image into the canvas box; remember the factor so clicks can be
-           mapped back to image pixels. */
-        adopt(i);
-      };
-      i.src = URL.createObjectURL(f);
-    };
-    fr.readAsArrayBuffer(f);
-  }
-
-  /* A deliberately small EXIF reader: the phone name, so it is obvious the right
-     photo was loaded, and the 35mm-equivalent focal length, which makes the
-     known-height overhead method possible. Nothing else is read. */
-  function readExif(buf) {
-    var out = {}, dv = new DataView(buf);
-    try {
-      if (dv.getUint16(0) !== 0xFFD8) throw 0;
-      var off = 2;
-      while (off < dv.byteLength - 4) {
-        var marker = dv.getUint16(off);
-        var size = dv.getUint16(off + 2);
-        if (marker === 0xFFE1) {
-          var base = off + 10;
-          var little = dv.getUint16(base) === 0x4949;
-          var g16 = function (o) { return dv.getUint16(o, little); };
-          var g32 = function (o) { return dv.getUint32(o, little); };
-          var ifd = base + g32(base + 4);
-          var want = {0x010F: 'make', 0x0110: 'model', 0x8769: 'exif'};
-          var readDir = function (dir, map) {
-            var n = g16(dir);
-            for (var k = 0; k < n; k++) {
-              var e = dir + 2 + k * 12, tag = g16(e);
-              if (!map[tag]) continue;
-              var type = g16(e + 2), count = g32(e + 4), val = g32(e + 8);
-              if (type === 2) {
-                var p = base + val, s = '';
-                for (var c = 0; c < count - 1; c++) s += String.fromCharCode(dv.getUint8(p + c));
-                out[map[tag]] = s.trim();
-              } else if (type === 3) {
-                out[map[tag]] = g16(e + 8);
-              } else {
-                out[map[tag]] = val;
-              }
-            }
-          };
-          readDir(ifd, want);
-          if (out.exif) readDir(base + out.exif, {0xA405: 'focal35', 0x927C: 'maker'});
-          /* Apple's MakerNote is itself an IFD, and tag 0x0008 in it is
-             AccelerationVector — the gravity direction in device coordinates.
-             The rear camera looks along the device's -Z, so a level phone reads
-             (0,-1,0) and one aimed at the ground reads (0,0,-1): the downward
-             tilt is asin(-gz). That removes the one input a photograph could not
-             otherwise supply besides height. */
-          if (out.maker) {
-            try {
-              var mk = base + out.maker;
-              for (var off2 = mk; off2 < mk + 400; off2++) {
-                if (dv.getUint8(off2) === 0x41 && dv.getUint8(off2+1) === 0x70 &&
-                    dv.getUint8(off2+2) === 0x70 && dv.getUint8(off2+3) === 0x6C) {
-                  var mbase = off2, mifd = mbase + 14, cnt = g16(mifd), g = null;
-                  for (var q = 0; q < cnt; q++) {
-                    var me = mifd + 2 + q * 12;
-                    if (g16(me) === 0x0008 && g16(me + 2) === 10) {
-                      var vp = mbase + g32(me + 8), vec = [];
-                      for (var c2 = 0; c2 < 3; c2++) {
-                        var nn = dv.getInt32(vp + c2 * 8, little);
-                        var dd = dv.getInt32(vp + c2 * 8 + 4, little) || 1;
-                        vec.push(nn / dd);
-                      }
-                      g = vec;
-                    }
-                  }
-                  if (g) out.gravity = g;
-                  break;
-                }
-              }
-            } catch (e2) { /* MakerNote layouts vary; tilt stays manual */ }
-          }
-          break;
-        }
-        if ((marker & 0xFF00) !== 0xFF00) break;
-        off += 2 + size;
-      }
-    } catch (err) { /* not a JPEG, or no EXIF; neither is a problem */ }
-    var bits = [];
-    if (out.make || out.model) bits.push(((out.make || '') + ' ' + (out.model || '')).trim());
-    if (out.focal35) bits.push(out.focal35 + 'mm equivalent');
-    S.exif = out;
-    var cn = document.getElementById('cam-note');
-    if (out.gravity) {
-      var gv = out.gravity, n2 = Math.hypot(gv[0], gv[1], gv[2]) || 1;
-      var tilt = Math.asin(Math.max(-1, Math.min(1, -gv[2] / n2))) * 180 / Math.PI;
-      var roll = Math.atan2(gv[0] / n2, -gv[1] / n2) * 180 / Math.PI;
-      S.camTilt = tilt; S.camRoll = roll;
-      var ti = document.getElementById('cam-tilt');
-      if (ti) ti.value = tilt.toFixed(0);
-      bits.push('tilt ' + tilt.toFixed(0) + '° from the accelerometer');
-      if (cn) cn.textContent = 'Tilt read from the photo. Only the height is missing.';
-    } else if (cn) {
-      cn.textContent = out.focal35 ? 'No tilt in this file — set it by hand.'
-                                   : 'No focal length in this file; the camera method needs one.';
-    }
-    document.getElementById('shape-exif').textContent =
-      bits.length ? bits.join(' · ') : 'no camera information in this file';
-  }
-
-  function toImage(ev) {
-    var r = cv.getBoundingClientRect();
-    return [(ev.clientX - r.left) * (cv.width / r.width) / scaleDisp,
-            (ev.clientY - r.top) * (cv.height / r.height) / scaleDisp];
-  }
-
-  cv.addEventListener('click', function (ev) {
-    if (!img) return;
-    var p = toImage(ev);
-    if (S.mode === 'trace') S.points.push(p);
-    /* Traced point by point, the same as the pool. The two-click circle assumed
-       every spa is round; plenty are octagonal, square, or a spillover lobe
-       shaped to match the pool, and forcing those into a circle threw away real
-       area. Tracing costs a few more clicks and describes whatever is there. */
-    else if (S.mode === 'spa') S.spaPts.push(p);
-    else if (S.mode === 'scale') { if (S.scalePts.length >= 2) S.scalePts = []; S.scalePts.push(p); }
-    else { if (S.rectPts.length >= 4) S.rectPts = []; S.rectPts.push(p); }
-    recompute();
-  });
-
-  document.getElementById('shape-undo').addEventListener('click', function () {
-    var a = S.mode === 'trace' ? S.points : (S.mode === 'spa' ? S.spaPts :
-            (S.mode === 'scale' ? S.scalePts : S.rectPts));
-    a.pop(); recompute();
-  });
-  document.getElementById('shape-clear').addEventListener('click', function () {
-    if (S.mode === 'trace') S.points = [];
-    else if (S.mode === 'spa') S.spaPts = [];
-    else if (S.mode === 'scale') S.scalePts = [];
-    else S.rectPts = [];
-    recompute();
-  });
-
-  /* Repaint when the theme changes, from either direction: the toggle stamps
-     data-theme on <html>, and an un-stamped page follows the OS, which can flip
-     under it at sunset. Without this the canvas keeps whichever palette it was
-     drawn with until something else happens to redraw it. */
-  try {
-    new MutationObserver(function () { draw(); })
-      .observe(document.documentElement, {attributes: true,
-                                          attributeFilter: ['data-theme']});
-    matchMedia('(prefers-color-scheme: dark)')
-      .addEventListener('change', function () { draw(); });
-  } catch (e) {}
-
-  function draw() {
-    if (!img) return;
-    ctx.clearRect(0, 0, cv.width, cv.height);
-    if (img.blank) {
-      ctx.fillStyle = PAINT.ground(); ctx.fillRect(0, 0, cv.width, cv.height);
-    } else {
-      ctx.drawImage(img, 0, 0, cv.width, cv.height);
-    }
-    var d = function (p) { return [p[0] * scaleDisp, p[1] * scaleDisp]; };
-
-    if (S.points.length) {
-      ctx.beginPath();
-      S.points.forEach(function (p, i) {
-        var q = d(p);
-        if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
-      });
-      if (S.points.length > 2) ctx.closePath();
-      ctx.fillStyle = 'rgba(42,120,214,0.28)';
-      ctx.strokeStyle = PAINT.pump(); ctx.lineWidth = 2;
-      if (S.points.length > 2) ctx.fill();
-      ctx.stroke();
-      S.points.forEach(function (p) {
-        var q = d(p);
-        ctx.beginPath(); ctx.arc(q[0], q[1], 4, 0, 6.284);
-        ctx.fillStyle = PAINT.handle(); ctx.fill();
-        ctx.strokeStyle = PAINT.pump(); ctx.lineWidth = 2; ctx.stroke();
-      });
-    }
-    if (S.spaPts.length) {
-      ctx.beginPath();
-      S.spaPts.forEach(function (p, i) {
-        var q = d(p);
-        if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
-      });
-      if (S.spaPts.length > 2) ctx.closePath();
-      ctx.fillStyle = 'rgba(235,104,52,0.30)';
-      ctx.strokeStyle = PAINT.spa(); ctx.lineWidth = 2;
-      if (S.spaPts.length > 2) ctx.fill();
-      ctx.stroke();
-      S.spaPts.forEach(function (p) {
-        var q = d(p);
-        ctx.beginPath(); ctx.arc(q[0], q[1], 3.5, 0, 6.284);
-        ctx.fillStyle = PAINT.handle(); ctx.fill();
-        ctx.strokeStyle = PAINT.spa(); ctx.lineWidth = 2; ctx.stroke();
-      });
-    }
-    drawEnds(d);
-    if (S.scalePts.length) {
-      ctx.beginPath();
-      S.scalePts.forEach(function (p, i) {
-        var q = d(p);
-        if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
-      });
-      ctx.strokeStyle = PAINT.spa(); ctx.lineWidth = 3; ctx.stroke();
-      S.scalePts.forEach(function (p) {
-        var q = d(p);
-        ctx.beginPath(); ctx.arc(q[0], q[1], 5, 0, 6.284);
-        ctx.fillStyle = PAINT.spa(); ctx.fill();
-      });
-    }
-    if (S.rectPts.length) {
-      ctx.beginPath();
-      S.rectPts.forEach(function (p, i) {
-        var q = d(p);
-        if (i === 0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]);
-      });
-      if (S.rectPts.length === 4) ctx.closePath();
-      ctx.strokeStyle = PAINT.sheer(); ctx.lineWidth = 2;
-      ctx.setLineDash([6, 4]); ctx.stroke(); ctx.setLineDash([]);
-      S.rectPts.forEach(function (p, i) {
-        var q = d(p);
-        ctx.beginPath(); ctx.arc(q[0], q[1], 6, 0, 6.284);
-        ctx.fillStyle = PAINT.sheer(); ctx.fill();
-        ctx.fillStyle = PAINT.handle(); ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText(String(i + 1), q[0], q[1] + 3.5);
-      });
-    }
-  }
-
-  /* Mark which end of the long axis the floor falls FROM. The axis direction is
-     arbitrary — a mirrored outline can hand back the opposite one — so this is
-     not something to infer. It is drawn on the photo and the reader says which
-     is which. */
-  function longAxisEnds(pts) {
-    if (pts.length < 3) return null;
-    var cx = 0, cy = 0;
-    pts.forEach(function (p) { cx += p[0]; cy += p[1]; });
-    cx /= pts.length; cy /= pts.length;
-    var best = null;
-    for (var i = 0; i < pts.length; i++)
-      for (var j = i + 1; j < pts.length; j++) {
-        var dd = Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]);
-        if (!best || dd > best.d) best = {d: dd, a: pts[i], b: pts[j]};
-      }
-    if (!best) return null;
-    return S.flip ? {a: best.b, b: best.a} : {a: best.a, b: best.b};
-  }
-
-  function drawEnds(d) {
-    var e = longAxisEnds(S.points);
-    document.getElementById('ends-row').hidden = !e;
-    if (!e) return;
-    /* PAINT, not literals. The commit that moved this canvas onto the live
-       custom properties missed these two markers: 'B' was filled with the LIGHT
-       palette's --ink and its label drawn in --panel, which in dark mode is
-       #161e27 on #16202b — 1.02:1, an invisible letter on its own disc. The
-       proof it was an oversight is PAINT.ink(), defined for exactly this and
-       called nowhere until now. ink-on-panel tracks the theme both ways. */
-    [['A', e.a, PAINT.pump()], ['B', e.b, PAINT.ink()]].forEach(function (m) {
-      var q = d(m[1]);
-      ctx.beginPath(); ctx.arc(q[0], q[1], 11, 0, 6.284);
-      ctx.fillStyle = m[2]; ctx.fill();
-      ctx.strokeStyle = PAINT.handle(); ctx.lineWidth = 2; ctx.stroke();
-      ctx.fillStyle = PAINT.handle(); ctx.font = 'bold 12px sans-serif';
-      ctx.textAlign = 'center'; ctx.fillText(m[0], q[0], q[1] + 4);
-    });
-  }
-
-  function shoelace(pts) {
-    if (pts.length < 3) return 0;
-    var s = 0;
-    for (var i = 0; i < pts.length; i++) {
-      var a = pts[i], b = pts[(i + 1) % pts.length];
-      s += a[0] * b[1] - b[0] * a[1];
-    }
-    return Math.abs(s) / 2;
-  }
-
-  /* Guarded, like its twin further down. Unguarded, a missing element made
-     this throw a TypeError and take the whole handler with it -- and ids DO go
-     missing: four of them did when the spa moved to its own canvas. Two copies
-     of one helper, one safe and one not, is how that became a crash instead of
-     a zero. */
-  function num(id) { var v = parseFloat((document.getElementById(id) || {}).value);
-                     return isFinite(v) ? v : 0; }
-
-  function currentModel() {
-    var el = document.getElementById('depth-model');
-    return el ? el.value : '';
-  }
-
-  function syncModelRows() {
-    var m = currentModel();
-    /* When left on "let the outline decide" the rows shown are the ones the
-       analysis would use, so the inputs on screen are always the inputs that
-       actually feed the answer. */
-    var eff = m || (S.autoModel || 'linear');
-    document.getElementById('ramp-row').hidden    = eff !== 'linear';
-    document.getElementById('lobe-row').hidden    = eff !== 'lobes';
-    document.getElementById('uniform-row').hidden = eff !== 'constant';
-    var note = document.getElementById('model-note');
-    if (!m && S.autoKind) {
-      note.textContent = 'The outline reads as ' + S.autoKind + ', so: ' +
-        ({linear: 'one steady slope', lobes: 'two basins', constant: 'a single depth'}[eff]);
-    } else if (m && S.autoModel && m !== S.autoModel) {
-      note.textContent = 'Overriding what the outline suggests (' + S.autoModel + ').';
-    } else {
-      note.textContent = '';
-    }
-  }
-
-  function shapeRecord() {
-    var rec = {
-      points: S.points,
-      model: currentModel() || undefined,
-      shallow_ft: num('d-shallow'), deep_ft: num('d-deep'),
-      lobe_near_ft: num('d-lobe-near'), lobe_far_ft: num('d-lobe-far'),
-      uniform_ft: num('d-uniform'),
-      flat_shallow: num('f-shallow') / 100, flat_deep: num('f-deep') / 100,
-      ledge_sqft: num('ledge-sqft'), ledge_depth_ft: num('ledge-depth'),
-      flip: S.flip
-    };
-    /* NO rec.spa HERE. The spa got its own canvas and its own inputs
-       (t-spa-depth and friends); this arm kept reading spa-depth, spa-bench-w,
-       spa-bench-d and spa-step, which exist in neither build. It was worse than
-       dead: the four reads returned 0, so saving the POOL would have written a
-       spa record of all zeros over the good one the spa's own tracer saved.
-       The spa outline is still DRAWN from a reloaded shape below, which is why
-       S.spaPts stays. */
-    var rw = num('rect-w'), rl = num('rect-l');
-    if (S.rectPts.length === 4 && rw > 0 && rl > 0) {
-      rec.rectify = {src: S.rectPts, dst: [[0, 0], [rw, 0], [rw, rl], [0, rl]]};
-    } else if (S.mode === 'camera' && S.exif && S.exif.focal35 && num('cam-height') > 0) {
-      /* The server solves the ground plane; sending the parameters rather than
-         a derived transform keeps one implementation of the geometry. */
-      rec.camera = {img_w: img.width, img_h: img.height,
-                    focal35: S.exif.focal35, height_ft: num('cam-height'),
-                    tilt_deg: num('cam-tilt'), roll_deg: S.camRoll || 0};
-    } else if (S.ft_per_px > 0) {
-      rec.ft_per_px = S.ft_per_px;
-    }
-    return rec;
-  }
-
-  // Looked up once, here, so every reference below is in scope. Null in the
-  // public build, which has the calculator but nothing of ours to save to.
-  var save = document.getElementById('shape-save');
-  /* Why the button is disabled, said AT the button.
-     The reason was only ever in the result box, which on a traced photograph
-     sits above a 900px canvas and well away from the control somebody is
-     looking at — so "Find the water for me" would fill in the outline, leave
-     Calculate greyed out, and give no reason anywhere near it. */
-  function need(msg) {
-    var n = document.getElementById('shape-need');
-    if (n) { n.textContent = msg || ''; n.hidden = !msg; }
-  }
-  var lastPreview = 0;
-  function recompute() {
-    draw();
-    var ft = num('scale-ft');
-    if (S.scalePts.length === 2 && ft > 0) {
-      var dx = S.scalePts[0][0] - S.scalePts[1][0], dy = S.scalePts[0][1] - S.scalePts[1][1];
-      var px = Math.sqrt(dx * dx + dy * dy);
-      S.ft_per_px = px > 0 ? ft / px : 0;
-      document.getElementById('scale-note').textContent =
-        px.toFixed(0) + ' px = ' + ft + ' ft  →  ' + (1 / S.ft_per_px).toFixed(1) + ' px per foot';
-    }
-    var rec = shapeRecord();
-    var out = document.getElementById('shape-result');
-    var rectified = !!rec.rectify;
-
-    if (rec.points.length < 3) {
-      out.innerHTML = '<span class="ph">Trace at least three points around the waterline.</span>';
-      if (save) save.disabled = true;
-      need('Click around the waterline first — three points at least.');
-      document.getElementById('shape-calc').disabled = true; return;
-    }
-    if (rec.camera) {
-      out.innerHTML = '<span class="ph">Scale will come from the camera geometry — ' +
-        'height ' + rec.camera.height_ft + ' ft, tilt ' + rec.camera.tilt_deg +
-        '°. Calculate to solve the ground plane.</span>';
-      document.getElementById('shape-calc').disabled = false;
-      need('');
-      if (save) save.disabled = true; return;
-    }
-    if (!rectified && !rec.ft_per_px) {
-      out.innerHTML = '<span class="ph">Now set the scale: click a distance you have ' +
-        'measured, or switch to <b>Use the camera</b>.</span>';
-      if (save) save.disabled = true;
-      need('Set the scale first: press Set the scale, click two points a known ' +
-           'distance apart, then type that distance.');
-      document.getElementById('shape-calc').disabled = true; return;
-    }
-    need('');
-
-    var area;
-    if (rectified) {
-      /* Preview only. The saved figure is recomputed on the Python side, which
-         is authoritative — pool_shape.py computes it. */
-      area = null;
-    } else {
-      area = shoelace(rec.points) * rec.ft_per_px * rec.ft_per_px;
-    }
-
-    if (area === null) {
-      out.innerHTML = '<span class="ph">Four rectification points set. Calculate to solve ' +
-                      'the perspective transform and measure the rectified area.</span>';
-      document.getElementById('shape-calc').disabled = false;
-      if (save) save.disabled = true; return;
-    }
-
-    var d1 = Math.min(rec.shallow_ft, rec.deep_ft), d2 = Math.max(rec.shallow_ft, rec.deep_ft);
-    var fs = Math.max(0, Math.min(1, rec.flat_shallow)), fd = Math.max(0, Math.min(1, rec.flat_deep));
-    if (fs + fd > 1) { var k = 1 / (fs + fd); fs *= k; fd *= k; }
-    var avg = fs * d1 + fd * d2 + (1 - fs - fd) * (d1 + d2) / 2;
-    var ledge = Math.max(0, Math.min(rec.ledge_sqft, area));
-    var cubic = (area - ledge) * avg + ledge * rec.ledge_depth_ft;
-    var poolGal = cubic * 7.480519;
-
-    /* The spa, on its own terms: a flat floor less the bench people sit on.
-       Mirrors spa_volume() on the Python side, which remains authoritative —
-       the saved figure is recomputed there and any disagreement is reported. */
-    var spaGal = 0, spaBench = 0, spaArea = 0;
-    if (rec.spa && rec.spa.points.length >= 3 && rec.ft_per_px) {
-      var sp = rec.spa.points.map(function (q) {
-        return [q[0] * rec.ft_per_px, q[1] * rec.ft_per_px];
-      });
-      spaArea = shoelace(sp);
-      var sPeri = 0;
-      for (var i = 0; i < sp.length; i++) {
-        var a1 = sp[i], b1 = sp[(i + 1) % sp.length];
-        sPeri += Math.hypot(b1[0] - a1[0], b1[1] - a1[1]);
-      }
-      var bw = rec.spa.bench_width_ft, inr = sPeri > 0 ? 2 * spaArea / sPeri : 0;
-      spaBench = bw <= 0 ? 0 : (bw >= inr ? spaArea
-                 : Math.max(0, Math.min(spaArea, sPeri * bw - Math.PI * bw * bw)));
-      var sStep = Math.max(0, Math.min(rec.spa.step_sqft, spaArea - spaBench));
-      var sFloor = Math.max(0, spaArea - spaBench - sStep);
-      spaGal = (sFloor * rec.spa.depth_ft
-                + spaBench * Math.min(rec.spa.bench_depth_ft, rec.spa.depth_ft)
-                + sStep * Math.min(rec.spa.step_depth_ft, rec.spa.depth_ft)) * 7.480519;
-    }
-
-    var gal = poolGal + spaGal;
-    var pct = Math.sqrt(16 + 9 + (rectified ? 0.25 : 36) + 64 + (ledge > 0 ? 4 : 1));
-
-    var html =
-      '<span class="pl">Estimated volume</span>' +
-      '<span class="eff"><b>' + Math.round(gal).toLocaleString() + '</b>gallons total</span>' +
-      '<span class="eff"><b>±' + pct.toFixed(0) + '%</b>' +
-        Math.round(gal * (1 - pct / 100)).toLocaleString() + '–' +
-        Math.round(gal * (1 + pct / 100)).toLocaleString() + '</span>' +
-      '<span class="eff"><b>' + Math.round(area).toLocaleString() + '</b>sq ft of pool</span>' +
-      '<span class="eff"><b>' + avg.toFixed(1) + '</b>ft average depth</span>';
-    if (spaGal > 0) {
-      html += '<span class="eff"><b>' + Math.round(spaGal).toLocaleString() + '</b>in the spa</span>' +
-              '<span class="eff"><b>' + Math.round(spaBench) + '</b>sq ft of bench</span>';
-    }
-    out.innerHTML = html;
-    lastPreview = gal;
-    /* Adopting is re-locked whenever the inputs move, so the saved number is
-       always the one that was on screen when it was inspected. */
-    document.getElementById('shape-calc').disabled = false;
-    if (save) save.disabled = true;
-  }
-
-  /* spa-depth, spa-bench-w, spa-bench-d and spa-step are gone: they moved to
-     the spa's own canvas as t-spa-*. The forEach guards on `el`, so they were
-     harmless here -- but listing ids that cannot exist is how the next reader
-     concludes the inputs are still somewhere. */
-  ['d-shallow','d-deep','f-shallow','f-deep','ledge-sqft','ledge-depth','spa-gal',
-   'scale-ft','rect-w','rect-l',
-   'd-lobe-near','d-lobe-far','d-uniform'
-  ].forEach(function (id) {
-    var el = document.getElementById(id);
-    if (el) el.addEventListener('input', recompute);
-  });
-  var msel = document.getElementById('depth-model');
-  if (msel) msel.addEventListener('change', function () { syncModelRows(); recompute(); });
-
-  /* Reload a stored outline. The photograph is not kept, so the points are drawn
-     on a plain ground — enough to adjust depths and see the volume move without
-     hunting for the original picture. */
-  (function () {
-    var btn = document.getElementById('shape-reload');
-    if (!btn) return;
-    btn.addEventListener('click', function () {
-      var s = JSON.parse(document.getElementById('saved-shape').textContent || 'null');
-      if (!s) return;
-      S.points = s.points || [];
-      S.spaPts = (s.spa && s.spa.points) || [];
-      S.ft_per_px = s.ft_per_px || 0;
-      S.flip = !!s.flip;
-      var set = function (id, v) {
-        var el = document.getElementById(id);
-        if (el && v !== undefined && v !== null) el.value = v;
-      };
-      set('d-shallow', s.shallow_ft); set('d-deep', s.deep_ft);
-      set('d-lobe-near', s.lobe_near_ft); set('d-lobe-far', s.lobe_far_ft);
-      set('d-uniform', s.uniform_ft);
-      set('ledge-sqft', s.ledge_sqft); set('ledge-depth', s.ledge_depth_ft);
-      set('depth-model', s.model || '');
-      /* The spa's depth fields live on its own canvas now and are restored
-         there. set() guards on the element, so these four were silent no-ops
-         rather than errors -- silent no-ops that read as working code. */
-      var xs = S.points.map(function (p) { return p[0]; });
-      var ys = S.points.map(function (p) { return p[1]; });
-      img = {width: Math.max.apply(null, xs) * 1.15 + 40,
-             height: Math.max.apply(null, ys) * 1.15 + 40, blank: true};
-      scaleDisp = Math.min(900 / img.width, 620 / img.height, 1);
-      cv.width = Math.round(img.width * scaleDisp);
-      cv.height = Math.round(img.height * scaleDisp);
-      stage.hidden = false;
-      document.getElementById('shape-detected').hidden = false;
-      document.getElementById('shape-detected').className = 'detected';
-      document.getElementById('shape-detected').textContent =
-        'Reloaded the saved outline. Choose the photograph again if you want to ' +
-        're-trace it; the depths and the volume work without it.';
-      setMode('trace');
-      if (s.computed) { S.autoModel = s.computed.auto_model; S.autoKind = s.computed.shape_kind; }
-      syncModelRows();
-      recompute();
-    });
-  })();
-
-  document.getElementById('shape-flip').addEventListener('click', function () {
-    S.flip = !S.flip; recompute();
-  });
-
-  document.getElementById('shape-detect').addEventListener('click', function () {
-    if (!img) return;
-    var note = document.getElementById('shape-detected');
-    note.hidden = false;
-    note.textContent = 'looking for water…';
-    setTimeout(function () {
-      var r = Detect.run(img);
-      if (r.error) {
-        note.className = 'detected bad';
-        note.textContent = r.error + ' — trace it by hand instead.';
-        return;
-      }
-      S.points = r.pool.pts;
-      S.spaPts = r.spa ? r.spa.pts : [];
-      var c = r.pool.confidence;
-      note.className = 'detected' + (c === 'low' ? ' bad' : (c === 'fair' ? ' warn' : ''));
-      var body = r.spa
-        ? 'Found <b>two</b> bodies of water: the larger taken as the pool, and a ' +
-          'smaller compact one (' + Math.round(r.spa.area / r.pool.area * 100) +
-          '% of its area) taken as the spa.'
-        : 'Found <b>one</b> body of water and no spa beside it. A small pale spa often ' +
-          'will not separate from wet deck by colour at this scale — if you have one, ' +
-          'use <b>Spa: 2 clicks</b> rather than expecting it to be found.';
-      var caveat = {
-        high: ' It looks strongly like open water — rippled, compact and well inside the frame.',
-        fair: ' It is a weaker match: clipped by the frame, unusually smooth, or small. ' +
-              'Worth a closer look before you trust the number.',
-        low:  ' It is a <b>poor</b> match for open water. If it has outlined sky, glass or ' +
-              'paintwork, clear it and trace by hand.'
-      }[c];
-      caveat += ' <b>Check it is the right water before setting the scale</b> — this ' +
-                'finds blue regions, it does not know what a pool is.';
-      note.innerHTML = body + caveat;
-      recompute();
-    }, 30);
-  });
-
-  /* Everything the analysis worked out, on the page.
-     It classifies the shape, decides what that means for the depth model, splits
-     pool from spa, prices the bench, compares itself against length x width and
-     says where its uncertainty comes from. For a while it computed all of that
-     and displayed none of it, which is indistinguishable from not having done it. */
-  function showVerdict(j) { showVerdictIn('shape-verdict', j); }
-  /* Shared with the stock-design tool, which renders the same verdict into
-     its own block. Hung on window rather than duplicated. */
-  window.showVerdictIn = showVerdictIn;
-  function showVerdictIn(id, j) {
-    var el = document.getElementById(id);
-    el.hidden = false;
-    var pct = j.uncertainty_pct || 0;
-    var rows = [];
-
-    /* Pool, spa and total as three separate figures rather than one combined
-       headline with the parts underneath. They are three different questions —
-       how much water the pool holds, how much the spa holds, and how much a
-       dose has to treat — and a single number answered none of them on its
-       own. Where there is no spa there is one figure, because "total" for a
-       single body of water is just the figure said twice. */
-    var hasSpa = !!(j.spa && j.spa.gallons);
-    var poolOnly = hasSpa ? j.pool_only_gallons : j.gallons;
-    var fmt = function (n) { return Math.round(n).toLocaleString(); };
-
-    if (hasSpa) {
-      rows.push('<div class="v-parts">' +
-        '<span class="vp"><i>Pool</i><b>' + fmt(poolOnly) + '</b>gal</span>' +
-        '<span class="vp-op">+</span>' +
-        '<span class="vp"><i>Spa</i><b>' + fmt(j.spa.gallons) + '</b>gal</span>' +
-        '<span class="vp-op">=</span>' +
-        '<span class="vp vp-total"><i>Total</i><b>' + fmt(j.gallons) + '</b>gal</span>' +
-        '</div>' +
-        '<p class="v-range">&plusmn;' + pct.toFixed(0) + '% on the total &middot; ' +
-        fmt(j.gallons * (1 - pct / 100)) + '–' + fmt(j.gallons * (1 + pct / 100)) + '</p>');
-    } else {
-      rows.push('<div class="v-head"><b>' + fmt(j.gallons) +
-        ' gal</b><span>&plusmn;' + pct.toFixed(0) + '% &middot; ' +
-        fmt(j.gallons * (1 - pct / 100)) + '–' + fmt(j.gallons * (1 + pct / 100)) +
-        '</span></div>');
-    }
-    /* Hand the figures to the running total at the foot of the tab, so whichever
-       tool produced them — stock design or traced photograph, and one each if
-       you like — the combined answer is in one place. */
-    if (window.recordVolume) {
-      window.recordVolume('pool', poolOnly, j.method || '');
-      if (hasSpa) window.recordVolume('spa', j.spa.gallons, j.method || '');
-    }
-
-    if (j.shape_kind) {
-      rows.push('<p class="v-why"><b>Read as ' + j.shape_kind + '.</b> ' +
-        (j.shape_why || '') +
-        (j.model_overridden ? ' <b>You overrode this</b> and asked for the ' +
-          j.model + ' model instead of ' + j.auto_model + '.' : '') + '</p>');
-    }
-
-    if (j.spa) {
-      var s = j.spa;
-      rows.push('<div class="v-split">' +
-        '<span class="eff"><b>' + Math.round(s.bench_sqft) + '</b>sq ft of bench, ' +
-        Math.round(s.bench_sqft / s.area_sqft * 100) + '% of the spa surface</span></div>' +
-        '<p class="v-why">Treated as a plain box the spa would read ' +
-        Math.round(s.as_box_gallons).toLocaleString() + ' gal — ' +
-        Math.round((s.as_box_gallons / s.gallons - 1) * 100) + '% high. The bench is the difference.</p>');
-    }
-
-    if (j.naive_gallons) {
-      var d = (j.naive_gallons / j.gallons - 1) * 100;
-      rows.push('<p class="v-why"><b>Against the usual method.</b> Length &times; width ' +
-        '&times; average depth &times; 0.85 would give ' +
-        Math.round(j.naive_gallons).toLocaleString() + ' gal, ' +
-        (Math.abs(d) < 1 ? 'which happens to agree here'
-         : (d > 0 ? Math.round(d) + '% high' : Math.round(-d) + '% low')) +
-        '. That factor is a guess about a shape nobody measured; this outline is the shape.</p>');
-    }
-
-    if (j.terms) {
-      var parts = Object.keys(j.terms).sort(function (a, b) {
-        return j.terms[b].pct - j.terms[a].pct;
-      }).map(function (k) {
-        return '<li><b>&plusmn;' + j.terms[k].pct + '%</b> ' + k + ' — ' + j.terms[k].why + '</li>';
-      });
-      rows.push('<details class="v-terms"><summary>Where the &plusmn;' + pct.toFixed(0) +
-        '% comes from</summary><ul>' + parts.join('') +
-        '</ul><p class="v-why">Combined in quadrature, because these are independent ' +
-        'and adding them outright would give a range so wide it says nothing. The ' +
-        'floor dominates: it is modelled, not measured. Your logged acid doses will ' +
-        'eventually measure the volume directly and replace all of this.</p></details>');
-    }
-
-    if (j.preview_disagreed_pct) {
-      rows.push('<p class="v-warn">The live preview said something ' +
-        j.preview_disagreed_pct + '% different from this. This figure is the one ' +
-        'that was saved — it is recomputed server-side from the raw outline.</p>');
-    }
-    el.innerHTML = rows.join('');
-    /* Feed the classification back into the selector, so "let the outline decide"
-       can say what it decided instead of leaving the reader to guess. */
-    if (j.auto_model && id === 'shape-verdict') {
-      S.autoModel = j.auto_model; S.autoKind = j.shape_kind; syncModelRows();
-    }
-    el.scrollIntoView({block: 'nearest', behavior: 'smooth'});
-    /* AND TAKE THE READER WITH IT. Scrolling moves the picture and leaves the
-       caret where it was: measured after pressing Calculate, document
-       activeElement was still <body> while the answer sat ~1180px down a panel
-       that does not scroll itself, and nothing on the page was a live region to
-       announce it. Focusing the block is what makes "the answer arrived" an
-       event rather than a change of scenery. The element carries tabindex=-1 so
-       this works without adding a tab stop. */
-    try { el.focus({preventScroll: true}); } catch (e) { el.focus(); }
-  }
-
-  /* Calculating and adopting are separate acts. The figure every dose
-     multiplies through should be inspectable before it is in use — look at the
-     breakdown, disagree with a depth, try again, and only then commit. */
-  document.getElementById('shape-calc').addEventListener('click', function () {
-    if (!API) return;
-    var msg = document.getElementById('shape-msg');
-    msg.textContent = 'calculating…'; msg.className = 'fmsg';
-    fetch('/api/pool-shape/compute', {method: 'POST', headers: postHeaders(),
-                                      body: JSON.stringify(shapeRecord())})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        /* Always acknowledge the press. Blanking the message when there is no
-           save button meant that on the public build Calculate changed nothing
-           visible at the button — and the answer renders below the canvas,
-           often off the bottom of the screen, so a correct result the reader
-           never saw is indistinguishable from nothing happening. */
-        msg.textContent = save ? 'calculated — not saved yet' : 'calculated';
-        msg.className = 'fmsg ok';
-        showVerdict(res.j);
-        if (save) save.disabled = false;
-        var _v = document.getElementById('shape-verdict');
-        if (_v) _v.scrollIntoView({behavior: 'smooth', block: 'center'});
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-
-/* priv:start */   /* save a traced-photo volume */
-  // Absent in the public build, where the calculator is offered but there is no
-  // pool of ours to assign the answer to. An unguarded addEventListener here
-  // throws and takes the REST OF THIS SCRIPT with it — including the calculator
-  // the public build exists to provide.
-  if (save) save.addEventListener('click', function () {
-    if (!API) return;
-    var msg = document.getElementById('shape-msg');
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch('/api/pool-shape', {method: 'POST', headers: postHeaders(),
-                              body: JSON.stringify(Object.assign(shapeRecord(), {preview_gallons: lastPreview}))})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        msg.textContent = 'saved as the pool volume';
-        msg.className = 'fmsg ok';
-        /* Deliberately NOT reloading the page. A reload would throw away the
-           photograph and the outline, so anyone wanting to adjust a depth would
-           have to start over — and the whole verdict below is the reason to
-           stay. */
-        showVerdict(res.j);
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-/* priv:end */
-})();
-
-
-/* ------------------------------------------------ volume from a stock design ---
-   The third route to a volume, for knowing the shape and the size without having
-   a usable photograph. The designs are unit OUTLINES exported from templates.py,
-   so scaling one here produces the same kind of polygon the tracing tool
-   produces and the server measures it with the same code. There is no per-shape
-   volume formula on either side. */
-(function () {
-  var root = document.getElementById('design-tool');
-  if (!root) return;
-  var TPL = JSON.parse(document.getElementById('pool-templates').textContent);
-  var chosen = null;
-
-  function num(id) { var v = parseFloat((document.getElementById(id) || {}).value);
-                     return isFinite(v) ? v : 0; }
-
-  root.querySelectorAll('[data-design]').forEach(function (b) {
-    b.addEventListener('click', function () {
-      chosen = b.dataset.design;
-      root.querySelectorAll('[data-design]').forEach(function (o) {
-        o.setAttribute('aria-pressed', o === b ? 'true' : 'false');
-      });
-      document.getElementById('design-note').textContent = TPL[chosen].note;
-      recompute();
-    });
-  });
-
-  function record() {
-    var rec = {
-      template: chosen,
-      length_ft: num('t-length'), width_ft: num('t-width'),
-      shallow_ft: num('t-shallow'), deep_ft: num('t-deep'),
-      ledge_sqft: num('t-ledge'), ledge_depth_ft: num('t-ledge-d')
-    };
-    var dia = num('t-spa-dia');
-    if (dia > 0) {
-      /* A round spa needs no tracing — it is a circle of the given diameter,
-         emitted as points so it travels the same path as a traced one. */
-      var pts = [], r = dia / 2;
-      for (var i = 0; i < 48; i++) {
-        var a = 2 * Math.PI * i / 48;
-        pts.push([r + r * Math.cos(a), r + r * Math.sin(a)]);
-      }
-      rec.spa = {points: pts, depth_ft: num('t-spa-depth'),
-                 bench_width_ft: 16 / 12, bench_depth_ft: 16 / 12,
-                 step_sqft: 3, step_depth_ft: 0.9, unit_feet: true};
-    }
-    return rec;
-  }
-
-  var save = document.getElementById('design-save');
-  function recompute() {
-    var out = document.getElementById('design-result');
-    if (!chosen) {
-      out.innerHTML = '<span class="ph">Pick a design and set the dimensions.</span>';
-      if (save) save.disabled = true;
-      document.getElementById('design-calc').disabled = true; return;
-    }
-    var L = num('t-length'), W = num('t-width');
-    if (!(L > 0 && W > 0)) {
-      out.innerHTML = '<span class="ph">Give it a length and a width.</span>';
-      if (save) save.disabled = true; document.getElementById('design-calc').disabled = true; return;
-    }
-    var area = TPL[chosen].unit_area * L * W;
-    var d1 = Math.min(num('t-shallow'), num('t-deep'));
-    var d2 = Math.max(num('t-shallow'), num('t-deep'));
-    /* A preview only: the midpoint here, while the server integrates depth over
-       the real area distribution. On a lopsided design the two differ, and the
-       saved figure is the server's — which is what the verdict below reports. */
-    var avg = (d1 + d2) / 2;
-    var ledge = Math.max(0, Math.min(num('t-ledge'), area));
-    var gal = ((area - ledge) * avg + ledge * num('t-ledge-d')) * 7.480519;
-    out.innerHTML =
-      '<span class="pl">Approximately</span>' +
-      '<span class="eff"><b>' + Math.round(gal).toLocaleString() + '</b>gallons</span>' +
-      '<span class="eff"><b>' + Math.round(area).toLocaleString() + '</b>sq ft</span>' +
-      '<span class="eff"><b>' + (TPL[chosen].unit_area * 100).toFixed(0) +
-        '%</b>of a ' + L + '&times;' + W + ' box</span>' +
-      '<span class="ph">calculate for the exact figure</span>';
-    document.getElementById('design-calc').disabled = false;
-    if (save) save.disabled = true;
-  }
-
-  ['t-length','t-width','t-shallow','t-deep','t-ledge','t-ledge-d',
-   't-spa-dia','t-spa-depth'].forEach(function (id) {
-    var el = document.getElementById(id);
-    if (el) el.addEventListener('input', recompute);
-  });
-
-  document.getElementById('design-calc').addEventListener('click', function () {
-    if (!API) return;
-    var msg = document.getElementById('design-msg');
-    msg.textContent = 'calculating…'; msg.className = 'fmsg';
-    fetch('/api/pool-shape/compute', {method: 'POST', headers: postHeaders(),
-                                      body: JSON.stringify(record())})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        msg.textContent = save ? 'calculated — not saved yet' : 'calculated';
-        msg.className = 'fmsg ok';
-        showVerdictIn('design-verdict', res.j);
-        if (save) save.disabled = false;
-        var _dv = document.getElementById('design-verdict');
-        if (_dv) _dv.scrollIntoView({behavior: 'smooth', block: 'center'});
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-
-/* priv:start */   /* save a stock-design volume */
-  if (save) save.addEventListener('click', function () {
-    if (!API) return;
-    var msg = document.getElementById('design-msg');
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch('/api/pool-shape', {method: 'POST', headers: postHeaders(),
-                              body: JSON.stringify(record())})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        msg.textContent = 'saved as the pool volume'; msg.className = 'fmsg ok';
-        showVerdictIn('design-verdict', res.j);
-      })
-      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
-  });
-/* priv:end */
-})();
-
-
-
-
-/* priv:start */
-/* ----------------------------------------------------------- pool controls ---
-   Every button goes through one path so the confirmation rules, the disabled
-   state and the result handling cannot diverge between them. */
-(function () {
-  var msgEl = document.getElementById('ctl-msg');
-  if (!msgEl) return;
-
-  /* Confirmation is not for everything — a pool light is cheap to get wrong and
-     a dialog on it just teaches people to dismiss dialogs. It is reserved for
-     the things that cost money or interrupt something.
-
-     AND IT DEPENDS ON THE DIRECTION, which the first version of this did not.
-     Keying the message off the device alone meant pressing On for the filter
-     pump produced "Turning the pump off stops circulation, filtration and
-     chlorine production. Switch it on?" — a warning about the opposite of what
-     was being done, attached to a question about what was. A dialog that
-     describes the wrong action is worse than no dialog: it is read once,
-     found to be nonsense, and dismissed unread from then on.
-
-     The rule is: warn about the consequence of THIS press, or do not warn. */
-  function confirmFor(dev, kind, value, row) {
-    var label = (row.querySelector('.ctl-h b') || {}).textContent || dev;
-
-    if (kind === 'off') {
-      if (dev === 'Filter_Pump') {
-        return 'Turning the pump off stops circulation, filtration and chlorine ' +
-               'production.\\n\\nTurn the pump off?';
-      }
-      return null;          /* turning a light or a feature off costs nothing */
-    }
-
-    if (kind === 'on') {
-      if (dev === 'Spa') {
-        return 'Spa mode diverts flow and runs the cell harder.\\n\\nSwitch the spa on?';
-      }
-      return null;          /* switching things on is cheap and reversible */
-    }
-
-    /* A heater's own switch: the burner, not its temperature. */
-    if (kind === 'heat-on') {
-      var at = row.getAttribute('data-current');
-      return 'Gas heating is the most expensive thing this pool does.\\n\\nSwitch the ' +
-             label.toLowerCase() + ' on' + (at ? ', to heat to ' + at + '\\u00B0F' : '') + '?';
-    }
-    if (kind === 'heat-off') return null;   /* stopping the gas costs nothing */
-
-    /* kind === 'set' */
-    if (dev === 'Pool_Heater' || dev === 'Spa_Heater') {
-      return 'Gas heating is the most expensive thing this pool does.\\n\\nSet ' +
-             label.toLowerCase() + ' to ' + value + '\\u00B0F?';
-    }
-    if (dev === 'Freeze_Protect') {
-      return null;          /* a safety setting; second-guessing it helps nobody */
-    }
-    if (dev === 'SWG/Percent') {
-      var now = row.getAttribute('data-current');
-      var from = (now !== null && now !== '') ? 'now ' + now + '%, ' : '';
-      return 'Chlorine takes days to find its new level, so changing it again ' +
-             'before it settles means neither change can be attributed ' +
-             'afterwards.\\n\\nSet cell output to ' + value + '% (' + from +
-             'and then wait)?';
-    }
-    return null;
-  }
-
-  function say(el, text, cls) {
-    el.textContent = text;
-    el.className = 'fmsg ' + (cls || '');
-    /* Any new message supersedes a watch on the old one. */
-    delete el.dataset.awaiting;
-    delete el.dataset.awaitingWhat;
-  }
-
-  /* Called by the pending poll when a device's command reaches its end. The
-     message written at send time said "waiting for the panel to report it" and
-     NOTHING ever rewrote it, so it went on saying that after the panel had
-     reported -- beside a badge that had already cleared. A page that states two
-     different things about one command is the defect the pending badge exists
-     to prevent, reappearing in the prose next to it. */
-  window.notePanelResult = function (device, agreed) {
-    document.querySelectorAll('.fmsg').forEach(function (el) {
-      if (el.dataset.awaiting !== device) return;
-      var what = el.dataset.awaitingWhat || 'the command';
-      if (agreed === true)       say(el, what + ' — confirmed by the panel', 'ok');
-      else if (agreed === null)  say(el, what + ' — sent; this device reports no '
-                                             + 'state to confirm it against', 'ok');
-      else                       say(el, what + ' — the panel has still not '
-                                             + 'reported it', 'bad');
-    });
-  };
-
-  /* "Then off after", where the card offers it. Only an ON carries one; the
-     server refuses it on anything else, and schedule_ui.py owns the control. */
-  function offAfter(body, row) {
-    var sel = row.querySelector('.ctl-offafter');
-    if (sel && sel.value && !(body.action === 'set' && !body.value)) body.off_after_h = Number(sel.value);
-    return body;
-  }
-
-  function send(body, el, label) {
-    if (!API) { say(el, 'Needs the write API.', 'bad'); return; }
-    say(el, 'sending…');
-    fetch('/api/control', {method: 'POST', headers: postHeaders(),
-                           body: JSON.stringify(body)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        var j = res.j;
-        if (j.pending) {
-          /* Sent but not yet acknowledged. Saying "done" here would be a lie the
-             page could not take back. */
-          say(el, j.what + ' — sent, waiting for the panel', '');
-        } else if (j.result && j.result.ok) {
-          say(el, j.what + ' — accepted, waiting for the panel to report it'
-                  + (j.off_after_h ? '; off again in ' + j.off_after_h + ' h' : '')
-                  + (j.schedule_error ? '. ' + j.schedule_error : ''),
-              j.schedule_error ? 'bad' : 'ok');
-          if (window.reloadSchedules) window.reloadSchedules();
-          /* Tagged so the pending poll can come back and finish this sentence.
-             Without the tag the line is a one-shot written at send time, which
-             is exactly how it came to outlive the thing it described. */
-          if (body.device) {
-            el.dataset.awaiting = body.device;
-            el.dataset.awaitingWhat = j.what;
-          }
-          if (window.markPending && body.device) {
-            window.markPending(body.device,
-              body.action === 'setpoint' ? String(body.value)
-                                         : (body.value ? 'on' : 'off'),
-              body.action === 'setpoint');
-            /* The command that was just issued belongs in the log below it. */
-            if (window.reloadHistory) window.reloadHistory();
-          }
-          /* all_off carries no single device, so the clause above skipped it and
-             the one command that touches every circuit was the one with no
-             reading-based confirmation behind it. The agent returns what it
-             actually switched; mark exactly those, and nothing it could not. */
-          if (window.markPending && body.action === 'all_off'
-              && Array.isArray(j.result.detail)) {
-            var bad = j.result.failed || [];
-            j.result.detail.forEach(function (row) {
-              var dev = row && row[0];
-              if (dev && bad.indexOf(dev) === -1) window.markPending(dev, 'off');
-            });
-          }
-        } else {
-          var r2 = j.result || {};
-          say(el, r2.refused || r2.error || 'the agent did not accept it', 'bad');
-        }
-      })
-      .catch(function (e) { say(el, String(e.message || e), 'bad'); });
-  }
-
-  document.querySelectorAll('.ctl[data-device]').forEach(function (row) {
-    var dev = row.dataset.device;
-    var el = row.querySelector('.ctl-msg') || msgEl;
-
-    row.querySelectorAll('.ctl-on, .ctl-off').forEach(function (b) {
-      b.addEventListener('click', function () {
-        var on = b.dataset.v === '1';
-        var q = confirmFor(dev, on ? 'on' : 'off', on ? 1 : 0, row);
-        if (q && !confirm(q)) return;
-        send(offAfter({action: 'set', device: dev, value: on ? 1 : 0}, row), el, dev);
-      });
-    });
-
-    /* The heater's own switch, beside its temperature: `heat`, not `set` --
-       the agent refuses a heater on the switches' route. */
-    row.querySelectorAll('.ctl-heat-on, .ctl-heat-off').forEach(function (b) {
-      b.addEventListener('click', function () {
-        var on = b.dataset.v === '1';
-        var q = confirmFor(dev, on ? 'heat-on' : 'heat-off', on ? 1 : 0, row);
-        if (q && !confirm(q)) return;
-        send(offAfter({action: 'heat', device: dev, value: on ? 1 : 0}, row), el, dev);
-      });
-    });
-
-    var setBtn = row.querySelector('.ctl-setpoint');
-    if (setBtn) setBtn.addEventListener('click', function () {
-      var input = row.querySelector('.ctl-val');
-      var v = input.value.trim();
-      /* An empty box is not a zero. The heaters have no reported setpoint to
-         pre-fill, so sending "" as a number would silently become 0 and turn
-         the heating off when somebody meant to read the current value. */
-      if (v === '') {
-        say(el, 'Type a value first — this panel does not report its current setpoint.', 'bad');
-        input.focus();
-        return;
-      }
-      var q = confirmFor(dev, 'set', v, row);
-      if (q && !confirm(q)) return;
-      send(offAfter({action: 'setpoint', device: dev, value: Number(v)}, row), el, dev);
-    });
-  });
-
-  var off = document.getElementById('ctl-alloff');
-  if (off) off.addEventListener('click', function () {
-    /* Named from the switches actually on the page rather than a sentence
-       written once and left to drift. If a circuit is added to the catalogue
-       it appears here automatically; a hand-written list would have gone on
-       saying "all the lights" while quietly turning off something else. */
-    var names = [];
-    document.querySelectorAll('#tab-control .ctl[data-device]').forEach(function (r) {
-      var d = r.dataset.device;
-      if (d === 'Filter_Pump' || r.classList.contains('set')) return;
-      var b = r.querySelector('.ctl-h b');
-      if (b) names.push(b.textContent.trim().toLowerCase());
-    });
-    var list = names.length ? names.join(', ') : 'every circuit';
-    if (!confirm('This turns off ' + list + ' — and then the filter pump last, ' +
-                 'so nothing is left running without circulation.' +
-                 '\\n\\nThe heaters and the cell setting are not changed.' +
-                 '\\n\\nTurn everything off?')) return;
-    send({action: 'all_off'}, msgEl, 'all off');
-  });
-
-
-  /* ---- live agent presence ----------------------------------------------
-     The rendered page cannot know this. It is frequently written by a
-     different process from the one serving it — cron's render, or a manual
-     one — and each has its own in-memory queue holding no connections. So the
-     page ships both banners hidden and asks the serving process here. */
-  (function () {
-    var checking = document.getElementById('ctl-checking');
-    var offline  = document.getElementById('ctl-offline');
-    if (!checking && !offline) return;
-
-    function settle(connected) {
-      if (checking) checking.hidden = true;
-      if (offline) offline.hidden = !!connected;
-      /* The live half of the staleness banner. The render states that the
-         readings are old, which it knows; whether a command would reach the
-         panel is a fact only this fetch has. With no agent connected the
-         offline banner above has already said nothing can reach the panel, and
-         the two used to contradict each other one line apart. */
-      document.querySelectorAll('.ctl-stale-live').forEach(function (el) {
-        el.textContent = connected
-          ? ' A command will still be delivered, but check the result.'
-          : '';
-      });
-      /* Disable the controls rather than let them be pressed into a void. The
-         server would refuse anyway, but a button that looks live and answers
-         "no agent is connected" teaches people to distrust the page. */
-      document.querySelectorAll('#tab-control .ctl button, #ctl-alloff, #ctl-resync')
-        .forEach(function (b) { b.disabled = !connected; });
-    }
-
-    /* A ONE-SHOT WAS THE WRONG SHAPE FOR A FACT THAT CHANGES.
-       This fired once at load and never again, so when the Pi went away
-       afterwards every circuit and setpoint button stayed enabled and the
-       "no agent is connected" banner stayed hidden — indefinitely. Measured:
-       health.agents went 1 -> 0 and the page went on showing live controls 22
-       seconds later, and on a tab open for 688 seconds. Pressing one then
-       produced exactly the refusal the comment above says the disabling exists
-       to prevent.
-
-       It was wrong in both directions: a tab loaded while the Pi was down kept
-       the banner and stayed locked out after the Pi came back, stating
-       something false on screen until somebody reloaded.
-
-       The role lockOut() latch calls this poll "the worst of the six" handlers
-       that used to undo it — and the lock it fights was itself a one-shot. The
-       latch still wins where it applies: a `view` reader's controls stay
-       disabled through every one of these, because the own accessor swallows
-       the write. This only re-enables what the reader was allowed to use. */
-    function checkAgent() {
-      fetch('/api/health', {cache: 'no-store'})
-        .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
-        .then(function (j) { settle(Number(j.agents || 0) > 0); })
-        .catch(function () { settle(false); });
-    }
-    checkAgent();
-    /* Slow enough not to be chatty, fast enough that the page is not lying for
-       long. Paused while the tab is hidden: a phone in a pocket polling all
-       night is how a background tab becomes a battery complaint. */
-    setInterval(function () {
-      if (!document.hidden) checkAgent();
-    }, 20000);
-    document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) checkAgent();
-    });
-  })();
-
-  var re = document.getElementById('ctl-resync');
-  if (re) re.addEventListener('click', function () {
-    send({action: 'resync'}, msgEl, 'resync');
-  });
-})();
-/* priv:end */
-
-/* priv:start */
-@@schedule_js@@
-@@programs_js@@
-@@scenes_js@@
-/* priv:end */
-
-/* priv:start */   /* refresh on demand */
-/* ------------------------------------------------------ refresh on demand ---
-   Split by source rather than one button, because they do not cost the same: the
-   controller is a local HTTP call and can be polled all day, while WaterGuru asks
-   for no more than a call or two daily. A single "refresh" would quietly spend
-   those every time somebody wanted to see whether the pump had come on. */
-(function () {
-  var btn = document.getElementById('refresh-btn');
-  if (!btn) return;
-  var menu = document.getElementById('refresh-menu');
-  var msg = document.getElementById('refresh-msg');
-
-  function open(v) {
-    menu.hidden = !v;
-    btn.setAttribute('aria-expanded', v ? 'true' : 'false');
-  }
-  btn.addEventListener('click', function (e) {
-    e.stopPropagation();
-    if (!API) {
-      msg.textContent = 'Needs the write API — start bin/serve.';
-      open(true); return;
-    }
-    open(menu.hidden);
-  });
-  document.addEventListener('click', function (e) {
-    if (!menu.hidden && !menu.contains(e.target)) open(false);
-  });
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') open(false);
-  });
-
-  menu.querySelectorAll('.rsrc').forEach(function (b) {
-    b.addEventListener('click', function () {
-      if (!API) return;
-      var srcs = b.dataset.src.split(',');
-      menu.querySelectorAll('.rsrc').forEach(function (o) { o.disabled = true; });
-      /* NO innerHTML ANYWHERE BELOW THIS LINE. What a collector prints is
-         what a lab said to it, and this block is the one place third-party
-         text reaches the page. The rule is the whole block rather than the
-         two lines that interpolate today, because the next field somebody
-         adds to a result would be the exception nobody noticed. */
-      msg.textContent = '';
-      msg.appendChild(document.createElement('span')).className = 'spin';
-      msg.appendChild(document.createTextNode(
-        'running ' + srcs.length +
-        (srcs.length === 1 ? ' collector…' : ' collectors…')));
-      fetch('/api/refresh', {method: 'POST', headers: postHeaders(),
-                             body: JSON.stringify({sources: srcs})})
-        .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-        .then(function (res) {
-          if (!res.ok) throw new Error(res.j.error || 'refused');
-          msg.textContent = '';
-          res.j.results.forEach(function (x) {
-            var d = document.createElement('div');
-            d.className = 'rline ' + (x.ok ? 'ok' : 'bad');
-            d.appendChild(document.createElement('b')).textContent = x.label;
-            d.appendChild(document.createTextNode(' ' + x.message + ' '));
-            d.appendChild(document.createElement('i')).textContent = x.seconds + 's';
-            msg.appendChild(d);
-          });
-          var done = document.createElement('div');
-          done.className = 'rline';
-          done.textContent = 'Reloading…';
-          msg.appendChild(done);
-          /* The collectors re-render the page when they finish, so the file on
-             disk is already newer than what is on screen. */
-          setTimeout(function () { location.reload(); }, 1400);
-        })
-        .catch(function (e) {
-          msg.textContent = '';
-          var bad = document.createElement('div');
-          bad.className = 'rline bad';
-          bad.textContent = e.message || e;
-          msg.appendChild(bad);
-          menu.querySelectorAll('.rsrc').forEach(function (o) { o.disabled = false; });
-        });
-    });
-  });
-})();
-/* priv:end */
-
-/* ------------------------------------------------------- section jump-list ---
-   Highlights whichever section is currently in view. Built from the page rather
-   than declared, so it cannot point at a heading that no longer exists. */
-(function () {
-  var navs = [].slice.call(document.querySelectorAll('.subnav'));
-  if (!navs.length) return;
-  var links = [].slice.call(document.querySelectorAll('.subnav [data-jump]'));
-  var byId = {};
-  links.forEach(function (a) { byId[a.dataset.jump] = a; });
-
-  links.forEach(function (a) {
-    a.addEventListener('click', function (e) {
-      e.preventDefault();
-      var el = document.getElementById(a.dataset.jump);
-      if (el) el.scrollIntoView({behavior: 'smooth', block: 'start'});
-    });
-  });
-
-  if (!('IntersectionObserver' in window)) return;
-  var seen = {};
-  var io = new IntersectionObserver(function (entries) {
-    entries.forEach(function (en) { seen[en.target.id] = en.intersectionRatio; });
-    var best = null, bestR = 0;
-    Object.keys(seen).forEach(function (id) {
-      if (seen[id] > bestR && byId[id] &&
-          byId[id].closest('.panel') && !byId[id].closest('.panel').hidden) {
-        best = id; bestR = seen[id];
-      }
-    });
-    links.forEach(function (a) {
-      a.setAttribute('aria-current', a.dataset.jump === best ? 'true' : 'false');
-    });
-  }, {rootMargin: '-70px 0px -55% 0px', threshold: [0, 0.15, 0.5, 1]});
-  Object.keys(byId).forEach(function (id) {
-    var el = document.getElementById(id);
-    if (el) io.observe(el);
-  });
-})();
-
-
-/* priv:start */   /* credentials, notification settings, manual reading, settings form */
-/* ------------------------------------------------------------ credentials ---
-   A password typed here goes straight into the encrypted vault and never comes
-   back. The field is cleared on success and the page shows only whether
-   something is stored and under which username — not a masked value, not a
-   length, nothing that narrows a guess. */
-(function () {
-  document.querySelectorAll('.cred').forEach(function (row) {
-    var svc = row.dataset.service;
-    var user = row.querySelector('.c-user');
-    var pass = row.querySelector('.c-pass');
-    var msg = row.querySelector('.c-msg');
-
-    function post(body, done) {
-      if (!API) { msg.textContent = 'Needs the write API — start bin/serve.'; return; }
-      msg.textContent = 'saving…'; msg.className = 'fmsg c-msg';
-      fetch('/api/credential', {method: 'POST', headers: postHeaders(),
-                                body: JSON.stringify(body)})
-        .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-        .then(function (res) {
-          if (!res.ok) throw new Error(res.j.error || 'refused');
-          pass.value = '';
-          done(res.j);
-        })
-        .catch(function (e) {
-          msg.textContent = String(e.message || e); msg.className = 'fmsg c-msg bad';
-        });
-    }
-
-    row.querySelector('.c-save').addEventListener('click', function () {
-      var store = (row.querySelector('.c-store') || {}).value || 'vault';
-      /* Say so out loud. Choosing the file is choosing a plaintext password on
-         disk, and somebody who picked it from a dropdown without reading the
-         note beside it should still be told before it is written. */
-      if (store === 'file' && !confirm(
-            'A plain file stores this password unencrypted.\\n\\n' +
-            'Anything that can read your home directory can read it. The vault ' +
-            'keeps its key where the operating system defends it.\\n\\n' +
-            'Write it as a plain file anyway?')) return;
-
-      post({service: svc, username: user.value, password: pass.value, store: store},
-           function (j) {
-        msg.textContent = j.store === 'file'
-          ? 'written to ' + j.path + ', mode 600 — not encrypted'
-          : 'stored, encrypted with the key in the ' +
-            (j.key_location === 'keychain' ? 'keychain' : 'key file');
-        msg.className = 'fmsg c-msg ' + (j.store === 'file' ? 'warn' : 'ok');
-        pass.placeholder = 'unchanged';
-        row.querySelector('.c-forget').disabled = false;
-      });
-    });
-
-    row.querySelector('.c-forget').addEventListener('click', function () {
-      if (!confirm('Remove the stored login for this service? The collector will stop ' +
-                   'working until it is entered again.')) return;
-      post({service: svc, forget: true}, function () {
-        msg.textContent = 'forgotten'; msg.className = 'fmsg c-msg';
-        user.value = ''; pass.placeholder = 'not set';
-        row.querySelector('.c-forget').disabled = true;
-      });
-    });
-  });
-
-  var imp = document.getElementById('cred-import');
-  if (imp) imp.addEventListener('click', function () {
-    if (!API) return;
-    var m = document.getElementById('cred-import-msg');
-    m.textContent = 'importing…';
-    fetch('/api/credential/import', {method: 'POST', headers: postHeaders(),
-                                     body: JSON.stringify({remove: false})})
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        var n = (j.imported || []).length;
-        m.textContent = n ? (n + ' imported — the plaintext files are still there, ' +
-                             'delete them once you have checked a collector still runs')
-                          : 'nothing to import';
-        m.className = 'fmsg ok';
-        setTimeout(function () { location.reload(); }, 1600);
-      })
-      .catch(function (e) { m.textContent = String(e); m.className = 'fmsg bad'; });
-  });
-})();
-
-/* ------------------------------------------------- notification settings ---
-   Checkboxes are the trap here: an unchecked box is simply ABSENT from FormData,
-   so a naive read saves "leave it alone" for every switch anyone turns off, and
-   nothing can ever be disabled. Every checkbox is therefore read from the DOM
-   rather than from the form data. */
-(function () {
-  var form = document.getElementById('notify-form');
-  if (!form) return;
-  var msg = document.getElementById('notify-msg');
-
-  function body() {
-    var d = {};
-    new FormData(form).forEach(function (v, k) { d[k] = v; });
-    form.querySelectorAll('input[type=checkbox]').forEach(function (c) {
-      d[c.name] = c.checked;
-    });
-    return d;
-  }
-
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) return;
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch('/api/settings', {method: 'POST', headers: postHeaders(),
-                            body: JSON.stringify(body())})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        msg.textContent = 'saved'; msg.className = 'fmsg ok';
-      })
-      .catch(function (er) { msg.textContent = String(er.message || er); msg.className = 'fmsg bad'; });
-  });
-
-  function test(channel, label) {
-    if (!API) return;
-    msg.textContent = 'sending…'; msg.className = 'fmsg';
-    /* Save first. Testing the settings on screen rather than the ones on disk is
-       what makes a test worth running — otherwise it checks whatever was saved
-       last time and says nothing about the address just typed in. */
-    fetch('/api/settings', {method: 'POST', headers: postHeaders(),
-                            body: JSON.stringify(body())})
-      .then(function () {
-        return fetch('/api/notify-test', {method: 'POST', headers: postHeaders(),
-                                          body: JSON.stringify({channel: channel})});
-      })
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        msg.textContent = label + ' sent' + (res.j.to ? ' to ' + res.j.to : '') +
-                          ' — check it arrived';
-        msg.className = 'fmsg ok';
-      })
-      .catch(function (er) { msg.textContent = String(er.message || er); msg.className = 'fmsg bad'; });
-  }
-  document.getElementById('notify-test-email').addEventListener('click', function () {
-    test('email', 'Email');
-  });
-  document.getElementById('notify-test-desktop').addEventListener('click', function () {
-    test('desktop', 'Desktop notification');
-  });
-})();
-
-/* ------------------------------------------------ record a test result ---
-   A third source alongside the two collectors. Blank fields are omitted
-   rather than sent as empty strings, so "I only tested pH" records pH and
-   claims nothing about the rest. */
-(function () {
-  var form = document.getElementById('reading-form');
-  if (!form) return;
-  var msg = document.getElementById('reading-msg');
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) { msg.textContent = 'Needs the write API.'; msg.className = 'fmsg bad'; return; }
-    var data = {};
-    new FormData(form).forEach(function (v, k) {
-      if (String(v).trim() !== '') data[k] = v;
-    });
-    msg.textContent = 'recording…'; msg.className = 'fmsg';
-    fetch('/api/reading', {method: 'POST', headers: postHeaders(),
-                           body: JSON.stringify(data)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        var n = res.j.measures, was = res.j.replaced;
-        if (wroteOk(msg, res.j,
-                    (was ? 'replaced the test from that time — ' : '') +
-                    n + ' measure' + (n === 1 ? '' : 's') + ' recorded')) {
-          setTimeout(function () { location.reload(); }, 700);
-        }
-      })
-      .catch(function (err) {
-        msg.textContent = String(err.message || err); msg.className = 'fmsg bad';
-      });
-  });
-})();
-
-/* --------------------------------------------------------- settings form --- */
-/* EVERY form that posts settings, not one named form. Settings holds more than
-   one now -- the pool, and how often each lab is pulled -- and they go to the
-   same endpoint with the same all-or-nothing semantics, so a second copy of
-   this handler would be a second place for the checkbox rule below to be got
-   wrong. It already was got wrong once, for exactly one checkbox. Each form
-   carries data-settings and its own .fmsg. */
-(function () {
-  document.querySelectorAll('form[data-settings]').forEach(function (form) {
-  var msg = form.querySelector('.fmsg');
-  form.addEventListener('submit', function (e) {
-    e.preventDefault();
-    if (!API) return;
-    var data = {};
-    new FormData(form).forEach(function (v, k) { data[k] = v; });
-    /* EVERY checkbox, read from the DOM. An unchecked box is simply absent from
-       FormData, so a naive read saves "leave it alone" for anything anyone turns
-       OFF -- which made "the spa shares water with the pool" a one-way switch:
-       it could be turned on, the save reported success, and it could never be
-       turned off again. volume_estimated was singled out here by hand and
-       spa_shares_water was not, which is exactly the shape that recurs every
-       time a checkbox is added. The notify form eleven lines down already did
-       this correctly; this is the same loop. */
-    form.querySelectorAll('input[type=checkbox][name]').forEach(function (b) {
-      data[b.name] = b.checked;
-    });
-    msg.textContent = 'saving…'; msg.className = 'fmsg';
-    fetch('/api/settings', {method: 'POST', headers: postHeaders(),
-                            body: JSON.stringify(data)})
-      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
-      .then(function (res) {
-        if (!res.ok) throw new Error(res.j.error || 'refused');
-        if (wroteOk(msg, res.j, 'saved')) {
-          setTimeout(function () { location.reload(); }, 600);
-        }
-      })
-      .catch(function (err) {
-        msg.textContent = String(err.message || err); msg.className = 'fmsg bad';
-      });
-  });
-  });
-})();
-/* priv:end */
-</script>
-</body></html>
-"""
+# THE PAGE TEMPLATE IS A FILE, poolhound/page/template.html.
+#
+# It was a 4,700-line """ string in the middle of this module, holding the
+# whole page script and its JSON catalogue -- and because it was an ordinary
+# Python string, `\n` inside a JavaScript string literal became a real newline
+# when Python parsed this file, so it had to be written `\\n`, and so did `\s`
+# and `\d` in a regex literal. That broke the entire page script three times.
+# In a file of its own the script is written exactly as the browser reads it.
+#
+# Read once, at import, as the very string it used to be: the move wrote the
+# file from the evaluated literal, so every page rendered from it is byte for
+# byte what the literal rendered. `@@name@@` placeholders and fill() are
+# unchanged. Read as UTF-8 with newline="" so no platform's newline
+# translation can change a byte of it. The seams gate scans this file as part
+# of render.py, which owns it -- every fact the browser holds is in it.
+TEMPLATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "page", "template.html")
+with open(TEMPLATE_PATH, encoding="utf-8", newline="") as _f:
+    TEMPLATE = _f.read()
+del _f
 
 if __name__ == "__main__":
     path, size = build()

@@ -20,6 +20,8 @@ section directly, which is what a reader looking for "privacy" actually uses.
 
 # The anchors the footer links to. Named here, once, and read by render.py, so
 # a renamed section cannot leave the footer pointing at nothing.
+from . import config
+from . import vault as _vault
 from . import weather as _wx
 
 SAFETY_ID = "policies-safety"
@@ -28,6 +30,19 @@ PRIVACY_ID = "policies-privacy"
 
 SECURITY_URL = "https://github.com/jchirayath/poolhound/blob/main/SECURITY.md"
 LICENSE_URL = "https://github.com/jchirayath/poolhound/blob/main/LICENSE"
+
+
+def _hosting():
+    """Where this install keeps its data, from the deployment rather than the
+    author's: a self-hosted install's privacy page said Microsoft Azure."""
+    if _vault.keyvault_name():
+        where = ('The site and its data are hosted on Microsoft Azure, and its '
+                 'credentials are kept in Azure Key Vault.')
+    else:
+        where = ('The site and its data are hosted on this household’s own '
+                 'server, and its credentials are kept there in an encrypted store.')
+    return (f'<li>{where} Credentials are read by the software and never '
+            'written into a page, a log or a backup.</li>')
 
 
 def _link(href, text):
@@ -151,7 +166,11 @@ def panel(public=True):
       'username or email is recorded against what you do — a dose logged, a '
       'setting changed, a command sent, a collection started — in an append-only '
       'audit log, visible only to people who are signed in. It is kept with the '
-      'pool’s history, and in its nightly backups for thirty days.</p>')
+      'pool’s history, and in its nightly backups: every night’s for '
+      f'{config.BACKUP_KEEP_DAYS} days, then one a week for '
+      f'{config.BACKUP_KEEP_WEEKS} weeks and one a month for '
+      f'{config.BACKUP_KEEP_MONTHS} months. The operator may also keep a copy '
+      'of those backups off the server.</p>')
     a('<h3>What goes to other services</h3>')
     a('<ul>'
       '<li><b>WaterGuru and Leslie’s</b>: this household’s own account '
@@ -169,8 +188,7 @@ def panel(public=True):
       'and answers are not stored.</li>'
       '<li><b>Email alerts</b> to the household, through its mail relay.</li>'
       '<li><b>An uptime monitor</b>, pinged with counts only.</li>'
-      '<li>The site and its data are hosted on Microsoft Azure. Credentials are '
-      'read by the software and never written into a page, a log or a backup.</li>'
+      + _hosting() +
       '</ul>')
     a('<p>The pool’s controller is never exposed to the internet. A small agent '
       'in the house connects outward to this site and waits, so nothing here can '

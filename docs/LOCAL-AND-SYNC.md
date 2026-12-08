@@ -61,3 +61,44 @@ edits it; it shows it.
 A schedule's `last_key` (the local date it last ran) belongs to both: the later
 date wins whichever side sent it. That is how the hand-over cannot run today's
 19:00 twice.
+
+**Nothing the server sends becomes a command unchecked.** Scenes and schedules
+are rebuilt through `scenes.clean` and `schedule.clean_synced`. The automatic
+offs the server hands over at the first sync are rebuilt by
+`schedule.clean_autooff`: the command is not read beyond checking that it
+agrees, but rebuilt from the device with `commands.off_command()`, the cause
+must be one of ours and the due time inside any window an auto-off can have.
+So a compromised server cannot hand the Pi a heater-ON to run later as its own
+safety net, and the tick refuses any auto-off in the file that is not an off.
+
+## The local endpoint and what it rests on
+
+The agent listens on `127.0.0.1` only (`CLAIM_PORT`), so the house reaches it
+through the Pi's own web server: `/poolclaim`, `/poolactivity` and
+`/poollocal` proxied to it. Its defences are a JSON body (`/claim` and every
+`/local` edit answer 415 or 403 to anything else, so a cross-site page cannot
+send them without a CORS preflight nothing answers), the `X-Poolhound-Local`
+header on edits, and a refusal of any `Host` that is not an address,
+`localhost`, a `.local` name or one listed in `POOLHOUND_LOCAL_HOSTS` (DNS
+rebinding). **The Host check is only as good as that web server's proxy
+config, which is not in this repository**: it must pass the browser's `Host`
+through unchanged (nginx `proxy_set_header Host $host;`), or every request
+arrives as `127.0.0.1` and passes. One request at a time, a 10 s socket
+timeout, a negative or oversized `Content-Length` refused, at most 16 claims
+held.
+
+`/resync`, the button that restarts AqualinkD, is a **household extra** served
+by its own small service and not by the agent. poolhound local sends it
+`X-Poolhound-Local: 1`; whether that service *requires* the header is up to
+it, and until it does a page on another site can fire it with a simple POST.
+**The header alone is not enough**: a page whose own name has been rebound to
+the Pi's address is the same site to the browser and sends the header freely,
+so the service should also refuse a `Host` that is not an address, `localhost`
+or a single-label `.local` name — the agent's rule (`agent.local_host_ok`).
+The author's service has checked both since 2026-11-13: a POST with no header,
+or with the header and a foreign `Host`, is a 403.
+
+**AqualinkD's own schedules run in the Pi's system zone**, because they are
+lines in `/etc/cron.d/aqualinkd`, while everything poolhound shows is
+`config.DEPLOY_TZ`. The agent compares the two offsets at start
+(`agent.tz_mismatch`) and logs one line if they differ; it changes nothing.

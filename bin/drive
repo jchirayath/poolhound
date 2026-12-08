@@ -184,6 +184,69 @@ STEADY_JUMPS = r"""() => {
 }"""
 
 
+# A FOLDED SECTION HAS NO LAYOUT, so every measurement below would pass on it
+# without looking: a table inside display:none has a scroll overflow of zero.
+# The fold is checked on its own, first (fold_checks), and then every section
+# is opened before anything else measures the page.
+UNFOLD = r"""() => {
+  document.querySelectorAll('.fold-btn[aria-expanded="false"]').forEach(b => b.click());
+  return document.querySelectorAll('section.folded').length;
+}"""
+
+FOLD_PROBE = r"""(tab) => {
+  document.querySelector('[data-tab="' + tab + '"]').click();
+  const panel = document.getElementById('tab-' + tab);
+  const secs = [...panel.querySelectorAll('section.fold')];
+  const shown = s => [...s.children].slice(1).some(c => c.getBoundingClientRect().height > 0);
+  return {n: secs.length,
+          folded: secs.filter(s => s.classList.contains('folded')).length,
+          firstOpen: !!secs[0] && !secs[0].classList.contains('folded') && shown(secs[0]),
+          restHidden: secs.slice(1).every(s => !shown(s)),
+          named: secs.every(s => {
+            const b = s.querySelector(':scope > h2 > button.fold-btn');
+            return b && b.textContent.trim().length > 0 && b.hasAttribute('aria-expanded');
+          }),
+          height: document.documentElement.scrollHeight,
+          last: secs.length ? secs[secs.length - 1].id : null};
+}"""
+
+
+def fold_checks(pg, page_name):
+    """At phone width a long tab is a list of headings, each a button."""
+    tabs = ["help"] + (["home"] if page_name == "admin.html" else [])
+    for tab in tabs:
+        f = pg.evaluate(FOLD_PROBE, tab)
+        check(f"{tab}: every section folds to its heading at phone width",
+              (f["n"] > 3, f["folded"]), (True, f["n"] - 1))
+        check(f"{tab}: the first section is open and the rest are shut",
+              (f["firstOpen"], f["restHidden"]), (True, True))
+        check(f"{tab}: each heading is a named button that says if it is open",
+              f["named"], True)
+        last = f["last"]
+        pg.click(f"#{last} > h2 > .fold-btn")
+        check(f"{tab}: tapping a heading opens its section",
+              pg.evaluate(f"""() => !document.getElementById('{last}')
+                  .classList.contains('folded')"""), True)
+        pg.click(f"#{last} > h2 > .fold-btn")
+        # A LINK TO A SECTION OPENS IT: the subnav, a cross-reference, a
+        # bookmark. Otherwise it scrolls to a heading with nothing under it.
+        pg.evaluate(f"location.hash = '#{last}'")
+        pg.wait_for_timeout(150)
+        check(f"{tab}: a link to a folded section opens it",
+              pg.evaluate(f"""() => !document.getElementById('{last}')
+                  .classList.contains('folded')"""), True)
+    pg.set_viewport_size({"width": 1000, "height": 800})
+    pg.wait_for_timeout(100)
+    check("above phone width nothing folds and no heading is a button",
+          pg.evaluate("() => document.querySelectorAll('section.fold, .fold-btn').length"), 0)
+    pg.set_viewport_size({"width": 390, "height": 800})
+    pg.wait_for_timeout(100)
+    check("and back at phone width it folds again",
+          pg.evaluate("() => document.querySelectorAll('section.folded').length") > 0, True)
+    check("opening every section leaves none shut", pg.evaluate(UNFOLD), 0)
+    pg.evaluate("location.hash = ''")
+
+
 PROBE = r"""
 (build) => {
   const nameOf = e => e.getAttribute('aria-label')
@@ -350,6 +413,58 @@ def drive_live(url, sync_playwright):
     return len(FAILS) == fails_before
 
 
+# EVERY CONTROL A THUMB PRESSES IS 44px ON A TOUCH SCREEN. Each tab is opened
+# in turn and every visible control measured. Exempt, as WCAG 2.5.8 exempts
+# them: a link inside running text, a chart point (its chart is one tab stop
+# and its figures are in the table view), and a checkbox or radio whose label
+# is itself the 44px target.
+TARGETS_PROBE = r"""() => {
+  const sel = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex="0"]';
+  const small = new Set();
+  for (const tab of document.querySelectorAll('[role=tab]')) {
+    tab.click();
+    for (const el of document.querySelectorAll(sel)) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height || el.closest('svg')) continue;
+      if (r.height >= 43.5 && r.width >= 43.5) continue;
+      if (el.tagName === 'A' && getComputedStyle(el).display === 'inline') continue;
+      const lab = el.closest('label');
+      if (lab && /^(checkbox|radio)$/.test(el.type) && lab.getBoundingClientRect().height >= 43.5) continue;
+      const cls = typeof el.className === 'string' && el.className ? '.' + el.className.split(' ')[0] : '';
+      small.add(el.tagName.toLowerCase() + cls + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+    }
+  }
+  return [...small].sort();
+}"""
+
+
+# NO TAB SKIPS A HEADING LEVEL. A screen reader's heading list is how a page
+# like this is walked; Home went h2 -> h4 at each lab chart and Chemistry
+# h1 -> h3 at its factor cards. The masthead's h1 is the level above each tab.
+HEADINGS_PROBE = r"""() => {
+  const skips = [];
+  for (const panel of document.querySelectorAll('[role=tabpanel]')) {
+    let prev = 1;
+    for (const h of panel.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+      const lvl = +h.tagName[1];
+      if (lvl > prev + 1) skips.push(panel.id + ': h' + prev + ' -> h' + lvl + ' ' + h.textContent.trim().slice(0, 30));
+      prev = lvl;
+    }
+  }
+  return skips;
+}"""
+
+
+def touch_targets(browser, url):
+    """The controls under 44px when the pointer is a finger."""
+    pg = browser.new_page(viewport={"width": 390, "height": 800},
+                          has_touch=True, is_mobile=True)
+    pg.goto(url, wait_until="networkidle")
+    small = pg.evaluate(TARGETS_PROBE)
+    pg.close()
+    return small
+
+
 SCHEDULE_PROBE = r"""() => {
   const nameOf = e => e.getAttribute('aria-label') || (e.textContent || '').trim();
   const rows = [...document.querySelectorAll('#sched-list tr')];
@@ -390,8 +505,24 @@ def drive_schedule(sync_playwright, port):
     proc = None
     fails_before = len(FAILS)
     try:
+        # demo-data WRITES the sandbox's config.toml, but imports the server
+        # first, and that reads a config: given the one it has yet to write,
+        # it went looking for another, and found the checkout's own
+        # config/config.toml on a workstation and nothing in the source the
+        # deploy ships. The example ships with the source and states no pool.
         subprocess.run([sys.executable, os.path.join(here, "bin", "demo-data"), box],
-                       env=env, check=True, capture_output=True, timeout=120)
+                       env=dict(env, POOLHOUND_CONFIG=os.path.join(
+                           here, "config", "config.example.toml")),
+                       check=True, capture_output=True, timeout=120)
+        # The panel's newest word: the spa session's pump, spa and heater ON,
+        # so that scene's card offers Stop and not Run (scenes.running).
+        import csv as _csv, datetime as _dtm
+        with open(os.path.join(box, "data", "samples.csv"), newline="") as f:
+            rows = list(_csv.DictReader(f))
+        newest = dict(rows[-1], pump="1", spa="1", spa_heat="1",
+                      ts=_dtm.datetime.now(_dtm.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+0000"))
+        with open(os.path.join(box, "data", "samples.csv"), "a", newline="") as f:
+            _csv.DictWriter(f, fieldnames=list(rows[-1])).writerow(newest)
         proc = subprocess.Popen([sys.executable, os.path.join(here, "bin", "serve")],
                                 env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
@@ -415,6 +546,51 @@ def drive_schedule(sync_playwright, port):
                 d.accept()
             pg.on("dialog", on_dialog)
             pg.goto(url + "/admin.html", wait_until="networkidle")
+            # SORTABLE HEADERS ARE HEADERS WITH A BUTTON IN THEM. Asked here
+            # because this is the one drive with a pool's worth of rows: the
+            # stand-in pages render every table empty.
+            heads = pg.evaluate("""() => {
+                const th = [...document.querySelectorAll('.dtable th[data-col]')];
+                const first = th.find(t => t.querySelector('button.th-sort'));
+                if (first) first.querySelector('button.th-sort').click();
+                return {n: th.length,
+                        buttons: th.filter(t => t.querySelector('button.th-sort')).length,
+                        dualRole: th.filter(t => t.hasAttribute('role')
+                                             || t.hasAttribute('tabindex')).length,
+                        sorted: first ? first.getAttribute('aria-sort') : null};
+            }""")
+            check("there are data tables to sort", heads["n"] > 0, True)
+            check("every sortable header holds a real button",
+                  heads["buttons"], heads["n"])
+            check("and no header cell claims a second role or a tab stop",
+                  heads["dualRole"], 0)
+            check("pressing the button sorts, and aria-sort is on the header",
+                  heads["sorted"], "ascending")
+            # ONE TAB STOP PER CHART. Every point was a stop, about 250 of
+            # them on Home between a keyboard user and the next control.
+            pts = pg.evaluate("""() => {
+                const all = [...document.querySelectorAll('.dot')];
+                const charts = new Set(all.map(d => d.closest('svg')));
+                const stops = all.filter(d => d.getAttribute('tabindex') === '0');
+                const svg = [...charts].find(c => c.querySelectorAll('.dot').length > 1);
+                const own = [...svg.querySelectorAll('.dot')];
+                const stop = own[own.length - 1];
+                stop.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowLeft', bubbles: true}));
+                return {points: all.length, charts: charts.size, stops: stops.length,
+                        newestIsTheStop: stops.includes(stop),
+                        moved: own[own.length - 2].getAttribute('tabindex') === '0',
+                        stillOne: own.filter(d => d.getAttribute('tabindex') === '0').length};
+            }""")
+            check("the charts have points, many more than charts",
+                  pts["points"] > 2 * pts["charts"] > 0, True)
+            check("with a pool's worth of rows, every control is 44px to a thumb",
+                  touch_targets(browser, url + "/admin.html"), [])
+            check("with a pool's worth of data, no tab skips a heading level",
+                  pg.evaluate(HEADINGS_PROBE), [])
+            check("each chart is one tab stop, not one per point",
+                  pts["stops"], pts["charts"])
+            check("and the stop is the newest point; an arrow key moves it, keeping one",
+                  (pts["newestIsTheStop"], pts["moved"], pts["stillOne"]), (True, True, 1))
             pg.click('[data-tab="control"]')
             pg.wait_for_function(
                 "() => !/Reading/.test(document.getElementById('sched-list').textContent)",
@@ -458,6 +634,49 @@ def drive_schedule(sync_playwright, port):
             check("and the history says who cancelled it",
                   any("cancelled" in h for h in after["hist"]), True)
             check("the cancel asked first", len(dialogs), 1)
+
+            # SWITCH OFF LATER: one tap, a one-off off counted from now.
+            pg.click('#quick-off button[data-what="set|Filter_Pump|0"]')
+            pg.wait_for_function(
+                "() => document.querySelectorAll('#sched-list [data-sched-cancel]').length === 1",
+                timeout=10000)
+            quick = pg.evaluate(SCHEDULE_PROBE)
+            check("one tap schedules the pump off, about two hours out",
+                  len(quick["rows"]) == 1
+                  and quick["rows"][0].startswith(("in 1 h 59", "in 2 h")), True)
+            check("named for what it ends",
+                  quick["cancelNames"][0].startswith("Cancel the schedule: Filter pump off, "), True)
+            pg.click("#sched-list [data-sched-cancel]")
+            pg.wait_for_function(
+                "() => /Nothing is scheduled/.test(document.getElementById('sched-list').textContent)",
+                timeout=10000)
+
+            # STOP A SCENE: saved from a template, then stopped. No agent is
+            # connected, so every off is refused -- and the card must say so,
+            # never report a stop that did not happen.
+            pg.click('#scene-templates .scene-template >> nth=0')
+            pg.click('#scene-save')
+            pg.wait_for_selector('#scene-list .scene-card button[aria-label^="Stop the scene"]',
+                                 timeout=10000)
+            label = pg.get_attribute('#scene-list .scene-card button[aria-label^="Stop the scene"]',
+                                     "aria-label")
+            check("the scene's Stop says what it switches off, heater first",
+                  label, "Stop the scene Spa session: switch off Spa heater, Spa, Filter pump")
+            card = pg.eval_on_selector('#scene-list .scene-card', """c => ({
+                buttons: [...c.querySelectorAll('.factions button')].map(b => b.textContent),
+                state: (c.querySelector('.scene-state') || {}).textContent || ''})""")
+            check("the panel reports it on, so the one button is Stop, not Run",
+                  (card["buttons"], "On now" in card["state"]), (["Stop", "Edit", "Delete"], True))
+            pg.click('#scene-list .scene-card button[aria-label^="Stop the scene"]')
+            pg.wait_for_selector('#scene-list .scene-out li.bad', timeout=15000)
+            out = pg.text_content('#scene-list .scene-out')
+            lines = pg.eval_on_selector_all('#scene-list .scene-out li.bad',
+                                            "els => els.map(e => e.textContent)")
+            check("refused with no agent: one line for the reason, one for the held pump",
+                  (len(lines), "Spa heater, Spa: no agent" in out,
+                   "Filter pump: left running" in out), (2, True, True))
+            check("Stop asked first, saying the pump goes off too",
+                  "filter pump goes off too" in dialogs[-1], True)
             check("and the script raised nothing", errors, [])
             check("the policy refused nothing the page needs", violations, [])
             with open(os.path.join(box, "data", "schedules.json")) as f:
@@ -474,6 +693,245 @@ def drive_schedule(sync_playwright, port):
             except subprocess.TimeoutExpired:
                 proc.kill()
         shutil.rmtree(box, ignore_errors=True)
+    return len(FAILS) == fails_before
+
+
+def _tiny_png():
+    """A real 2x2 PNG, built rather than pasted, so its CRCs are right."""
+    import struct, zlib
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+    raw = b"".join(b"\x00" + b"\x40\x80\xc0" * 2 for _ in range(2))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+TINY_PNG = _tiny_png()
+
+
+def _settle(pg, expr, timeout=8000):
+    """Wait for `expr` to hold, and say whether it did, rather than raising.
+
+    A case that times out is a FAIL line with the rest of the run still told,
+    not a traceback that hides every check after it -- which is what the first
+    run of these against the code they were written to catch produced.
+    """
+    try:
+        pg.wait_for_function(expr, timeout=timeout)
+        return True
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
+def drive_session(sync_playwright, site, port):
+    """What an open tab does when the world changes under it.
+
+    Every case here was a defect a reload hid: the token minted by a restart
+    that the tab never re-read, one dropped poll announced as the Pi going
+    away, an expired sign-in announced the same way, a second command given
+    up on by the first one's clock, warning dots computed once at load, and
+    object URLs for every chosen photograph kept alive for the life of the
+    tab. The stand-in's answer is a dict the case mutates, so the server can
+    "restart" between two clicks; the browser is not told.
+    """
+    fails_before = len(FAILS)
+    ident = {"ok": True, "user": "someone@example.com", "public": True,
+             "signed_in": True, "token": "t1", "role": "admin", "agents": 1,
+             "pending": {}, "states": {}}
+    httpd = serve(site, port, ident)
+    url = f"http://127.0.0.1:{port}"
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            pg = browser.new_page(viewport={"width": 390, "height": 800})
+            errors = []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            violations = csp_watch(pg)
+            hits = {"health": 0}
+
+            def count_health(route):
+                hits["health"] += 1
+                route.continue_()
+            pg.route("**/api/health", count_health)
+
+            # A WRITE ROUTE THAT KNOWS ONLY THE CURRENT TOKEN, as the real
+            # server does after a restart.
+            def write(route):
+                tok = route.request.headers.get("x-poolhound-token", "")
+                if tok != ident["token"]:
+                    route.fulfill(status=403, content_type="application/json",
+                                  body=json.dumps({"error": "missing or bad token "
+                                                   "— reload the page"}))
+                else:
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps({"ok": True}))
+            pg.route("**/api/maintenance", write)
+
+            pg.goto(url + "/admin.html", wait_until="networkidle")
+            print("\n  admin.html — an open tab, while the server changes")
+            check("the three load-time questions are asked as ONE health fetch",
+                  hits["health"], 1)
+            check("and it set the token the page writes with",
+                  pg.evaluate("TOKEN"), "t1")
+
+            # THE RESTART. The tab still holds t1; the server now wants t2.
+            ident["token"] = "t2"
+            status = pg.evaluate("""() => fetch('/api/maintenance', {method: 'POST',
+                headers: postHeaders(), body: '{}'}).then(r => r.status)""")
+            check("after a restart the next write succeeds without a reload",
+                  status, 200)
+            check("and the page now holds the new token", pg.evaluate("TOKEN"), "t2")
+
+            # EVERY health answer refreshes it, not only a refused write's.
+            ident["token"] = "t3"
+            pg.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            _settle(pg, "() => TOKEN === 't3'")
+            check("a poll's answer refreshes the token too", pg.evaluate("TOKEN"), "t3")
+
+            # ONE FAILED POLL IS NOT THE PI GOING AWAY.
+            pg.click('[data-tab="control"]')
+            ctl = """() => ({
+                offline: !document.getElementById('ctl-offline').hidden,
+                signedout: !(document.getElementById('ctl-signedout') || {hidden: true}).hidden,
+                live: [...document.querySelectorAll('#tab-control .ctl button')]
+                        .filter(b => !b.disabled).length})"""
+            before = pg.evaluate(ctl)
+            check("with an agent connected the controls are live",
+                  (before["offline"], before["live"] > 0), (False, True))
+            pg.unroute("**/api/health")
+            pg.route("**/api/health", lambda r: r.abort())
+            pg.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            pg.wait_for_timeout(2500)          # the one retry, and its answer
+            during = pg.evaluate(ctl)
+            check("a dropped poll keeps the last known state",
+                  (during["offline"], during["live"]), (False, before["live"]))
+
+            # AN EXPIRED SIGN-IN, both ways a proxy says so.
+            for why, answer in (
+                    ("a 401", lambda r: r.fulfill(status=401, body="")),
+                    ("a redirect to the sign-in page",
+                     lambda r: r.fulfill(status=302, headers={
+                         "Location": "https://login.example.com/sign-in"}))):
+                pg.unroute("**/api/health")
+                pg.route("**/api/health", answer)
+                pg.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+                _settle(pg, "() => !(document.getElementById('ctl-signedout') || {hidden: true}).hidden",
+                    timeout=5000)
+                got = pg.evaluate(ctl)
+                check(f"{why} is shown as signed out, not as the Pi offline",
+                      (got["signedout"], got["offline"]), (True, False))
+            pg.unroute("**/api/health")
+            pg.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            _settle(pg, "() => (document.getElementById('ctl-signedout') || {}).hidden !== false")
+
+            # EACH PENDING DEVICE ON ITS OWN CLOCK.
+            devs = pg.evaluate("""() => [...document.querySelectorAll(
+                '#tab-control .ctl[data-device]:not(.set)')].map(r => r.dataset.device)
+                .slice(0, 2)""")
+            check("there are two switches to press", len(devs), 2)
+            if len(devs) == 2:
+                ident["states"] = {devs[0]: "off", devs[1]: "off"}
+                ended = pg.evaluate("""async ([a, b]) => {
+                    const log = [];
+                    window.notePanelResult = (d, agreed) => log.push([d, agreed]);
+                    PENDING_GIVES_UP_MS = 3000;
+                    markPending(a, 'on');
+                    await new Promise(r => setTimeout(r, 2000));
+                    markPending(b, 'on');
+                    /* Read the moment the first one is given up: the loop
+                       checks every 1.5 s, so that lands between 3.0 and 4.6 s,
+                       and the second cannot expire before 5.0 s. */
+                    const t = Date.now();
+                    while (!log.length && Date.now() - t < 6000)
+                      await new Promise(r => setTimeout(r, 50));
+                    const st = d => document.querySelector(
+                        '.ctl[data-device="' + d + '"] .st').className;
+                    return {log, a: st(a), b: st(b)};
+                }""", devs)
+                check("the first command is given up on its own clock",
+                      ended["log"], [[devs[0], False]])
+                check("while the second, pressed later, is still waiting",
+                      "pending" in ended["b"], True)
+
+            # THE TAB DOTS FOLLOW THE PANELS, not the page as it was at load.
+            dot = """() => !!document.querySelector('[data-tab="volume"] .tdot')"""
+            check("the Volume tab starts without a warning dot", pg.evaluate(dot), False)
+            pg.evaluate("""() => { const w = document.createElement('div');
+                w.className = 'v-warn'; w.id = 'drive-warn';
+                document.getElementById('tab-volume').appendChild(w); }""")
+            _settle(pg, dot)
+            check("a warning painted later puts a dot on its tab", pg.evaluate(dot), True)
+            pg.evaluate("document.getElementById('drive-warn').remove()")
+            _settle(pg, "() => " + dot[6:].replace("!!", "!"))
+            check("and clearing it takes the dot away", pg.evaluate(dot), False)
+
+            # THE TABS: ONE TAB STOP, AND THE ARROWS MOVE IT.
+            tabs = """() => { const t = [...document.querySelectorAll('[role=tab]')];
+                return {zero: t.filter(b => b.tabIndex === 0).map(b => b.dataset.tab),
+                        selected: t.filter(b => b.getAttribute('aria-selected') === 'true')
+                                   .map(b => b.dataset.tab)}; }"""
+            t0 = pg.evaluate(tabs)
+            check("exactly one tab is in the Tab order, and it is the selected one",
+                  t0["zero"], t0["selected"])
+            pg.focus(f'[data-tab="{t0["selected"][0]}"]')
+            pg.keyboard.press("ArrowRight")
+            t1 = pg.evaluate(tabs)
+            check("ArrowRight moves both selection and the tab stop",
+                  (t1["zero"] == t1["selected"], t1["selected"] != t0["selected"]),
+                  (True, True))
+
+            # THE IDENTITY MENU IS A DISCLOSURE.
+            who = """() => ({open: !document.getElementById('whomenu').hidden,
+                expanded: document.getElementById('whoami').getAttribute('aria-expanded'),
+                focus: document.activeElement && document.activeElement.id,
+                menuRoles: document.querySelectorAll('#whobox [role=menu], #whobox [role=menuitem]').length})"""
+            check("the identity control claims no menu role",
+                  pg.evaluate(who)["menuRoles"], 0)
+            pg.click("#whoami")
+            w = pg.evaluate(who)
+            check("pressing your name discloses the sign-out",
+                  (w["open"], w["expanded"]), (True, "true"))
+            pg.keyboard.press("Escape")
+            w = pg.evaluate(who)
+            check("Escape closes it and puts focus back on the button",
+                  (w["open"], w["expanded"], w["focus"]), (False, "false", "whoami"))
+            pg.click("#whoami")
+            pg.keyboard.press("Tab")           # onto the link inside
+            pg.keyboard.press("Tab")           # and out of the pair
+            check("moving focus out of it closes it", pg.evaluate(who)["open"], False)
+
+            check("and the script raised nothing", errors, [])
+            check("the policy refused nothing the page needs", violations, [])
+            pg.close()
+
+            # PHOTOGRAPHS: EVERY OBJECT URL IS HANDED BACK. Public build, where
+            # the calculator is; the photo route is not served by the stand-in,
+            # so the page falls back to reading the file itself.
+            pg = browser.new_page(viewport={"width": 390, "height": 800})
+            pg.add_init_script("""(() => {
+                window.__blobs = {made: 0, freed: 0};
+                const mk = URL.createObjectURL.bind(URL), rv = URL.revokeObjectURL.bind(URL);
+                URL.createObjectURL = o => { window.__blobs.made++; return mk(o); };
+                URL.revokeObjectURL = u => { window.__blobs.freed++; return rv(u); };
+            })()""")
+            pg.goto(url + "/index.html#volume", wait_until="networkidle")
+            pg.evaluate("document.getElementById('shape-tool').open = true")
+            for n in (1, 2):
+                pg.set_input_files("#shape-file", files=[{
+                    "name": f"pool{n}.png", "mimeType": "image/png", "buffer": TINY_PNG}])
+                _settle(pg, f"() => window.__blobs.made >= {n} && "
+                                     f"window.__blobs.freed >= {n}")
+            b = pg.evaluate("window.__blobs")
+            check("each chosen photograph's object URL is revoked once loaded",
+                  (b["made"], b["freed"]), (2, 2))
+            pg.close()
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
     return len(FAILS) == fails_before
 
 
@@ -536,8 +994,9 @@ def main():
                 pg.on("pageerror", lambda e: errors.append(str(e)))
                 violations = csp_watch(pg)
                 pg.goto(f"http://127.0.0.1:{port}/{page_name}", wait_until="networkidle")
-                r = pg.evaluate(PROBE, page_name)
                 print(f"\n  {page_name} — {why}")
+                fold_checks(pg, page_name)
+                r = pg.evaluate(PROBE, page_name)
                 sideways = {k: v for k, v in r["scroll"].items() if v}
                 check("no tab scrolls the page sideways", sideways, {})
                 check("every chart has a name of its own", r["unnamedCharts"], 0)
@@ -611,9 +1070,57 @@ def main():
                 else:
                     check("the household's anomalies are not in the public build",
                           an["present"], False)
+                # A WORKED EXAMPLE IS NOT AN ALARM. The public Chemistry tab
+                # judges the reference pool's alkalinity against the targets,
+                # and the tab strip counted that "high" as a reading outside
+                # target: a red dot on a public tab about nobody's pool.
+                if page_name == "index.html":
+                    ex = pg.evaluate("""() => ({
+                        examples: document.querySelectorAll(
+                            '#tab-chemistry [data-example] .p-high, #tab-chemistry [data-example] .p-low').length,
+                        dot: !!document.querySelector('[data-tab="chemistry"] .tdot')})""")
+                    check("the public Chemistry tab judges its example pool, and has no alarm dot",
+                          (ex["examples"] > 0, ex["dot"]), (True, False))
+                # A DOT SAYS WHAT IS WRONG. Every warning dot was titled
+                # "something needs attention"; and an optional feature nobody
+                # turned on (Ask AI with no key) is not a warning at all.
+                if page_name == "admin.html":
+                    dots = pg.evaluate("""() => [...document.querySelectorAll('[role=tab]')]
+                        .filter(t => t.querySelector('.tdot'))
+                        .map(t => [t.dataset.tab, t.getAttribute('aria-label') || ''])""")
+                    check("a tab's alarm dot says what is wrong",
+                          [t for t, lab in dots if "something needs attention" in lab
+                           or " — " not in lab], [])
+                    check("and Ask AI, not set up, carries no alarm dot",
+                          [t for t, _l in dots if t == "ask"], [])
+                check("no tab skips a heading level", pg.evaluate(HEADINGS_PROBE), [])
+                if page_name == "admin.html":
+                    # A DIMMED CONTROL SAYS WHY. The stand-in has no agent, so
+                    # every control is disabled: each must point at the banner
+                    # that explains it.
+                    dim = pg.evaluate("""() => {
+                        const b = [...document.querySelectorAll('#tab-control .ctl button, #ctl-alloff')]
+                            .filter(x => x.disabled);
+                        return {n: b.length,
+                                untied: b.filter(x => {
+                                    const id = x.getAttribute('aria-describedby');
+                                    const el = id && document.getElementById(id);
+                                    return !el || el.hidden;
+                                }).length};
+                    }""")
+                    check("each control the missing agent disables points at the banner saying so",
+                          (dim["n"] > 0, dim["untied"]), (True, 0))
+                    # A LIVE REGION THAT RESTATES ITS AGE IS ANNOUNCED FOREVER.
+                    check("the scheduler's age line is not a live region",
+                          pg.evaluate("""() => {
+                              const e = document.getElementById('sched-alive');
+                              return !!e && (e.hasAttribute('role') || e.hasAttribute('aria-live'));
+                          }"""), False)
                 if page_name == "admin.html":
                     stock_form(pg)
                 pg.close()
+                check("every control is 44px to a thumb",
+                      touch_targets(browser, f"http://127.0.0.1:{port}/{page_name}"), [])
 
             # AND AGAIN IN THE DARK, which nothing drove until now.
             #
@@ -637,6 +1144,7 @@ def main():
                                           color_scheme=scheme)
                     pg.goto(f"http://127.0.0.1:{port}/{page_name}",
                             wait_until="networkidle")
+                    pg.evaluate(UNFOLD)
                     seen[scheme] = pg.evaluate(THEME_PROBE)
                     seen[scheme]["scroll"] = pg.evaluate(PROBE, page_name)["scroll"]
                     pg.close()
@@ -685,6 +1193,9 @@ def main():
     # A real server, not the stand-in: the schedule is a round trip or it is
     # nothing. Its own port, so a stand-in still releasing 8788 cannot collide.
     drive_schedule(sync_playwright, port + 1)
+    # An open tab while the server changes under it: a stand-in whose answer
+    # the case rewrites, on a port of its own.
+    drive_session(sync_playwright, site, port + 2)
 
     print()
     if FAILS:

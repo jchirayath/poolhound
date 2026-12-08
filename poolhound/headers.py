@@ -37,8 +37,8 @@ vhost to them.
 HOW THE HASHES STAY RIGHT
 
 Not by writing a sidecar at render time. A render can happen in a different
-process from the one serving — cron's render and `docker compose exec … render`
-each get their own — and this project already has a paragraph about what baking
+process from the one serving — cron's render runs in poolhound-jobs, a container
+of its own — and this project already has a paragraph about what baking
 a build-time answer into a served page costs. So the digest is taken from **the
 bytes being served**, in `csp_for_file`, keyed on the file's mtime and size.
 A page rendered by any process, at any time, is served with the policy that
@@ -238,9 +238,19 @@ def digests(html):
 
 
 def csp_for_text(html):
-    """The policy for this page's own markup."""
+    """The policy for this page's own markup.
+
+    ONE EXECUTABLE INLINE SCRIPT, OR NONE ALLOWED. Each build carries exactly
+    one, and render.check_page() refuses to write a page that carries more. A
+    served file holding a second -- one that was injected, or one the
+    template grew -- would otherwise have been hashed and allowed along with
+    the first, which turns the policy into an allowlist of whatever is in the
+    file. More than one gets no script hash at all: the page's own script is
+    refused too, which is loud, rather than a stranger's being run, which is
+    not.
+    """
     scripts, styles, _ext, _on = digests(html)
-    return policy(scripts, styles)
+    return policy(scripts if len(scripts) <= 1 else (), styles)
 
 
 _CACHE = {}
@@ -285,3 +295,79 @@ CSP_HEADER = "Content-Security-Policy"
 def for_response(csp):
     """Every (name, value) a response carries, policy included."""
     return list(STATIC.items()) + [(CSP_HEADER, csp)]
+
+
+# --------------------------------------------------------------- caching
+#
+# EVERYTHING WAS no-store, which was right while the page was re-rendered
+# inside every write and a cached copy was always the stale one -- and which
+# also meant a phone re-downloaded half a megabyte of page and every landing
+# card on every visit. The pages still change after any write, so they are
+# never used without asking: `no-cache` means "revalidate every time", and the
+# ETag makes the answer to an unchanged page a 304 with no body. The CSP is
+# taken from the bytes being served either way, so a 304 cannot pair a policy
+# with a page it was not computed from: the tag names the file version the
+# digest was taken from.
+#
+# admin.html is PRIVATE: a shared cache -- a corporate proxy, a CDN somebody
+# puts in front later -- must never hold the authenticated page. Any .html
+# other than the public page is treated the same way, so a page added later is
+# private until somebody decides otherwise. Images carry no household data
+# (the landing cards are a synthetic pool) and their names are not content-
+# hashed, so they get a day rather than a year and `immutable`.
+#
+# What carries a token or private data -- /api/*, the exports -- stays no-store
+# and is sent as such by the server's own JSON and download paths.
+CACHE_HEADER = "Cache-Control"
+ETAG_HEADER = "ETag"
+IF_NONE_MATCH_HEADER = "If-None-Match"
+
+NO_STORE = "no-store"
+PUBLIC_PAGE = "no-cache"
+PRIVATE_PAGE = "private, no-cache"
+ASSET = "public, max-age=86400"
+
+PUBLIC_PAGES = ("/", "/index.html")
+ASSET_TYPES = (".png", ".webp", ".svg", ".ico", ".jpg", ".jpeg")
+
+
+def is_page(path):
+    """Is this request path one of the HTML pages (the CSP and ETag apply)?"""
+    p = path.split("?", 1)[0].split("#", 1)[0]
+    return p.endswith(".html") or p.endswith("/")
+
+
+def cache_control(path):
+    """The Cache-Control value for a successful response to `path`."""
+    p = path.split("?", 1)[0].split("#", 1)[0].lower()
+    if p.startswith("/api/"):
+        return NO_STORE
+    if p in PUBLIC_PAGES:
+        return PUBLIC_PAGE
+    if is_page(p):
+        return PRIVATE_PAGE
+    if p.endswith(ASSET_TYPES):
+        return ASSET
+    return NO_STORE
+
+
+def etag_for_file(path):
+    """A strong validator for the file on disk, or None if it is not there.
+
+    Size and mtime in nanoseconds: every render replaces the page whole
+    (replace_atomically), so a new page is a new mtime, and the CSP cache
+    above is keyed on the same two facts.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+
+
+def etag_matches(header_value, etag):
+    """Does an If-None-Match header name this ETag (or `*`)?"""
+    if not header_value or not etag:
+        return False
+    tags = [t.strip() for t in header_value.split(",")]
+    return "*" in tags or etag in tags or ("W/" + etag) in tags

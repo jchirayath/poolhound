@@ -110,6 +110,18 @@ ledger and the dose-response fit. maintenance.csv is its own append-only
 record, written through locking.append_row like every shared CSV, with the
 column list here and nowhere else.
 
+A change to the plumbing is the third thing it records, and it restarts BOTH
+baselines. MEASURED on this pool: a pool sweep was taken off its line around
+2026-10-13 for a robotic cleaner, and with that return open the pod's
+skimmer-flow figure went from 12-15 to 19-21 and free chlorine climbed from
+3.6 to 6.8 ppm in nine days, at the same pump speed and with the cell turned
+DOWN from 40% to 30% part of the way through. More water through the cell is
+more chlorine per cell-hour, and a different head at a fixed speed is a
+different draw -- so a
+yield or a pump-draw baseline from before the change measures a different
+pool. The note is required for this one: "something changed" with no word of
+what is a mark nobody can read back.
+
 Pure, like upkeep.py: the caller hands in rows and the loaders' parsing
 functions, so nothing here reads a file except record() and load().
 """
@@ -123,12 +135,24 @@ from . import commands
 # --------------------------------------------------------------- the record
 FILE = "maintenance.csv"
 COLS = ["ts", "task", "note", "by", "id"]
-# What can be marked done, and what each resets. Two, because two of the three
-# signals have a baseline a cleaning restarts; the heater has no such thing.
+# What can be marked done. A cleaning restarts its own part's baseline; a
+# plumbing change (CHANGE) restarts both the filter's and the cell's. The
+# heater has no baseline to restart.
+#
+# THE POD'S BATTERIES RESTART NOTHING. They are here because a battery change
+# is a thing that was done and had nowhere to go: marked as a plumbing change
+# it would have wiped the filter and cell baselines for a part of the pool
+# neither depends on. Measured on this pool: the pod went silent 2-10 Nov and
+# again from 16 Nov 2026 as its batteries fell from 41% to 21% at a poor
+# -73..-78 dBm signal, and came back the hour new ones went in -- so the date
+# of the last change is the first thing to look at when it goes quiet.
 TASKS = {
-    "filter": "Filter cleaned or backwashed",
-    "cell":   "Salt cell cleaned",
+    "filter":   "Filter cleaned or backwashed",
+    "cell":     "Salt cell cleaned",
+    "plumbing": "Plumbing or equipment changed",
+    "pod":      "WaterGuru pod batteries replaced",
 }
+CHANGE = "plumbing"
 
 # ------------------------------------------------------------- the judgement
 # A sample interval longer than this is a gap in the record, not continuity.
@@ -216,6 +240,10 @@ def record(task, cfg=None, by="", note="", at=None):
     from .render import CLOCK_SKEW
     if task not in TASKS:
         raise ValueError(f"unknown task {task!r} — one of {', '.join(TASKS)}")
+    if task == CHANGE and not str(note or "").strip():
+        raise ValueError("say what changed in the note — a plumbing change "
+                         "restarts the filter and cell baselines, and the note "
+                         "is the only record of why")
     now = dt.datetime.now()
     at = at or now
     # A cleaning cannot have happened in the future, and the tolerance for a
@@ -233,6 +261,22 @@ def done(rows, task, when):
     """Every time `task` was recorded, as sorted naive-local datetimes."""
     out = [when(r.get("ts")) for r in rows or () if (r.get("task") or "") == task]
     return sorted(t for t in out if t)
+
+
+def restarts(rows, task, when):
+    """Every mark that restarts `task`'s baseline: its own cleanings and every
+    plumbing change. For a reader that only needs the times -- the pump-draw
+    anomaly rule and the watchdog."""
+    return sorted(done(rows, task, when) + done(rows, CHANGE, when))
+
+
+def _last_restart(cleans, changes, now):
+    """(when, words) for the newest cleaning or plumbing change up to `now`."""
+    c = max((t for t in cleans or () if t <= now), default=None)
+    p = max((t for t in changes or () if t <= now), default=None)
+    if p and (not c or p >= c):
+        return p, "the plumbing change"
+    return c, ("the cleaning" if c else None)
 
 
 # ============================================================ small helpers
@@ -311,17 +355,19 @@ def steady(samples, when, num, gap=GAP, settle=SETTLE):
     return out
 
 
-def filter_loading(samples, cleans, now, when, num, gap=GAP):
+def filter_loading(samples, cleans, now, when, num, gap=GAP, changes=()):
     """Has the pump's draw at its usual speed drifted since the filter was clean?
 
     Returns a dict the panel and the actions read; see the module docstring for
     the physics and the thresholds. `cleans` are the datetimes the filter was
-    marked cleaned.
+    marked cleaned, `changes` the plumbing changes; either restarts the
+    baseline.
     """
     res = {"key": "filter", "grade": "insufficient", "status": "unknown",
            "n_steady": 0, "rpm": None, "baseline": None, "current": None,
            "drift": None, "since": None, "cleaned": None, "series": [],
-           "cleans": [], "better": [], "why": ""}
+           "cleans": [], "changes": [], "restart": None, "better": [],
+           "why": ""}
     st = [p for p in steady(samples, when, num, gap=gap)
           if p[0] >= now - dt.timedelta(days=WINDOW_DAYS) and p[0] <= now]
     res["n_steady"] = len(st)
@@ -346,10 +392,13 @@ def filter_loading(samples, cleans, now, when, num, gap=GAP):
     res["rpm"], res["n_ref"] = ref, len(at)
     res["n_other"] = len(st) - len(at)
 
-    last_clean = max((c for c in cleans or () if c <= now), default=None)
-    res["cleaned"] = last_clean
+    res["cleaned"] = max((c for c in cleans or () if c <= now), default=None)
+    last_clean, since_word = _last_restart(cleans, changes, now)
+    res["restart"] = since_word
     res["cleans"] = [c for c in cleans or ()
                      if c >= now - dt.timedelta(days=WINDOW_DAYS) and c <= now]
+    res["changes"] = [c for c in changes or ()
+                      if c >= now - dt.timedelta(days=WINDOW_DAYS) and c <= now]
     epoch = [(t, w) for t, w in at if last_clean is None or t > last_clean]
     start = last_clean or (epoch[0][0] if epoch else None)
     res["since"] = start
@@ -363,9 +412,8 @@ def filter_loading(samples, cleans, now, when, num, gap=GAP):
     res["series"] = [(d, _median(ws), len(ws)) for d, ws in sorted(byday.items())]
 
     if not epoch:
-        res["why"] = ("nothing at that speed since the filter was marked "
-                      "cleaned")
-        res["better"] = ["a few days of running since the cleaning"]
+        res["why"] = f"nothing at that speed since {since_word}"
+        res["better"] = [f"a few days of running since {since_word}"]
         return res
 
     base_end = start + dt.timedelta(days=BASE_DAYS)
@@ -381,7 +429,7 @@ def filter_loading(samples, cleans, now, when, num, gap=GAP):
 
     if len(base) < MIN_SAMPLES or len(base_days) < MIN_DAYS:
         res["why"] = (f"the first {BASE_DAYS} days after "
-                      + ("the cleaning" if last_clean else "the record begins")
+                      + (since_word or "the record begins")
                       + f" hold {len(base)} steady sample"
                       f"{'' if len(base) == 1 else 's'} at {ref:.0f} RPM, "
                       f"over {len(base_days)} day{'' if len(base_days) == 1 else 's'}"
@@ -392,7 +440,7 @@ def filter_loading(samples, cleans, now, when, num, gap=GAP):
     res["baseline"] = _median(base)
     if cur_start < base_end:
         res["why"] = (f"{(last_t - start).days} days since "
-                      + ("the cleaning" if last_clean else "the record began")
+                      + (since_word or "the record began")
                       + f"; the comparison needs {BASE_DAYS + CUR_DAYS} so the "
                       "two ends do not overlap")
         res["better"] = [f"{BASE_DAYS + CUR_DAYS - (last_t - start).days} more "
@@ -422,7 +470,7 @@ def filter_loading(samples, cleans, now, when, num, gap=GAP):
         res["status"] = ("clean" if drift <= -FILTER_CLEAN else
                          "loading" if drift <= -FILTER_WATCH else
                          "rising" if drift >= FILTER_WATCH else "steady")
-    if not last_clean:
+    if not res["cleaned"]:
         res["better"].append("mark the next cleaning here, so the baseline is "
                              "a filter known to be clean rather than whatever "
                              "it was when the record began")
@@ -467,13 +515,14 @@ def _per_day(samples, when, num, gap=GAP):
 
 
 def cell_yield(samples, readings, chems, cleans, now, when, num, fit,
-               salt_low=None, gap=GAP):
+               salt_low=None, gap=GAP, changes=()):
     """Chlorine made per full-output cell-hour, window by window.
 
     `fit(readings, samples)` returns {"per_cell_hour": ppm} for the window --
     in the product, fit.cell_rate(), the same estimator as the Home table's
     "Chlorine the salt cell makes" -- or None when the window does not
-    measure it, and that is counted, not hidden.
+    measure it, and that is counted, not hidden. `cleans` and `changes` are
+    the cell's cleanings and the plumbing changes; either restarts the record.
     """
     res = {"key": "cell", "grade": "insufficient", "status": "unknown",
            "windows": [], "change": None, "better": [], "why": "",
@@ -489,20 +538,24 @@ def cell_yield(samples, readings, chems, cleans, now, when, num, fit,
         return res
     days = _per_day(samples, when, num, gap=gap)
     partial = max(days, default="")
-    last_clean = max((c for c in cleans or () if c <= now), default=None)
-    res["cleaned"] = last_clean
+    res["cleaned"] = max((c for c in cleans or () if c <= now), default=None)
+    last_clean, since_word = _last_restart(cleans, changes, now)
+    res["restart"] = since_word
     doses = [when(c.get("ts")) for c in chems or ()
              if (c.get("chemical") or "") in ("chlorine", "shock")]
     doses = [d for d in doses if d]
 
     end = rd[-1][0]
     first = max(rd[0][0], last_clean) if last_clean else rd[0][0]
-    # A cleaning restarts the record the cell is judged on. Said as that,
-    # rather than falling through to "nothing could be fitted", which blames
-    # the readings for a wait the owner started on purpose.
+    # A cleaning or a plumbing change restarts the record the cell is judged
+    # on. Said as that, rather than falling through to "nothing could be
+    # fitted", which blames the readings for a wait the owner started on
+    # purpose.
     if last_clean and end - last_clean < dt.timedelta(days=CELL_WINDOW):
         have = max((end - last_clean).days, 0)
-        res["why"] = (f"the cell was marked cleaned {last_clean:%-d %b}, and a "
+        what = ("the plumbing was marked changed" if since_word ==
+                "the plumbing change" else "the cell was marked cleaned")
+        res["why"] = (f"{what} {last_clean:%-d %b}, and a "
                       f"window needs {CELL_WINDOW} days of readings after that")
         res["better"] = [f"{CELL_WINDOW - have} more days of readings"]
         return res
@@ -608,14 +661,6 @@ def _band(v):
         if (lo is None or v >= lo) and (hi is None or v < hi):
             return label
     return None
-
-
-# Where an outdoor figure came from, in the words the page uses.
-OUTDOOR_SOURCE = {
-    "weather": "the day's mean air temperature from the weather record",
-    "panel":   "the panel's own air sensor during the run",
-    "given":   "an outdoor figure supplied by the caller",
-}
 
 
 def outdoor_from(weather, num):
@@ -873,7 +918,8 @@ def assess(samples, readings, chems, maint, audit_rows, now, when, num,
         gap = GAP
     out = {"now": now,
            "filter": filter_loading(samples, done(maint, "filter", when), now,
-                                    when, num, gap=gap),
+                                    when, num, gap=gap,
+                                    changes=done(maint, CHANGE, when)),
            "heat_pool": heater_rates(samples, "pool", when, num, outdoor, gap),
            "heat_spa": heater_rates(samples, "spa", when, num, outdoor, gap),
            "long": long_runs(samples, now, when, cfg=cfg, gap=gap),
@@ -882,7 +928,8 @@ def assess(samples, readings, chems, maint, audit_rows, now, when, num,
                             if when(r.get("ts"))), key=lambda p: p[0],
                            reverse=True)}
     out["cell"] = (cell_yield(samples, readings, chems, done(maint, "cell", when),
-                              now, when, num, fit, salt_low=salt_low, gap=gap)
+                              now, when, num, fit, salt_low=salt_low, gap=gap,
+                              changes=done(maint, CHANGE, when))
                    if fit else {"key": "cell", "grade": "insufficient",
                                 "status": "unknown", "windows": [],
                                 "better": [], "why": "no fit supplied"})
@@ -900,7 +947,7 @@ def actions(est):
             detail=(f"At {f['rpm']:.0f} RPM the pump now draws "
                     f"<b>{f['current']:.0f} W</b> against <b>{f['baseline']:.0f} W</b> "
                     f"just after "
-                    + ("the last cleaning" if f["cleaned"] else "the record began")
+                    + (f.get("restart") or "the record began")
                     + f" — {abs(f['drift']) * 100:.0f}% less. At a fixed speed a "
                     f"pump moves less water, and draws less power, as the filter "
                     f"loads; less water through the cell is less chlorine made."),
@@ -992,9 +1039,13 @@ def filter_chart(f, name_svg):
             f"point a day, {len(pts)} days from {pts[0][0]:%-d %b} to "
             f"{pts[-1][0]:%-d %b}, between {min(w for _, w, _ in pts):.0f} W and "
             f"{max(w for _, w, _ in pts):.0f} W."
-            + (f" The baseline since the last cleaning is {base:.0f} W." if base else "")
+            + (f" The baseline since {f.get('restart') or 'the record began'}"
+               f" is {base:.0f} W." if base else "")
             + (f" {len(f['cleans'])} cleaning{'s are' if len(f['cleans']) != 1 else ' is'}"
-               f" marked." if f["cleans"] else ""))
+               f" marked." if f["cleans"] else "")
+            + (f" {len(f['changes'])} plumbing change"
+               f"{'s are' if len(f['changes']) != 1 else ' is'} marked."
+               if f.get("changes") else ""))
     lab, names = name_svg(f"Pump draw at {f['rpm']:.0f} RPM", desc)
     o = [f'<svg viewBox="0 0 {W} {H}" class="chart" role="img"{lab}>', names]
     if base and f.get("since"):
@@ -1010,18 +1061,20 @@ def filter_chart(f, name_svg):
     for v in (lo + (hi - lo) * k for k in (0, 0.5, 1)):
         o.append(f'<text x="{L - 8}" y="{Y(v) + 4:.1f}" class="ytick" '
                  f'text-anchor="end">{v:.0f}</text>')
-    for c in f["cleans"]:
+    marks = sorted([(c, "cleaned") for c in f["cleans"]]
+                   + [(c, "plumbing") for c in f.get("changes") or ()])
+    for c, word in marks:
         if c.timestamp() < t0:
             continue
         x = X(c)
         o.append(f'<line x1="{x:.1f}" y1="{T}" x2="{x:.1f}" y2="{H - B}" '
                  f'class="eq-mark"/>')
         o.append(f'<text x="{x + 4:.1f}" y="{T + 10}" class="eq-mark-lbl">'
-                 f'cleaned {c:%-d %b}</text>')
-    # Broken at each cleaning, so the line does not draw a fall the pump never
-    # made as a slope between the dirty day and the clean one.
+                 f'{word} {c:%-d %b}</text>')
+    # Broken at each cleaning and plumbing change, so the line does not draw a
+    # step the pump never made as a slope between one day and the next.
     segs, cur = [], []
-    marks = sorted(f["cleans"])
+    marks = [c for c, _ in marks]
     for t, w, n in pts:
         if cur and any(cur[-1][0] < m <= t for m in marks):
             segs.append(cur)
@@ -1120,7 +1173,7 @@ def _heat_row(h, label):
 def block(est, name_svg):
     """The section's body. `name_svg` is render.name_svg, passed in so this
     module never imports the renderer."""
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     f, c = est["filter"], est["cell"]
     rows = [_filter_row(f), _cell_row(c),
             _heat_row(est["heat_pool"], "Pool heater"),
@@ -1171,12 +1224,14 @@ def block(est, name_svg):
         'something else.</p></div>')
 
     # -- the record of what was done, and the form that adds to it
-    last = {k: next((t for t, r in est["maint"] if r.get("task") == k), None)
+    last = {k: next(((t, r) for t, r in est["maint"] if r.get("task") == k),
+                    (None, {}))
             for k in TASKS}
     lines = "".join(
         f'<li><b>{esc(TASKS[k])}</b>: '
         + (f'last marked {t:%a %-d %b %Y}' if t else 'never marked')
-        + '</li>' for k, t in last.items())
+        + (f' — {esc(r["note"])}' if k == CHANGE and r.get("note") else '')
+        + '</li>' for k, (t, r) in last.items())
     opts = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in TASKS.items())
     p.append(
         '<div class="card" style="margin-top:12px"><h3>What was done</h3>'
@@ -1186,12 +1241,17 @@ def block(est, name_svg):
         '<label>When <span class="fmsg">(empty is now)</span>'
         '<input type="datetime-local" name="ts"></label>'
         '<label>Note<input type="text" name="note" maxlength="200" '
-        'placeholder="optional"></label>'
+        'placeholder="required for a plumbing change"></label>'
         '<button type="submit" class="btn primary">Mark it done</button>'
         '<span class="fmsg" id="maint-msg" role="status"></span>'
         '</form>'
         '<p class="sub" style="margin:10px 0 0">A cleaning restarts the '
-        'comparison: the week after it becomes the new baseline. The record is '
+        'comparison: the week after it becomes the new baseline. A plumbing '
+        'change — a cleaner taken off its line, a valve moved for good, a new '
+        'pump — restarts both the filter and the cell, because it changes the '
+        'draw at a fixed speed and the water through the cell. New batteries '
+        'in the WaterGuru pod restart nothing; they are kept so that when the '
+        'pod goes quiet, the age of its batteries is on the page. The record is '
         'kept in maintenance.csv and never rewritten; a mark made in error is '
         'superseded by the next real one.</p></div>')
 

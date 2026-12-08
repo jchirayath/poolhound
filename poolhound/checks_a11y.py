@@ -93,6 +93,8 @@ def t_control_names_come_from_the_device_vocabulary():
             missing.append(f"{dev}: card is not a named group")
         if f'>{lbl}</b>' not in html:
             missing.append(f"{dev}: the <b> the group is named by is not there")
+        if (CMD.SETPOINTS.get(dev) or {}).get("read_only"):
+            continue            # shown, not set: a reading with no buttons to name
         if f'aria-label="Turn the {lbl} ' not in html and \
            f'aria-label="Set the {lbl}"' not in html:
             missing.append(f"{dev}: its buttons carry no name")

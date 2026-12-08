@@ -365,7 +365,7 @@ def t_the_max_on_net_catches_a_press_poolhound_never_saw():
               S.on_since("Spa_Heater", _spa_heater_on(now, 4),
                          now + dt.timedelta(hours=2)), None)
         check("configured off, it does nothing",
-              S.max_on_hours({"schedule": {"max_on": {"Spa_Heater": 0}}}), {})
+              S.max_on_hours({"schedule": {"max_on": {d: 0 for d in S.DEFAULT_MAX_ON_H}}}), {})
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -507,3 +507,90 @@ def t_a_command_goes_one_way_whoever_sends_it():
           access.NEEDS["/api/schedule"], access.NEEDS["/api/control"])
     check("and anybody who can see the controls can see the list",
           access.NEEDS["/api/schedules"], access.NEEDS["/api/commands"])
+
+
+def t_switch_off_later_and_everything_off_are_schedules_like_any_other():
+    print("\n  schedule — “off in two hours” and “everything off at eleven”")
+    from . import schedule_ui
+    d = _dir()
+    now = _u(2026, 10, 10, 2)
+    try:
+        row, err = S.create({"action": "set", "device": "Filter_Pump", "value": 0,
+                             "repeat": "once", "in_min": 120}, "someone@example.com",
+                            {}, data=d, now=now)
+        check("in_min counts from the server's clock, not the browser's",
+              (err, row and row["at"]), (None, "2026-10-10T04:00:00+00:00"))
+        check("out of range, or not a number, is refused",
+              [S.create({"action": "set", "device": "Spa", "value": 0, "repeat": "once",
+                         "in_min": m}, "x", {}, data=d, now=now)[1] is not None
+               for m in (0, S.IN_MIN_MAX + 1, "two")], [True, True, True])
+        row, err = S.create({"action": "heat", "device": "Pool_Heater", "value": 0,
+                             "repeat": "once", "in_min": 60}, "x", {}, data=d, now=now)
+        check("a heater's own switch can be scheduled off",
+              (err, row and row["action"]), (None, "heat"))
+        row, err = S.create({"action": "all_off", "device": "anything", "value": 7,
+                             "repeat": "daily", "time": "23:00"}, "x", {}, data=d, now=now)
+        check("everything off, every night, carrying no device or value",
+              (err, row["device"], row["value"], S._what(row)),
+              (None, None, None, "turn everything off"))
+        check("and no off-after, which would mean nothing",
+              S.create({"action": "all_off", "repeat": "daily", "time": "23:00",
+                        "off_after_h": 2}, "x", {}, data=d, now=now)[1] is not None, True)
+        check("it survives a sync from the other machine",
+              (S.clean_synced(row) or {}).get("action"), "all_off")
+        check("the page's one-tap presets are all offs",
+              [C.is_off({"action": v.split("|")[0], "device": v.split("|")[1],
+                         "value": int(v.split("|")[2] or 0)})
+               for v, _ in schedule_ui.QUICK_OFFS], [True] * len(schedule_ui.QUICK_OFFS))
+        check("and every one is a choice the form itself offers",
+              {v for v, _ in schedule_ui.QUICK_OFFS}
+              <= {c[0] for c in schedule_ui._choices({}) if c[2] == "off"}, True)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_everything_off_late_still_runs_and_is_never_resent_for_ever():
+    print("\n  schedule — everything off, late or refused, is sent and then let go")
+    d = _dir()
+    try:
+        _put(d, {"schedules": [_sched(action="all_off", device=None, value=None,
+                                      time="19:00")]})
+        rec = _Rec()
+        # 19:00 PDT is 02:00Z; this look is two hours late.
+        S.tick(cfg={}, now=_u(2026, 10, 10, 4), data=d, issue=rec, notify=_Notes(), samples=[])
+        check("late, it is still sent -- an off is never dropped",
+              [c["action"] for c in rec.calls], ["all_off"])
+        _put(d, {"schedules": [_sched(action="all_off", device=None, value=None,
+                                      time="19:00")]})
+        S.tick(cfg={}, now=_u(2026, 10, 10, 2, 0, 30), data=d, issue=_Rec(err="no agent"),
+               notify=_Notes(), samples=[])
+        check("refused, it becomes one retried off",
+              [o["cmd"]["action"] for o in _get(d, _u(2026, 10, 10, 2, 1))["autooffs"]],
+              ["all_off"])
+        rec = _run(d, _u(2026, 10, 10, 2, 5), _u(2026, 10, 10, 3, 30))
+        check("delivered once, then let go: not sent again every few minutes",
+              (len(rec.calls), _get(d, _u(2026, 10, 10, 3, 30))["autooffs"]), (1, []))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ breakers
+def _sl(needle, replacement):
+    from .checks_structure import _break_live_code
+    return lambda: _break_live_code("poolhound/schedule.py", "poolhound.schedule",
+                                    needle, replacement)
+
+
+def _register():
+    from .checks_structure import PROVES
+    PROVES.extend([
+        (t_switch_off_later_and_everything_off_are_schedules_like_any_other,
+         _sl("now + dt.timedelta(minutes=mins)", "now + dt.timedelta(hours=mins)"),
+         "\u201coff in 120 minutes\u201d counted as 120 hours"),
+        (t_everything_off_late_still_runs_and_is_never_resent_for_ever,
+         _sl('if cmd.get("action") == "all_off" or (', 'if False or ('),
+         "everything off sent again every few minutes for ever"),
+    ])
+
+
+_register()

@@ -32,7 +32,7 @@ Secrets. save_credential records that a credential for a service was set or
 forgotten, never the credential. Nothing in this file should ever be unsafe to
 read aloud.
 """
-import csv, datetime as dt, os, sys
+import datetime as dt, os, sys
 
 from . import access, config, locking
 
@@ -95,10 +95,13 @@ def record(action, obj="", detail="", by=None, cfg=None, id=""):
 
 def load(cfg=None, limit=None):
     """Newest first, which is the order anybody asking wants them in."""
-    p = path(cfg)
-    if not os.path.exists(p):
+    # Through csvcache: /api/commands read the whole file on every request to
+    # summarise it, and a render reads it twice more. The rows are shared and
+    # refuse to be changed; a caller that annotates one takes dict(row).
+    from . import csvcache
+    raw = csvcache.read(path(cfg))
+    if raw is None:
         return []
-    with open(p, newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r.get("at")]
+    rows = [r for r in raw if r.get("at")]
     rows.reverse()
     return rows[:limit] if limit else rows

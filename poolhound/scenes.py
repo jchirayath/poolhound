@@ -14,10 +14,18 @@ panel do anything a person at the Control tab could not.
 ORDER IS DECIDED HERE, NOT BY WHOEVER WROTE THE SCENE
 Steps are run in a fixed order whatever order they were saved in: heaters off,
 then other things off, the pump off last; then the pump on first, other
-things on, temperatures set, heaters on last. So a heater is never asked to
+things on, temperatures and speeds set, heaters on last. So a heater is never asked to
 start before the pump that has to be circulating for it, and a pump is never
 stopped under a burner. And a scene STOPS at the first step that is refused
 or fails: the heater is not switched on after its pump was refused.
+
+STOP UNDOES IT, THE PUMP LAST
+Stop is /api/control with action "scene_stop": the ordinary off for every
+step the scene switched on (stop_steps), heaters first and the pump last, each
+through server.command() as a single press would be. It carries on past a
+refused off -- half a scene stopped is better than none -- except that the
+pump is NOT switched off while a heater it asked to stop has not: a pump is
+never stopped under a burner.
 
 "THEN OFF AFTER" LEAVES THE PUMP TO THE PANEL
 A scene may carry an off-after. It arranges an ordinary automatic off for
@@ -72,6 +80,70 @@ def off_steps(steps):
     return out
 
 
+def stop_steps(steps):
+    """What Stop sends: the ordinary off for every step that switched
+    something ON, in the safe order -- heaters first, the pump last.
+
+    THE PUMP INCLUDED, unlike "then off after". Stop is a person undoing the
+    scene now, so it undoes all of it; the panel's program starts the pump
+    again at its next time. A temperature is left where it was set, and a
+    step that switched something OFF is left alone: undoing that would be
+    switching it on."""
+    out = []
+    for st in steps:
+        if not _on(st) or st["action"] == "setpoint":
+            continue
+        off = C.off_command(st["device"])
+        if off is not None and off not in out:
+            out.append(off)
+    return sorted(out, key=order_key)
+
+
+HELD = "left running, because a heater it was asked to stop has not stopped"
+
+
+def running(scene, samples, now=None):
+    """Is the scene on, by what the PANEL reports? True when everything it
+    switches on reads on, False when anything reads off, None when the panel
+    says nothing usable: no reading, one older than schedule.SAMPLE_FRESH_S,
+    or no state for any of its circuits (Aux 4 and 5 report none).
+
+    The panel, not our record of having run it: a scene pressed at the wall,
+    or half undone by its own "then off after", is shown as what it is. The
+    page turns Run into Stop on True; on None it offers both."""
+    from . import schedule as S
+    offs = stop_steps(scene["steps"])
+    if not offs or not samples:
+        return None
+    now = now or S.utcnow()
+    if (now - samples[-1][0]).total_seconds() > S.SAMPLE_FRESH_S:
+        return None
+    seen = [S.panel_agrees(off, samples[-1:]) for off in offs]
+    known = [s for s in seen if s is not None]
+    if not known:
+        return None
+    return not any(known)          # an off the panel already agrees with = off
+
+
+def run_stop(scene, press):
+    """Stop a scene: press(off) -> (ok, why) for each of stop_steps(), on
+    past a refusal, but never the pump after a heater's off failed. The one
+    statement of that rule; the server and the Pi both call it.
+    Returns (done, failed): the offs sent, and [(off, why)] for the rest."""
+    done, failed, burner = [], [], False
+    for off in stop_steps(scene["steps"]):
+        if off["device"] == PUMP and burner:
+            failed.append((off, HELD))
+            continue
+        ok, why = press(off)
+        if ok:
+            done.append(off)
+        else:
+            failed.append((off, why or "refused"))
+            burner = burner or off["action"] == "heat"
+    return done, failed
+
+
 def clean(body, now=None):
     """A scene from a person's form, validated and ordered, or (None, why)."""
     now = now or time.time()
@@ -87,7 +159,7 @@ def clean(body, now=None):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now))
     for st in raw:
         if not isinstance(st, dict) or st.get("action") not in ACTIONS:
-            return None, "each step switches something, switches a heater, or sets a temperature"
+            return None, "each step switches something, switches a heater, or sets a temperature or speed"
         cmd = {"action": st["action"], "device": st.get("device"), "value": st.get("value")}
         try:
             v = C.validate({"id": "0" * 16, "issued": stamp, **cmd})
@@ -213,10 +285,13 @@ def delete(body, who, cfg):
     return {"id": sid}, None
 
 
-def listing(cfg):
-    """What /api/scenes returns: every scene in words, and the templates."""
+def listing(cfg, samples=None, now=None):
+    """What /api/scenes returns: every scene in words, and the templates.
+    `samples` -- the panel's recent readings -- adds `running` (see running())."""
     return {"scenes": [{**s, "what": describe(s, cfg),
-                        "then_off": [C.label_for(d, cfg) for d in off_steps(s["steps"])]}
+                        "then_off": [C.label_for(d, cfg) for d in off_steps(s["steps"])],
+                        "stop": [C.label_for(st["device"], cfg) for st in stop_steps(s["steps"])],
+                        "running": running(s, samples, now) if samples is not None else None}
                        for s in load(cfg)],
             "templates": templates(), "steps_max": STEPS_MAX, "pump": PUMP}
 

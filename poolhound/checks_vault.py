@@ -20,7 +20,7 @@ def _isolated_vault():
     """A vault module pointed at a fresh directory, and the env restored after.
 
     Returns (module, directory, restore). NOTHING in this file may touch the
-    operating user's ~/.poolhound, ~/.waterguru or keychain items under the bare
+    operating user's ~/.poolhound, ~/.waterguru or items under the bare
     names — that is the boundary three of these defects escaped through, and a
     check that escapes it while testing it is worse than no check.
     """
@@ -59,15 +59,12 @@ def t_vault_accepts_the_re_entry_it_instructs():
     server.
 
     The unreadable ciphertext is backed up rather than dropped: it is still the
-    only copy of those passwords, and a keychain entry removed by accident can
-    come back.
+    only copy of those passwords, and a key file removed by accident can come
+    back from a backup.
     """
     vault, d, restore = _isolated_vault()
     print("\n  vault — a store that cannot be read still accepts a new password")
     try:
-        if not vault._keychain_available():
-            print("    skip  no keychain on this host; nothing to encrypt against")
-            return
         vault.put("waterguru", "first@example.invalid", "first-secret")
         blob = bytearray(open(vault.VAULT, "rb").read())
         blob[-1] ^= 0xFF                       # the ciphertext no longer verifies
@@ -113,9 +110,6 @@ def t_vault_put_keeps_a_password_it_is_not_given():
     vault, d, restore = _isolated_vault()
     print("\n  vault — a blank password means unchanged, not refused")
     try:
-        if not vault._keychain_available():
-            print("    skip  no keychain on this host; nothing to encrypt against")
-            return
         vault.put("leslies", "typo@example.invalid", "the-real-secret")
         vault.put("leslies", "fixed@example.invalid", "")
         check("the username is corrected", vault.get("leslies")[0],

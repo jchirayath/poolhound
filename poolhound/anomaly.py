@@ -133,11 +133,24 @@ RULES = {
         "params": {"spa_heat": 2.0, "pool_heat": 12.0, "spa": 4.0},
     },
     "left_on": {
-        "label": "Left on",
-        "severity": "info", "matters": "cost",
-        "why": "Cheap, but nobody meant it: a light or the sheer descent "
-               "running all night. The sheer also aerates, which raises pH.",
-        "params": {"pool_light": 8.0, "spa_light": 8.0, "sheer": 8.0},
+        "label": "Still running after hours",
+        "severity": "serious", "matters": "cost",
+        "why": "Whatever turned it on -- a scene, a press, the wall panel -- "
+               "nobody means a circuit to run all day and all night: a light or "
+               "the sheer descent left on, a scene nobody stopped. The sheer "
+               "also aerates, which raises pH.",
+        # `hours` is the ONE limit, applied to every circuit the panel reports
+        # a state for, and the one Settings sets (Notifications). A column named
+        # here overrides it for that circuit; 0 removes one. SERIOUS, so it is
+        # emailed: it was "info" and shown on Home only, which is a notice
+        # nobody reads at 2 a.m. while the spa runs.
+        # pump 0: the filter pump's own program runs most of a day and freeze
+        #   protection runs it all night, so 8 h is an ordinary day for it.
+        # freeze is not here: it is the panel's own, and stops when the air warms.
+        "params": {"hours": 8.0,
+                   **{c: None for c in ("spa", "spa_heat", "pool_heat",
+                                        "pool_light", "spa_light", "sheer")},
+                   "pump": 0.0},
     },
     "long_usual": {
         "label": "On longer than it usually is",
@@ -245,7 +258,10 @@ RULES = {
                "day. A value that does not is a sensor or a connection that has "
                "stopped, and every figure built on it -- freeze protection's "
                "air reading included -- is wrong with it.",
-        "params": {"air_hours": 36.0, "water_hours": 96.0},
+        # air_serious 1: a stuck AIR sensor is serious and is sent whatever
+        # `notify` says -- the freeze alarm cannot see freezing air through
+        # it. 0 puts it back with the water sensor, on Home only.
+        "params": {"air_hours": 36.0, "water_hours": 96.0, "air_serious": 1.0},
     },
     "sensor_range": {
         "label": "A reading outside what is physically possible",
@@ -404,8 +420,7 @@ def long_on(ctx, p, rule="long_on"):
     out = []
     from . import schedule
     limits = schedule.max_on_hours(ctx["cfg"])
-    for col in RULES[rule]["params"]:
-        hours = p.get(col) or 0
+    for col, hours in run_limits(p, rule).items():
         if hours <= 0:
             continue
         dev = C.COLUMN_DEVICE.get(col)
@@ -452,7 +467,7 @@ def long_on(ctx, p, rule="long_on"):
                     lines.append(f"It is past the household limit of {limit:g} h "
                                  f"and nothing has switched it off: the "
                                  f"scheduler may not be running. Switch it off "
-                                 f"on Pool control.")
+                                 f"on the Control tab.")
                 elif o["open"]:
                     lines.append(f"The household limit ([schedule.max_on], "
                                  f"{limit:g} h) will switch it off at "
@@ -469,8 +484,20 @@ def long_on(ctx, p, rule="long_on"):
     return out
 
 
+def run_limits(p, rule="long_on"):
+    """{state column: hours} a run is measured against. long_on names each
+    column; left_on has one `hours` for every circuit, which a column of its
+    own overrides."""
+    cols = [c for c in RULES[rule]["params"] if c in C.COLUMN_DEVICE]
+    if rule != "left_on":
+        return {c: float(p.get(c) or 0) for c in cols}
+    every = float(p.get("hours") or 0)
+    return {c: float(every if p.get(c) is None else p.get(c) or 0) for c in cols}
+
+
 def left_on(ctx, p):
-    """The same absolute test for the cheap circuits, at info."""
+    """The same absolute test for every circuit, at one limit: the alert for
+    a scene, a light or the sheer still running long after anybody meant it."""
     return long_on(ctx, p, rule="left_on")
 
 
@@ -886,13 +913,24 @@ def sensor_stuck(ctx, p):
         for (a, b, v, k), closed in runs:
             if b - a < dt.timedelta(hours=hours) or b < ctx["since"]:
                 continue
+            # THE AIR SENSOR IS SERIOUS, AND SENT. freeze_risk reads it, and
+            # so does the panel's own freeze protection: stuck at 50 it
+            # silences the one alarm that matters on a freezing night, and an
+            # "info" notice on Home is how nobody found out. Water stays info.
+            air = col == "air_temp" and bool(p.get("air_serious"))
             o = _occ(ctx, "sensor_stuck", col, a, b, closed,
                      f"{COLUMN_LABEL[col]} has read {v:g}° for {_dur(b - a)}",
                      f"{k} readings in a row, all {v:g}°, from {_t(a)} to "
                      f"{b:%H:%M}. A real {COLUMN_LABEL[col].lower()} moves; "
                      f"this is a sensor or its connection. It is the sampler "
-                     f"that is wrong, not the pool.",
-                     [("Value", f"{v:g}°"), ("Readings", str(k))])
+                     f"that is wrong, not the pool."
+                     + (" Until it moves, nothing here can see freezing air -- "
+                        "the freeze alarm reads this sensor, and so does the "
+                        "panel's own freeze protection." if air else ""),
+                     [("Value", f"{v:g}°"), ("Readings", str(k))],
+                     severity="serious" if air else None)
+            if air:
+                o["notify_always"] = True
             # Open while it is still the newest reading of that column.
             o["open"] = not closed
             out.append(o)
@@ -948,7 +986,8 @@ def detect(samples, now, when, num, cfg=None, salt_low=None, cleans=(),
     None, which says nothing about the household limit). `long` is
     equipment.long_runs()'s answer if the caller already has it -- render does,
     from assess() -- and is computed here otherwise. `cleans` are the filter's
-    marked cleanings, which restart the pump-power baseline.
+    marked cleanings and the plumbing changes (equipment.restarts()), which
+    restart the pump-power baseline.
     """
     from . import schedule
     conf, _unknown = settings(cfg)
@@ -971,7 +1010,9 @@ def detect(samples, now, when, num, cfg=None, salt_low=None, cleans=(),
         if not p.get("enabled", True):
             continue
         for o in fn(ctx, p):
-            o["notify"] = bool(p.get("notify"))
+            # An occurrence a rule marks as always sent (the stuck air
+            # sensor) is sent while the rule is enabled, whatever its notify.
+            o["notify"] = bool(p.get("notify")) or bool(o.pop("notify_always", False))
             out.append(o)
     # The learned "longer than usual" says nothing the absolute limit has not
     # already said about the same run.
@@ -1072,7 +1113,8 @@ def actions(occs):
             pri="fix" if serious else "watch", title=o["title"],
             detail=html.escape(o["detail"]), dose="",
             src=f"the panel's samples, as of {_t(o['as_of'])}",
-            note=RULES[o["rule"]]["why"]))
+            note=RULES[o["rule"]]["why"],
+            go=(None if o["rule"].startswith("sensor_") else ("control", "Open Control"))))
     return out
 
 
@@ -1085,7 +1127,7 @@ def _sev_pill(sev):
 
 
 def _item(o):
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     state = ("Now" if o["open"] else "Ended")
     when_ = (f"since {_t(o['start'])}, as of {_t(o['as_of'])}" if o["open"]
              else f"{_t(o['start'])} – {o['end']:%a %H:%M}")
@@ -1106,7 +1148,7 @@ def section(occs, cfg=None, has_samples=True):
     """Home's Anomalies section, or nothing on a build that has no answer."""
     if occs is None:
         return ""
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     conf, unknown = settings(cfg)
     now_ = [o for o in occs if o["open"]]
     past = [o for o in occs if not o["open"]]

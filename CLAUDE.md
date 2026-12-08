@@ -11,8 +11,11 @@ documents are:
 - **[SITE.md](SITE.md)** — how the website is put together: the two builds, the
   tab model, the render pipeline, and how to add a tab without breaking the
   boundary between them.
-- **[deploy/README.md](deploy/README.md)** — the server: the runbook, and how to put
-  it back from nothing.
+- **[DEPLOY.md](DEPLOY.md)** — the newcomer's checklist: one command on the
+  server (`deploy/install.sh`), one on the Pi (`deploy/install-pi.sh`). Keep
+  it short; it is the page a stranger follows without asking anybody.
+- **[deploy/README.md](deploy/README.md)** — the server: the runbook, the
+  author's Azure deployment, and how to put it back from nothing.
 - **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)** — assets, actors, trust
   boundaries and abuse cases, each with the control that mitigates it and an
   honest status. **[docs/ASVS-L2.md](docs/ASVS-L2.md)** asks the opposite
@@ -67,12 +70,42 @@ containing none of the pool. `pull-backup.sh` refuses a tarball with no
 | **poolhound local**, optional | **the Pi**, behind its own web server | a page on the house network that drives AqualinkD directly; installed by nothing here, copy in `deploy/poolhound-local.html`. The **poolhound server** is the first row |
 | the other collectors | the server, `/etc/cron.d/poolhound` | WaterGuru, Leslie's, Open-Meteo weather, the watchdog |
 | the recovery point | the server's **local disk**, `/var/lib/poolhound/backups` | `bin/backup` at 02:40 UTC: a dated tarball of the history, deliberately NOT on the share |
-| the copy that survives the VM | **a workstation**, `~/Backups/poolhound` (0700) | `deploy/pull-backup.sh` on a 04:10 LaunchAgent: pulls the newest tarball, verifies it opens AND holds `samples.csv`, 30 days kept |
+| the copy that survives the VM | **a workstation**, `~/Backups/poolhound` (0700) | `deploy/pull-backup.sh` on a 04:10 LaunchAgent: pulls the newest tarball, verifies it opens AND holds `samples.csv` no shorter than the last copy's, newest 30 plus one a month kept |
 | the gates | GitHub Actions, `.github/workflows/gates.yml` | on every push and PR, so they no longer run only where somebody remembered |
 
 The server is disposable and the data is not. `deploy/bootstrap-server.sh` rebuilds the
-host from nothing and deliberately **cannot** recreate the share or the vault — a
-script that could recreate the secrets would be a script that contains them.
+host from nothing. It creates the share and the vault when they are missing, but
+**empty**, and deliberately **cannot** recreate what was in them: a script that
+could recreate the secrets would be a script that contains them, and the history
+comes back from a backup.
+
+**Two ways to deploy, and only one is the author's.** `bootstrap-server.sh` is
+this household's Azure deployment, run from a workstation. `deploy/install.sh`
+(run ON a server, any Linux with Docker) and `deploy/install-pi.sh` (run ON the
+Pi) are what anybody else uses, and `DEPLOY.md` is their checklist. Both
+installers ask a few questions, keep the answers on a re-run, and are tested in
+containers rather than on the live server or Pi. A change to what a deploy
+needs (a new setting, a new file, a new secret) must reach `install.sh` or
+`install-pi.sh` and `DEPLOY.md`, not only `bootstrap-server.sh`. Otherwise the
+path a stranger follows breaks while the author's deploy stays green.
+`update-pi.sh` serves both: over ssh, or with `PI_HOST=local` on the Pi itself,
+and it refuses a Pi that `install-pi.sh` never set up.
+
+**Neither machine is configured from here alone, and neither is edited in
+place.** The Pi's web server, its local page, its helper services and its boot
+line belong to the Pi's own configuration repository; the host's Caddy, its
+compose file and every other vhost belong to the host's. A change to either
+machine is made in its repository, committed, and installed from there; a fix
+made live first is copied back and committed the same day, because each of
+those repositories has a provisioning script that installs what it holds over
+whatever is running. What THIS repository owns on those machines is narrow:
+the agent and its units (`update-pi.sh`), and on the host the image, the
+crontab, the share's fstab line and the poolhound vhost and auth snippet
+(`bootstrap-server.sh`). The vhost is edited in `deploy/poolhound.caddy`,
+where the gates check it against `access.NEEDS`; after a deploy that changes
+it, the installed copy is committed to the host's repository, or that
+repository's next provision puts its stale copy back. `poolhound-local.html`
+is a reference: the Pi's repository holds the copy that is installed.
 
 ## What to run
 
@@ -90,10 +123,14 @@ bin/wg-collect       # pull WaterGuru (spends one of the two calls a day we resp
 bin/leslies          # pull Leslie's; returns the whole history, safe to re-run
 bin/weather          # Open-Meteo, ended days only; --dry-run is allowed here
 bin/chem --help      # log a dose, and see the whole chemical catalogue
-bin/backup           # copy the history OFF the share; 02:40 UTC in cron, 30 days kept
+bin/backup           # copy the history OFF the share; 02:40 UTC in cron; 30 days, 8 weeks, 12 months kept
 
 bin/serve            # the container's entry point; not something to run here
 bin/agent            # the Pi side; do not run it on a workstation
+
+# Installing your own (run ON the machine, with sudo; DEPLOY.md):
+deploy/install.sh              # the server: asks 4 questions; --add-user NAME, --reconfigure
+deploy/install-pi.sh           # the Pi: server address, agent token, time zone
 
 # The off-box copy. A PULL, so it runs HERE and not on the server, and it is
 # the one operational job a workstation does run:
@@ -101,7 +138,7 @@ deploy/pull-backup.sh          # fetch the newest tarball off the VM, verify, pr
 deploy/pull-backup.sh --check  # is there still a current copy on this machine?
 
 # on the server
-ssh -F /tmp/poolhound-ssh.config "$SERVER_IP"        # az ssh config mints the cert
+ssh -F ~/.ssh/poolhound/ssh.config "$SERVER_IP"        # az ssh config mints the cert
 sudo $STACK/poolhound/collect.sh render
 ./deploy/bootstrap-server.sh --check             # is any of it actually working
 ```
@@ -117,8 +154,8 @@ Client-side hiding is not a boundary: "the tab is not shown" is one view-source
 away from "here is the internal address of the pool controller". Splitting at
 build time means a misconfigured proxy rule fails by showing too little.
 
-Public: **Poolhound info** (the landing page), Pool Volume Calculator, Pool
-chemistry, Guide, Safety & privacy. Authenticated as well: Pool control, Home,
+Public: **Poolhound info** (the landing page), Volume, Chemistry,
+Guide, Safety & privacy. Authenticated as well: Control, Home,
 Chemicals, Ask AI, Collection, Settings. Eleven tabs; `SITE.md` is the full
 account of how they are classified and ordered. The Guide tab is still `help`
 in code — its id, `help.py`, `#help` links — and the notes below that say
@@ -141,24 +178,28 @@ overall verdict are gated with it.
 
 **The landing page's screenshots are a build INPUT.** `bin/screenshots` drives a
 browser over a synthetic pool from `bin/demo-data`, writes full captures to
-`docs/screenshots/` for README and cropped cards to `docs/screenshots/cards/`
-for the page. The container that renders in production has no browser, so the
+`docs/screenshots/` for README and cropped cards, as WebP, to
+`docs/screenshots/cards/` for the page. The container that renders in production has no browser, so the
 cards are committed and `COPY`d into the image; `bin/render` copies them into
 the site directory. They are pictures of a pool that does not exist, and the
 captions say so.
 
 ## Things that will bite you
 
-**The page template is not a format string, and it is not raw either.** It
-carries the page's JavaScript and a JSON catalogue, both full of braces, so
-placeholders are `@@name@@` and `render.fill()` raises on an unfilled one. And
-because `TEMPLATE` is an ordinary `"""` string, **`\n` inside a JavaScript string
-literal becomes a real newline when Python parses this file** — it must be
-written `\\n`. That has broken the whole page script three times. `\s` and `\d`
-in a regex literal need the same treatment.
+**The page template is not a format string.** It lives in
+`poolhound/page/template.html`, which `render.py` reads at import into
+`render.TEMPLATE`, and it carries the page's JavaScript and a JSON catalogue,
+both full of braces, so placeholders are `@@name@@` and `render.fill()` raises
+on an unfilled one. It used to be a `"""` string inside `render.py`, where `\n`
+in a JavaScript string literal became a real newline when Python parsed the
+file and had to be written `\\n` — that broke the whole page script three
+times. In its own file the script is written exactly as the browser reads it:
+`\n`, `\s` and `\d` mean what they say. The seams gate scans the file as part
+of `render.py` (`seams.PART_OF`), and a breaker proves a duplicated fact
+written into it is caught.
 
 **A render can happen in a different process from the one serving.** Cron's
-render and `docker compose exec … render` each get their own empty in-memory
+render (in poolhound-jobs) and any other process each get their own empty in-memory
 queue. Anything live — whether an agent is connected, what is pending, the
 command history, the current setpoints — must be fetched by the browser from
 `/api/health` or `/api/commands`, never baked into the render. Baking it
@@ -311,7 +352,7 @@ a server fault rather than a missing precondition. Their POST bodies are jQuery
 `poolProfile[pool_address][city]=…`; a flat urlencode draws the same 500.
 
 **Never add a second copy of the dose arithmetic.** `chemicals.py` is the only
-place it lives; the CLI, the Pool chemistry tab and the browser all read it, and
+place it lives; the CLI, the Chemistry tab and the browser all read it, and
 `as_json()` exports coefficients rather than letting the browser reimplement
 anything. Same rule for volumes: `pool_shape.py` computes them and the browser
 sends outlines, so the figure on screen and the figure that gets saved cannot
@@ -430,7 +471,9 @@ rate limit, `audit.csv` and the Pi's Guard apply unchanged and the agent cannot
 tell the difference. Do not give it a shortcut to the queue. The two directions
 are deliberately unequal: an ON more than `GRACE_S` late is recorded as missed
 and never run (a heater lit hours late is lit for nobody), while an OFF that
-could not be delivered is re-issued until a READING says the device is off.
+could not be delivered — or was found past `GRACE_S` — is re-issued until a
+READING says the device is off. An auto-off arriving from the other machine is
+rebuilt from its device by `clean_autooff()`, never run as sent.
 The household max-on reads the panel's state, not our commands, so it covers
 the wall panel too. Schedules live in `schedules.json` on the share, not in the
 queue; the thread runs in `bin/serve` only, and its liveness is in
@@ -505,10 +548,15 @@ reason; the test suite did not, and read the host's zone as if it were the
 pool's. That is the same shape as a gate that only passes on the machine which
 already has the untracked files.
 
-`config.DEPLOY_TZ` is now the one place the zone is named, `selftest.in_deploy_tz()`
-is how a case states the offset it is asserting about, and
-`checks_gates.t_the_deployment_pins_the_pools_timezone()` holds
-`deploy/Dockerfile` and `compose.poolhound.yml` to it in both directions —
+`config.DEPLOY_TZ` is now the one place the zone is named. It reads
+`POOLHOUND_TZ`, then `TZ`, and falls back to `config.DEFAULT_TZ` (this
+household's zone) only when neither names a real zone, so another install's
+pool counts its days in its own zone. On the Pi the zone goes in `POOLHOUND_TZ`
+and never `TZ`, because `agent.tz_mismatch` compares the system zone with it.
+`selftest.in_deploy_tz()` is how a case states the offset it is asserting about,
+and `checks_gates.t_the_deployment_pins_the_pools_timezone()` holds
+`deploy/Dockerfile` and `compose.poolhound.yml` to `DEFAULT_TZ` in both
+directions —
 unset leaves the container on UTC, and set to something else is worse, because
 it is confidently wrong. **That detector found a second copy on its first run**:
 Help had the zone typed into a paragraph. The suite is now green from UTC-12 to
@@ -552,8 +600,8 @@ talks to should be visible in a diff.
 household's pool history, addresses and credentials paths, and this repository is
 meant to be opened. The CSVs were tracked once; removing them was deliberate.
 
-**Credentials are read, never printed.** Key Vault on the server, the encrypted vault
-or mode-600 files on a workstation. Nothing may echo their contents into a log, a
+**Credentials are read, never printed.** Key Vault on the server, then the encrypted
+vault in its `/vault` volume; the agent token in a mode-600 file on the Pi. Nothing may echo their contents into a log, a
 page or a commit message.
 
 **The controller has no authentication of its own.** Anything that can reach
@@ -570,8 +618,8 @@ a new endpoint is shut until somebody opens it. The server refuses; the page
 only dims what it cannot use, exactly as client-side hiding is not the boundary
 between the two builds. The policy is not editable through the UI on purpose.
 
-**Three checks stand in front of every write on a workstation** and all are
-load-bearing: **Host** must be a loopback name (DNS rebinding), **Origin** when
+**Three checks stand in front of every write from the loopback console** (a
+shell inside the server's container) and all are load-bearing: **Host** must be a loopback name (DNS rebinding), **Origin** when
 present must be ours (CSRF), and a per-process **token** from `/api/health` must
 be supplied. Do not relax any, and do not add `Access-Control-Allow-Origin` —
 withholding it is what makes the token secret. This was demonstrated, not
@@ -591,13 +639,18 @@ told not to recompute them: the dose arithmetic lives in `chemicals.py` and a
 model that multiplies gallons by a coefficient is wrong at the same confidence
 as when it is right. Any OpenAI-compatible endpoint, so a model on your own
 network is a `base_url` change and nothing leaves at all. The key is a vault
-service like every other credential and is never a setting. `/api/ask` needs
+service like every other credential and is never a setting — and it travels as
+a Bearer header, so `assistant.endpoint_problem()` allows plain http only to
+loopback or RFC 1918, redirects are never followed (urllib keeps the header
+across one), and the question is `reserve()`d from the budget atomically. `/api/ask` needs
 `operate` — it spends money — and the tab is private, because the answer is
 about this household.
 
 **Two routes are public POSTs**: `/api/pool-shape/compute` and `/api/photo`. Both
 are pure — they read nothing, write nothing and keep nothing — and they carry
-their own rate limit. `/api/pool-shape` with no suffix SAVES and stays gated; the
+their own rate limit, per client. They answer without a render (a pure route
+that falls through to the write path's re-render rebuilt both pages for every
+anonymous press) and their 500s carry no exception text. `/api/pool-shape` with no suffix SAVES and stays gated; the
 Caddy matcher has no trailing wildcard for exactly that reason.
 
 **On the server, `$POOLHOUND_DATA/config.toml` is the only durable config.**
@@ -707,16 +760,33 @@ exposed thing in the image. `osv-scanner` over `deploy/requirements.txt` is a
 deploy gate, and it says so loudly when osv-scanner is not installed rather than
 passing silently.
 
+**And "including the transitive ones" was false until 2026-11-13**: nine pins,
+while urllib3, botocore, s3transfer and eight others were whatever PyPI served
+and invisible to the scan. `deploy/requirements.in` is now the intent and
+`deploy/requirements.txt` the full lock — twenty packages, each with the sha256
+of every distribution for its version — installed with `--require-hashes`. The
+base images are pinned by digest. Regenerate the lock with the command at its
+top; never hand-edit it. Debian's packages (nodejs, tini) are outside the gate.
+
 **Bytes are not pixels.** The photo upload was bounded at 60 MB on the wire and
 not at all on the decode. A PNG of 225 million white pixels is 246 KB
 compressed, passes that cap, and expands to ~675 MB of RGB in a container with
 `mem_limit 512m` — one request, one OOM kill, from anyone on the internet, and
 Pillow's own bomb check only WARNS below 179 Mpx. `pool_shape.MAX_PIXELS`
-refuses it from the file HEADER, before any decoder runs, using `image_size()`
-which parses without an imaging library; `MAX_IMAGE_PIXELS` is the backstop for
-the formats it cannot read. And because a rate limiter counts arrivals while
-bounding no work in flight, `_PHOTO_SLOTS` caps concurrent decodes at two and
-answers 503 beyond that — backpressure instead of a dead container.
+refuses it from the file HEADER, before any decoder runs: `image_size()` is a
+stdlib PRE-FILTER, and Pillow's header (`decoded_size()`) is the authority,
+because `image_size()` reports the first SOF and a decoy one passed a
+9000x8800 JPEG as 16x16. Pillow raises only above TWICE `MAX_IMAGE_PIXELS`, so
+it is set to `MAX_PIXELS // 2`. And because a rate limiter counts arrivals
+while bounding no work in flight, the READ and the DECODE are bounded apart:
+`_UPLOADS` (three) and `UPLOAD_BUDGET` (150 MB) before a byte is read, a
+minimum rate during it, and one of two `_PHOTO_SLOTS` only once the body is
+whole — taken before the read, two slow uploads held the tracer for everyone.
+Every route refuses a negative Content-Length (it used to pass every
+`n > limit` and read to EOF). Headers share one 10 s deadline (a reaper, not
+a per-recv timeout), and past `MAX_CONNECTIONS` a few reserved places admit
+only the agent's Bearer or a session-token write, so slowloris through Caddy
+cannot lock out the Pi.
 
 **Nothing writes to the Raspberry Pi's card.** It has already destroyed two. The
 agent keeps its few bytes of state in `/run`, which is tmpfs — and for months
@@ -736,7 +806,12 @@ the process and the process restarting is the event this has to read across —
 which also means a timestamp in the future is DROPPED rather than believed,
 since `now - future` is negative and would read as "changed ages ago". Neither
 load nor save can stop the agent: it is the pool's only sampler, and trading
-that for a cooldown is the wrong way round.
+that for a cooldown is the wrong way round. **And systemd was deleting the
+file anyway**: `RuntimeDirectory=` defaults to removing `/run/poolhound` on
+every stop, so the unit carries `RuntimeDirectoryPreserve=restart`, and only
+the Pi can prove it — `guard.json` still there after `systemctl restart`.
+**An OFF is never held by a cooldown** (a heater lit by mistake must go off at
+once) **nor refused for clock skew**; the replay and rate checks still apply.
 
 **The security headers have one owner, and the policy is derived from the page
 being served.** `headers.py` holds the set — names included, because
@@ -755,7 +830,17 @@ process from the one serving. `script-src-attr 'none'` refuses an inline event
 handler outright; there is not one in either build. The proof is
 **`bin/drive` reading the browser's own console back**: a wrong digest refuses
 the page's own script, Chromium says so in the console and nowhere else, and
-the page still answers 200.
+the page still answers 200. **ONE** is enforced, not assumed: `check_page()`
+refuses a build with more than one executable inline script, and
+`csp_for_text()` hashes none when the served file holds more -- it used to hash
+every one it found, so an injected second script was allowed by being there.
+
+**The page asks `/api/health` through `health()` only, and reads EVERY
+answer.** The token is minted per server process; read once at load, it left
+an open tab refusing every write after a restart. `onHealth()` listeners
+refresh `TOKEN`/`CANWRITE`/`ROLE` on each answer, a stale-token 403 is retried
+once with the new token, and a redirect or 401 is *signed out* -- not "no agent
+is connected", which one dropped poll also used to announce.
 
 **No web font, and `default-src 'none'` is why.** There is no `font-src` at
 all, so a hosted face would be refused by our own server and work everywhere
@@ -862,7 +947,8 @@ is the part that will still be there after it stops being true.
 **And the gate itself could not see 59% of the package.** `_code_only` blanked
 every triple-quoted run before looking for a duplicated fact — 59.2% of
 `poolhound/` invisible, 78% of `render.py`, 99.5% of `style.py`. `render.TEMPLATE`
-is a `"""` string holding the entire page script and its JSON catalogue, so
+was then a `"""` string holding the entire page script and its JSON catalogue
+(it is `poolhound/page/template.html` now, scanned as part of `render.py`), so
 **every fact the BROWSER holds was outside the gate**, and `seams.py`'s own
 docstring gives as a motivating defect a sixth copy living in that page script.
 A docstring is a bare string EXPRESSION; `TEMPLATE` is a string ASSIGNED to a
@@ -906,18 +992,24 @@ it had — computed styles, accessible names, real clicks — and none by readin
 `bin/drive` loads both builds at 390px and asserts what only a browser knows.
 
 TWO MODES, BECAUSE THEY ANSWER DIFFERENT QUESTIONS. `bin/drive` alone drives
-the LOCAL build — that tests the code, since names, wiring, scroll and the
-status line come from the template rather than from this pool's data. The
-deploy runs it and refuses to ship a page that fails. `bin/drive --url …`
-drives what is actually being SERVED, read-only, and `--check` runs it against
-the live public page: a 200 says the page was served, not that it works, and
+the build it was given — that tests the code, since names, wiring, scroll and
+the status line come from the template rather than from this pool's data. The
+deploy runs it ON THE SERVER, in `deploy/Dockerfile.gate`, after building the
+new image and before `up -d`, and a page that fails leaves the running
+container as it was. `bin/drive --url …` drives what is actually being SERVED,
+read-only, and `--check` runs it on the server, in the same image, against the
+live public page: a 200 says the page was served, not that it works, and
 every user-visible defect this project shipped returned 200 throughout. The
 public page only — /admin.html is gated and a browser has no session there.
 
-Playwright is a WORKSTATION dependency and deliberately not in
-`deploy/requirements.txt`: the runtime is stdlib plus nine pins — four for the
-WaterGuru API, two so the photo tracer can read an image, and three transitives
-pinned because a transitive is a thing nobody can answer for otherwise. Without
+Playwright is a GATE dependency and deliberately not in
+`deploy/requirements.txt`: the gate image installs `deploy/requirements-gate.txt`,
+which is that lock plus the client, and Chromium's headless shell alone. The
+runtime is stdlib plus a hashed lock of twenty
+packages — four chosen for the WaterGuru API, two so the photo tracer can read
+an image, `cryptography` for the credential vault, and every transitive of
+those, because a transitive is a thing nobody
+can answer for otherwise. Without
 a browser `bin/drive` says so and exits 0 — loudly, because "did not run" must
 be distinguishable from "passed".
 
@@ -927,7 +1019,9 @@ else branch, so on a machine without a venv the entire browser gate was skipped
 and printed NOTHING, under a comment promising it is "skipped without a browser,
 loudly" — true only for a missing Playwright. The gate that catches every
 user-visible defect this project has shipped could be absent from a deploy with
-`--check` going all green. Both say so now, and the `--check` one counts it as a
+`--check` going all green. Both run on the server now, in an image the deploy
+builds, so "no venv on this machine" cannot happen; the deploy requires the
+pass line, not just exit 0, and `--check` counts a missing gate image as a
 failure, because `--check` is what people read to decide the deployment works.
 CI greps for the skip line too, since a runner with no browser would otherwise
 look exactly like a pass.

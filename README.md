@@ -5,10 +5,25 @@
   </picture>
 </p>
 
+<h3 align="center">Your pool panel on your phone, a record of every dose,<br>and advice fitted to your own water.</h3>
+
 <p align="center">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-blue.svg">
-  <img alt="no framework" src="https://img.shields.io/badge/dependencies-stdlib%20%2B%206-green.svg">
+  <img alt="no framework" src="https://img.shields.io/badge/dependencies-stdlib%20%2B%207-green.svg">
+  <img alt="no database" src="https://img.shields.io/badge/database-none%2C%20just%20CSV-green.svg">
+  <img alt="runs on a Raspberry Pi" src="https://img.shields.io/badge/at%20the%20pool-Raspberry%20Pi-c51a4a.svg">
+  <img alt="Jandy AquaLink via AqualinkD" src="https://img.shields.io/badge/panel-Jandy%20AquaLink-0a7bbb.svg">
+</p>
+
+<p align="center">
+  <a href="#what-you-can-do">What you can do</a> ·
+  <a href="#before-you-start-what-it-needs-and-what-it-does-not-do">What it needs</a> ·
+  <a href="#what-it-looks-like">Screens</a> ·
+  <a href="#how-it-fits-together">How it fits together</a> ·
+  <a href="#getting-started">Getting started</a> ·
+  <a href="#why-this-is-safer-than-exposing-it-or-using-a-vpn">Why it is safe</a> ·
+  <a href="#whats-new">What's new</a>
 </p>
 
 ---
@@ -50,18 +65,143 @@ or pick a stock design and it measures the real shape, with an uncertainty band.
 That part is public and needs no sign-in: it knows nothing about any particular
 pool, and there is no reason to put a login in front of arithmetic.
 
-It is a single Python package with **no web framework, no database and six
-dependencies**. Four of them exist only to talk to one vendor's API, and the
-other two only so the public volume calculator can read a photograph.
+It is a single Python package with **no web framework, no database and seven
+dependencies it chose**. Four exist only to talk to one vendor's API, two so
+the public volume calculator can read a photograph, and one, `cryptography`,
+encrypts the stored credentials. Three more that arrive underneath them are
+pinned for security fixes; `deploy/requirements.in` says which and why.
 
-### What it looks like
+## Before you start: what it needs, and what it does not do
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.png">
-    <img src="docs/screenshots/home-light.png" alt="The Home tab: two ranked actions with the dose for each, then the current reading for every measure with its source and age" width="100%">
-  </picture>
-</p>
+| | |
+|---|---|
+| **A Jandy / Zodiac Aqualink panel** (RS or PDA) | Needed for the control half and the equipment readings. Other brands are not supported; do not buy one to use this. Without a panel you still get the chemistry, dose log and volume tools. |
+| **A Raspberry Pi** at the pool, and an **FTDI USB-RS485-WE** cable | The Pi runs [AqualinkD](https://github.com/sfeakes/AqualinkD) and the agent; the cable speaks the panel's two-wire bus. Any Pi with USB and a network; a Zero 2 W is enough. |
+| **A server** | Any always-on Linux machine with Docker, reachable from the internet on ports 80 and 443 with a DNS name. A small cloud VM costs a few dollars a month. |
+| **Water readings**, optional | A WaterGuru pod and/or a Leslie's account are collected automatically; a test kit works too, entered by hand. |
+
+What it does **not** do:
+
+- It runs **one pool and its spa** per install. There is no multi-pool or
+  service-company mode.
+- It has **no phone app**. The site is built for a phone browser.
+- It does not drive panels other than Jandy/Zodiac Aqualink.
+- **There is no support** beyond security reports ([SECURITY.md](SECURITY.md)).
+  It is one household's tool, published as it is.
+
+The in-app **Guide** tab has the full parts list with links, and
+[DEPLOY.md](DEPLOY.md) is the install checklist.
+
+## What you can do
+
+| | |
+|---|---|
+| 🎛️ **Every circuit and setpoint** | Pumps, lights, water features and both heaters, the heater and freeze setpoints, and the salt cell's output. A change says *done* only when the panel reports it back, and cooldowns stop a heater being short-cycled. |
+| ⚡ **Scenes** | Several controls in one tap — the filter pump, the sheer descent and the lights for an evening — with an automatic off after a set time if you want one. The same button stops it: Run while it is off, Stop while the panel reports it on. |
+| 🕒 **Three kinds of schedule** | The panel's own programs, read and changed in place; AqualinkD's schedules, added, paused and removed; and poolhound's own, which the Pi runs, so they keep running when the internet does not, and switch the pump, a heater or everything off later in one tap. |
+| 🛡️ **Limits that hold on their own** | A household ceiling on how long each heater may run, read from what the panel reports so it covers the wall panel too. *All off* turns the heaters off first, and an off is never held back. |
+| 🏠 **A page at the pool** | poolhound local, served by the Pi on the house network: the same circuits, scenes, schedules and salt cell output, working with the server unreachable, and a list of every change and where it came from. |
+| 🔔 **Alerts that reach a person** | A reading leaving safe limits, a source that has gone quiet, a heater that came on, a filter drawing less power because it needs a clean, or the scheduler itself stopping — and the Collection tab says whether each alert was delivered. |
+| 🧪 **Dosing fitted to this pool** | What to do next, ordered by consequence, with the dose computed for this pool's volume and the reading it rests on. |
+| 📐 **A volume calculator anyone can use** | Trace a photograph or pick a stock shape; pool and spa separately, with an uncertainty band. Public, no sign-in. |
+
+Every press — a button, a scene, a schedule or the page at the pool — goes
+through the same path, so none of them can skip a check the others get:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Phone
+    participant C as Proxy (sign-in)
+    participant S as poolhound server
+    participant A as Pi agent
+    participant Q as AqualinkD
+    participant J as Jandy panel
+    P->>C: Pool light on
+    C->>S: request, identity proven by a shared secret
+    S->>S: validate · rate limit · audit
+    S-->>A: command, down the stream the Pi opened
+    A->>A: Guard: age, replay, cooldown
+    A->>Q: PUT the device's set route, value=1
+    Q->>J: RS485
+    J-->>Q: new state
+    A->>S: ack, then a fresh reading about a second later
+    S-->>P: "done" only once the panel agrees
+```
+
+## What it looks like
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/home-light.png"><img src="docs/screenshots/cards/home-light.webp" alt="The Home tab: two ranked actions with the dose for each, then the current reading for every measure with its source and age"></a>
+<b>Home</b> — what to do next, ordered by consequence, with the dose for this pool.
+</td>
+<td width="50%" valign="top">
+<a href="docs/screenshots/control-light.png"><img src="docs/screenshots/cards/control-light.webp" alt="The Control tab: a card per circuit showing the panel's last reported state, with on and off buttons and a cooldown note"></a>
+<b>Control</b> — every circuit, setpoint, scene and schedule, showing what the panel reported.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/scenes-light.png"><img src="docs/screenshots/cards/scenes-light.webp" alt="Two scene cards: one on by the panel's last reading with a Stop button, one off with a Run button"></a>
+<b>Scenes</b> — several controls in one tap; Run while off, Stop while on.
+</td>
+<td width="50%" valign="top">
+<a href="docs/screenshots/switch-off-later-light.png"><img src="docs/screenshots/cards/switch-off-later-light.webp" alt="The Switch off later card: one-tap buttons for filter pump off in 2 hours, each heater off in 1 hour and everything off in 2 hours"></a>
+<b>Switch off later</b> — one tap for an off counted from now, or everything off.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/poolhound-local-dark.png"><img src="docs/screenshots/cards/poolhound-local-dark.webp" alt="poolhound local, a dark page on the house network: a grid of circuits with friendly names, the panel's labels beneath and on/off switches"></a>
+<b>poolhound local</b> — the optional page at the pool, working without the internet.
+</td>
+<td width="50%" valign="top">
+<a href="docs/screenshots/chemistry-light.png"><img src="docs/screenshots/cards/chemistry-light.webp" alt="The Chemistry tab: for each factor, what pushes it, how strongly, and what to do about it"></a>
+<b>Chemistry</b> — the reasoning behind each number, not a glossary.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/volume-light.png"><img src="docs/screenshots/cards/volume-light.webp" alt="The Volume tab, the pool volume calculator: stock pool designs to pick from, and a photograph-tracing tool, with the computed volume and an uncertainty band"></a>
+<b>Volume</b> — trace a photo or pick a shape. Public.
+</td>
+<td width="50%" valign="top">
+<a href="docs/screenshots/ask-light.png"><img src="docs/screenshots/cards/ask-light.webp" alt="The Ask AI tab: a question box, a note saying exactly what is sent and where, and below it the full context the model receives"></a>
+<b>Ask AI</b> — answers from this pool's record, and prints everything it sends.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/collection-light.png"><img src="docs/screenshots/cards/collection-light.webp" alt="The Collection tab: a card per data source with when it last ran and what it returned, then a table of every attempt"></a>
+<b>Collection</b> — is each source still working, and did each alert arrive.
+</td>
+<td width="50%" valign="top">
+<a href="docs/screenshots/home-dark.png"><img src="docs/screenshots/cards/home-dark.webp" alt="The Home tab in the dark palette"></a>
+<b>Dark mode</b> — every palette checked for contrast and colour blindness by <code>bin/contrast</code>.
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+<a href="docs/screenshots/alerts-light.png"><img src="docs/screenshots/cards/alerts-light.webp" alt="The Notifications list on Settings: each kind of alert with a tick, and an hours box set to 8 for anything running too long"></a>
+<b>Alerts</b> — what interrupts you, and how long anything may run before it does.
+</td>
+<td width="50%" valign="top">
+</td>
+</tr>
+</table>
+
+<sub>Click any card for the full screen. Screenshots are from a synthetic demo
+pool — 18,400 gal, two labs that disagree slightly, a pump that runs one block a
+day. Nothing in this repository, or in these images, is real household data:
+`data/`, `site/` and `config/config.toml` are never committed. Regenerate the
+pool and retake them with `bin/screenshots`, which is why they exist as a
+command rather than as files somebody once made by hand — the previous set went
+five features stale because retaking them was a from-scratch job every time.</sub>
+
+<details>
+<summary><b>More on each screen</b></summary>
 
 **Home leads with what to do, not what the numbers are.** Each item carries the
 dose computed for this pool's volume, and says which reading it rests on and how
@@ -69,42 +209,29 @@ old that reading is — a prescription from a three-week-old lab result should s
 so. Items are ordered by consequence: aggressive water damages plaster
 permanently, a high pH reverses the moment it is corrected.
 
-<p align="center">
-  <img src="docs/screenshots/control-light.png" alt="The Pool control tab: a card per circuit showing the panel's last reported state, with on and off buttons and a cooldown note; below them a Setpoints section with the pool heater, the spa heater, freeze protection and the salt cell output, each with its range and the panel's own readback" width="100%">
-</p>
-
-**Pool control shows what the panel reported, never what was asked.** A command
+**The Control tab shows what the panel reported, never what was asked.** A command
 that quietly failed reads as not having happened. When no agent is connected the
 buttons are disabled and the page says so, rather than offering a control it
 cannot deliver.
 
-It has two halves, and the prose here used to describe only the first.
-**Circuits** are on or off. **Setpoints** carry a number — the pool heater, the
-spa heater, freeze protection and the salt cell output — each with the panel's
-own range, its own cooldown, and the value the panel reports back. "Is it
-running" and "what is it set to" are different questions, and the cards answer
-them separately.
-
-<p align="center">
-  <img src="docs/screenshots/volume-light.png" alt="The Pool Volume Calculator: stock pool designs to pick from, and a photograph-tracing tool, with the computed volume and an uncertainty band" width="100%">
-</p>
+It has two halves. **Circuits** are on or off. **Setpoints** carry a number —
+the pool heater, the spa heater, freeze protection, the salt cell output and the
+pump speed — each with the panel's own range, its own cooldown, and the value
+the panel reports back. The pump speed is **shown, not set**: AqualinkD changes
+it only over an extended device id, which a PDA panel does not offer, and it
+answers 200 while refusing. `read_only` on its entry in `commands.py` says so,
+and every page, form and the validator follow that one key. "Is it running" and
+"what is it set to" are different questions, and the cards answer them
+separately.
 
 **The volume calculator is public and needs no sign-in.** Trace a photograph or
 pick a stock design; it handles pool and spa separately and gives a total, with
 an uncertainty band rather than a false precision.
 
-<p align="center">
-  <img src="docs/screenshots/chemistry-light.png" alt="The Pool chemistry tab: for each factor, what pushes it, how strongly, and what to do about it" width="100%">
-</p>
-
-**Pool chemistry is the reasoning, not a glossary.** For each of the six numbers:
+**The Chemistry tab is the reasoning, not a glossary.** For each of the six numbers:
 what pushes it, how hard, and what that means here — the CO₂ ceiling moves with
 alkalinity, the chlorine target moves with stabiliser, and where the advice
 conflicts it says which to do first and why.
-
-<p align="center">
-  <img src="docs/screenshots/ask-light.png" alt="The Ask AI tab: a question box, a note saying exactly what is sent and where, and below it the full context the model receives" width="100%">
-</p>
 
 **Ask AI answers from the record, not from pool chemistry in general.** The
 advantage over asking a chatbot the same question is that this one is handed
@@ -112,25 +239,15 @@ this pool's volume, its targets, its actual readings and the doses that have
 gone in — and the screen prints everything it sends, so there is no question
 about what left the house. It needs `operate`, because it spends money.
 
-<p align="center">
-  <img src="docs/screenshots/collection-light.png" alt="The Collection tab: a card per data source with when it last ran and what it returned, then a table of every attempt" width="100%">
-</p>
-
 **Collection is the answer to "is this still working".** One card per source
 with when it last ran and what it returned, then every attempt in a table —
 including whether an alarm that was raised actually reached somebody. A
 collector that stops is indistinguishable from a calm pool on a dashboard,
 which is why it gets its own screen.
 
-<sub>Screenshots are from a synthetic demo pool — 18,400 gal, two labs that
-disagree slightly, a pump that runs one block a day. Nothing in this repository,
-or in these images, is real household data: `data/`, `site/` and
-`config/config.toml` are never committed. Regenerate the pool and retake them
-with `bin/demo-data`, which is why they exist as a command rather than as five
-files somebody once made by hand — the previous set went five features stale
-because retaking them was a from-scratch job every time.</sub>
+</details>
 
-### What it actually gives you
+### What the chemistry half gives you
 
 | | |
 |---|---|
@@ -138,8 +255,6 @@ because retaking them was a from-scratch job every time.</sub>
 | **Free-chlorine targets that scale with your CYA** | 7.5% of cyanuric acid, because a fixed number is wrong at both ends |
 | **What moves this pool, measured** | the cell's output, the sun's toll, the pH push of each hour of pump, sheer and spa, and what an ounce of acid does — fitted from your own days, each with its interval, and "not yet, here is what would settle it" where the record cannot say |
 | **Dose arithmetic that learned from your pool** | measured acid response here ran 1.4–1.9× the textbook figure, and the model is alkalinity-aware because of it |
-| **A volume calculator anyone can use** | trace a photograph or pick a stock design; pool and spa separately, with a total |
-| **Remote control that does not expose the controller** | the panel has no authentication of its own, so it is never reachable — the house connects outward instead |
 | **Two labs kept apart** | WaterGuru and Leslie's disagree sometimes; that is data, not error, and averaging them destroys it |
 
 ## How it fits together
@@ -266,34 +381,133 @@ anything not on the list. The confirmed state of a switch always comes from a
 
 ## Getting started
 
+poolhound runs in two places: **a server** (a container behind Caddy and
+sign-in, which collects, renders and serves the pages) and **a Raspberry Pi**
+at the pool (the agent, which talks to the panel).
+
+**[DEPLOY.md](DEPLOY.md) is the checklist**: what each machine needs first,
+then one command on each. Each command asks a few questions and does the rest.
+
 ```bash
+# on the server: any Linux machine, ports 80 and 443 open, DNS pointing at it
 git clone https://github.com/jchirayath/poolhound && cd poolhound
-python3 -m venv .venv && .venv/bin/pip install -r deploy/requirements.txt
-cp config/config.example.toml config/config.toml   # then edit it
-bin/serve                                          # http://127.0.0.1:8787/
+sudo ./deploy/install.sh
+
+# on the Pi: AqualinkD already running and wired to the panel
+git clone https://github.com/jchirayath/poolhound && cd poolhound
+sudo ./deploy/install-pi.sh
 ```
 
-That is enough to use the **volume calculator** and the **chemistry reference**
-with no pool data at all. To start collecting:
+The server's installer asks for:
+
+- the hostname;
+- an email for Let's Encrypt;
+- the pool's time zone;
+- a password, or press Enter to have one generated.
+
+It then:
+
+- writes `deploy/.env`, the sign-in file and the agent token;
+- starts Caddy, poolhound and the jobs service;
+- installs the collectors' cron schedule;
+- waits until the site answers on https.
+
+The Pi's installer asks for:
+
+- the server's address;
+- the agent token, which the server's installer tells you how to display;
+- the time zone.
+
+It then installs the agent as a locked-down systemd service. Run either one
+again after `git pull` to update; both keep your answers.
+
+Credentials for the labs, the email relay and the assistant go in the
+encrypted vault through the Settings tab: never in the repo, never in a
+config file. `deploy/bootstrap-server.sh` is the author's own deployment, on
+an Azure VM with Key Vault and an Azure Files share; you do not need it. See
+**[deploy/](deploy/)** for the full runbook.
+
+### Developing
+
+The gates run on the server image's own Python (the version on
+`deploy/Dockerfile`'s `FROM` line, 3.12) with the locked dependencies, because a
+gate that passes on a different Python or a different Pillow is not a gate on
+what ships. This is what CI does, in `.github/workflows/gates.yml`:
 
 ```bash
-bin/wg-collect      # WaterGuru: pod readings and mailed-in lab results
-bin/leslies         # Leslie's: in-store photometer results
-bin/chem acid 32 floz   # log a dose, and see what it should do
-bin/render          # rebuild the page
+python3.12 -m venv .venv
+.venv/bin/pip install --require-hashes -r deploy/requirements.txt
+.venv/bin/pip install playwright && .venv/bin/python -m playwright install chromium
+cp config/config.example.toml config/config.toml   # every gate needs a config
+
+.venv/bin/python bin/selftest     # the pure functions
+.venv/bin/python bin/render       # both builds; contrast reads the result
+.venv/bin/python bin/contrast     # WCAG on every palette
+.venv/bin/python bin/drive        # both builds in a real browser at phone width
 ```
 
-Credentials go in an encrypted vault via the Settings tab — never in the repo,
-never in a config file. See **[deploy/](deploy/)** for running it as a server
-with sign-in and remote control.
+The Pi is different: its agent runs on the OS's own `/usr/bin/python3`, which must
+be **Python 3.11+**, with no venv and no packages, so the agent loads from the standard
+library alone. `checks_parity.py` holds it to that, and `deploy/update-pi.sh`
+refuses a Pi whose Python is below the floor. [SITE.md](SITE.md) explains how
+the site is built and how to add a tab; [CLAUDE.md](CLAUDE.md) is the
+contributor's orientation and the rules the gates enforce.
 
-### What you need
+## What's new
 
-- **Python 3.11+** (`tomllib`, and `datetime.fromisoformat` parsing offsets)
-- A **Jandy/Zodiac panel with AqualinkD** for equipment data — optional; the
-  chemistry, dosing and volume tools work without one
-- A **WaterGuru** account and/or **Leslie's** account for lab results — also
-  optional
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**At the pool**
+
+- **Scenes have Stop**, and one button that follows the panel: *Run*
+  while the scene is off, *Stop* while the panel reports it on. Stop
+  switches off what the scene turned on, heaters first and the filter pump
+  last.
+- **Switch off later** in one tap — the filter pump in two hours, a heater
+  in one, or everything — and *everything off* on a schedule, nightly if
+  you like. Both are on poolhound local too, where an idle scene says
+  that Stop shows while it is on, and **Everything off** sits under its
+  circuits.
+- **An alert when anything runs too long** — a scene, a light, the sheer,
+  the spa or a heater still on after 8 hours, however it was turned on.
+  The hours are yours, on Settings › Notifications.
+- **poolhound local presses as the app does** — On and Off go through the
+  Pi, so a heater keeps its cooldown and its automatic off; an Off that
+  does not take is emailed and tried again; and spa mode left on at the
+  wall is switched off after five hours. A stuck air sensor, which blinds
+  the freeze alarm, is emailed too.
+- **Salt cell output from poolhound local** — set it from the page on the
+  house network, under the app's range, cooldown and read-back, and asked
+  about first at 0%.
+- **Scenes and schedules run by the Pi itself**, kept in step with the
+  server, so they carry on with the internet down.
+- **The panel's own programs**, read at a glance and their times changed in
+  place, through a patched AqualinkD that walks the handheld's menus.
+- **AqualinkD's schedules** added, paused and removed from the Control tab.
+- **Pump speed in RPM** on every card, scene and schedule — shown, not set,
+  on a PDA panel, which cannot take the change.
+
+</td>
+<td width="50%" valign="top">
+
+**Under the hood**
+
+- **Renders about three times faster** — a year of data in one second
+  instead of three, on a background thread — and `/api/health` answers
+  repeat polls from a cache in well under a millisecond.
+- **A full security review, fixed**: bounded photo uploads and connections,
+  per-client rate limits, exactly one inline script per page, spreadsheet-safe
+  exports, and every dependency locked with hashes.
+- **Offs are never held back** — not by a cooldown, a rate limit or a flood
+  of ons.
+- **Backups kept 30 days, 8 weeks and 12 months**, with a copy pulled off
+  the machine every night.
+
+</td>
+</tr>
+</table>
 
 ---
 
@@ -329,9 +543,10 @@ measurement of the volume it went into.
 
 ## Setting it up, component by component
 
-The quick start above is the whole thing for one machine. This section is the
-other case: the full deployment, where the pool is in one place, the server is
-in another, and neither trusts the network between them.
+[Getting started](#getting-started) and [DEPLOY.md](DEPLOY.md) are the quick
+route, with the installers doing these steps for you. This section is the long
+one: what each part is and why it is set up that way, where the pool is in one
+place, the server is in another, and neither trusts the network between them.
 
 Work through it in order — each part assumes the one before it is answered.
 Nothing here needs a VPN or a forwarded port; **see [Do I need a
@@ -388,13 +603,16 @@ Any Pi with an Ethernet or Wi-Fi connection to your LAN. It needs to reach the
 panel by wire and your server by HTTPS; it does **not** need to be reachable
 from anywhere.
 
+Raspberry Pi OS bookworm or later already has the Python the agent needs
+(3.11 or newer, standard library only). AqualinkD's scheduler needs `cron`:
+
 ```bash
-sudo apt update && sudo apt install -y python3 cron
-sudo timedatectl set-timezone America/Los_Angeles   # your zone
+sudo apt update && sudo apt install -y cron
 ```
 
-The timezone matters more than it looks: AqualinkD's `sync_panel_time` writes
-the Pi's clock into the panel.
+The time zone matters more than it looks: AqualinkD's `sync_panel_time` writes
+the Pi's clock into the panel. `deploy/install-pi.sh` asks for the zone and
+sets the Pi's clock to it.
 
 > **Nothing writes to the SD card.** Two cards have already died on this board
 > through write wear. The agent keeps its state in `/run`, which is tmpfs, and
@@ -445,18 +663,32 @@ authentication of any kind.** That is why nothing here exposes or proxies it,
 and why the connection is opened outward. See *What this does not protect
 against*.
 
+On the Pi, from a clone of this repository:
+
 ```bash
-sudo useradd -r -s /usr/sbin/nologin poolhound
-sudo mkdir -p /opt/poolhound /etc/poolhound
-sudo rsync -a --exclude .git --exclude .venv ./ /opt/poolhound/
+sudo ./deploy/install-pi.sh
 ```
 
-That hand-rsync is the **first install only**. For every update afterwards use
-`deploy/update-pi.sh`, run from a machine on the house LAN:
+It asks for the server's address, the agent token and the time zone. The
+token is the one the server's `install.sh` generated; on the server,
+`sudo cat deploy/agent.token` prints it. The installer then:
+
+- checks that AqualinkD answers;
+- creates the `poolhound` system user;
+- writes `/etc/poolhound/agent.env` and `/etc/poolhound/agent.token`, both
+  0600, the token owned by `poolhound`;
+- installs and starts the agent through `deploy/update-pi.sh`.
+
+Run it again after `git pull` to update. `--reconfigure` asks the questions
+again.
+
+`deploy/update-pi.sh` does the shipping, and you can also run it from another
+machine on the house LAN, over ssh. That needs passwordless `sudo` for the
+ssh user on the Pi, and `rsync` at both ends:
 
 ```bash
-./deploy/update-pi.sh --check    # what revision is the Pi running?
-./deploy/update-pi.sh            # back up, ship, restart, verify
+PI_HOST=<the Pi's address> ./deploy/update-pi.sh --check   # what revision is the Pi running?
+PI_HOST=<the Pi's address> ./deploy/update-pi.sh           # back up, ship, restart, verify
 ```
 
 It exists because hand-rsyncing is exactly how the agent fell three weeks behind
@@ -465,41 +697,12 @@ take effect because shipping it was a step somebody had to remember. `--check`
 compares the Pi's `REVISION` against your checkout and exits non-zero on a
 mismatch; the first run after that check was written found the agent 34 commits
 behind. `PI_USER` and `PI_KEY` default to the current user and
-`~/.ssh/id_ed25519`.
+`~/.ssh/id_ed25519`. On the Pi itself, `sudo PI_HOST=local ./deploy/update-pi.sh`
+does the same without ssh. It refuses a Pi that `install-pi.sh` has not set up.
 
-Generate a shared token and give it to **both** sides:
-
-```bash
-python3 -c 'import secrets; print(secrets.token_urlsafe(32))' | \
-  sudo tee /etc/poolhound/agent.token
-sudo chmod 600 /etc/poolhound/agent.token
-sudo chown poolhound /etc/poolhound/agent.token
-```
-
-Point it at your server:
-
-```bash
-printf 'POOLHOUND_SERVER=https://pool.example.net\n' | sudo tee /etc/poolhound/agent.env
-printf 'POOLHOUND_AQUALINK=http://127.0.0.1:8000\n' | sudo tee -a /etc/poolhound/agent.env
-sudo chmod 600 /etc/poolhound/agent.env
-```
-
-Test once in the foreground before installing the service:
-
-```bash
-sudo -u poolhound POOLHOUND_SERVER=https://pool.example.net \
-  python3 /opt/poolhound/bin/agent --once
-```
-
-Then install it. There are **three** units, not one, and `deploy/update-pi.sh`
-installs all three, reloads systemd and reports whether the timer came up:
-
-```bash
-PI_HOST=<the Pi's LAN address> PI_KEY=~/.ssh/id_ed25519 ./deploy/update-pi.sh
-PI_HOST=<the Pi's LAN address> PI_KEY=~/.ssh/id_ed25519 ./deploy/update-pi.sh --check
-```
-
-By hand it is:
+There are **three** units, not one. `update-pi.sh` installs all three,
+enables the agent and the timer, reloads systemd and reports whether the
+timer came up. By hand it is:
 
 ```bash
 sudo cp deploy/poolhound-agent.service \
@@ -598,37 +801,29 @@ systemctl show poolhound-agent -p WatchdogTimestamp -p NRestarts
 
 ### 5. The server
 
-Two ways, depending on whether it faces the internet.
-
-**On one machine, no internet.** Nothing more to do:
-
-```bash
-bin/serve        # http://127.0.0.1:8787/
-```
-
-Loopback only, and the three checks in front of every write (Host, Origin and a
-per-process token) are what make that safe. `POOLHOUND_BIND` accepts loopback or
-`0.0.0.0` and nothing else.
-
-**As a real server.** The container binds `0.0.0.0` but its port is
+The container binds `0.0.0.0` but its port is
 `expose`d and **never published** — those two facts have to be read together.
 Everything reaches it through a reverse proxy that terminates TLS and enforces
 sign-in.
 
 ```bash
-cp deploy/server.env.example deploy/server.env   # then fill it in
-./deploy/bootstrap-server.sh                    # builds the host from nothing
-./deploy/bootstrap-server.sh --check            # is any of it actually working
+sudo ./deploy/install.sh        # on the server; DEPLOY.md is the checklist
 ```
 
-The agent token goes here too, at `/etc/poolhound/agent.token` (or wherever
-`POOLHOUND_AGENT_TOKEN_FILE` points), with the same value as on the Pi. An
-unconfigured server **refuses** agent connections rather than accepting
-unauthenticated ones.
+It generates the agent token into `deploy/agent.token` (0600, owned by the
+containers' user), and the stack hands it to poolhound as a compose secret at
+`POOLHOUND_AGENT_TOKEN_FILE`. The Pi holds the same value. An unconfigured
+server **refuses** agent connections rather than accepting unauthenticated
+ones.
 
-Two things `bootstrap-server.sh` deliberately cannot do: create the data share, or
-create the secret store. A script that could recreate your secrets would be a
-script that contains them. See **[deploy/](deploy/)** for the full runbook.
+The author's own server is different: an Azure VM, the history on an Azure
+Files share, the secrets in Key Vault, merged into a stack that runs other
+services. `deploy/bootstrap-server.sh` provisions and verifies that one, and
+**[deploy/README.md](deploy/README.md#the-azure-deployment)** has the steps.
+It creates the share and the vault if they are missing, but **empty**: it
+cannot recreate what was in them. A script that could recreate your secrets
+would be a script that contains them, and the history comes back from a
+backup.
 
 ---
 
@@ -674,7 +869,7 @@ and poolhound compares it with `hmac.compare_digest` *before* it reads any
 identity header:
 
 ```bash
-openssl rand -hex 32        # put it in deploy/server.env as POOLHOUND_PROXY_SECRET
+openssl rand -hex 32        # POOLHOUND_PROXY_SECRET in deploy/.env; install.sh does this for you
 ```
 
 ```caddyfile
@@ -701,8 +896,11 @@ the gap is made visible instead of assumed closed — `/api/health` reports
 `proxy_auth`, and `deploy/bootstrap-server.sh --check` counts an unset secret as
 a **failure** and prints the `openssl` line above. Network isolation is the
 belt-and-braces half: a dedicated docker network with only the proxy attached.
-That lives in the host's compose file, which this repository deliberately does
-not carry, so it is documented rather than done.
+On the author's stack it lives in the host's compose file, which this
+repository does not carry, and it was applied on 2026-10-07: the containers
+that can reach poolhound went from eleven to two, and `--check` grades it.
+The standalone stack (`deploy/compose.yml`) runs nothing else, so it has no
+neighbours to isolate from.
 
 #### Option A — a username and password, no identity provider
 
@@ -808,7 +1006,7 @@ everything else still works:
 | What you have | What you get |
 |---|---|
 | Nothing but the panel | Remote control, equipment history, pump and cell runtimes, the volume calculator, the chemistry reference. Every water measure reads **Unknown** with its target beside it — honestly blank rather than guessed. |
-| A test kit or strips | All of the above, plus targets, doses and the "what to do next" list. Enter results on **Settings → Record a test result**; they reconcile with anything else exactly as the two labs do with each other. |
+| A test kit or strips | All of the above, plus targets, doses and the "what to do next" list. Enter results on **Collection → Record a test result**; they reconcile with anything else exactly as the two labs do with each other. |
 | A WaterGuru pod and/or a Leslie's account | All of the above, collected automatically once a day. |
 
 Verified: an install with only equipment samples — no pod, no store account, no
@@ -907,20 +1105,20 @@ VPN](#why-this-is-safer-than-exposing-it-or-using-a-vpn)**.
 ### Checking it works
 
 ```bash
-curl http://127.0.0.1:8000/api/devices                 # on the Pi: AqualinkD is up
-systemctl status poolhound-agent                       # on the Pi: the agent is connected
-curl -s localhost:8787/api/health | python3 -m json.tool  # on the server
-./deploy/bootstrap-server.sh --check                    # end to end
+curl http://127.0.0.1:8000/api/devices                   # on the Pi: AqualinkD is up
+journalctl -u poolhound-agent -n 20                      # on the Pi: pushing, or why not
+sudo PI_HOST=local ./deploy/update-pi.sh --check         # on the Pi: revision, token, AqualinkD
+curl -s -o /dev/null -w '%{http_code}\n' https://<your host>/   # 200
 ```
 
-`/api/health` reports `agents` — the number of agents currently connected. If
-that is `0` while the service is running, the agent cannot reach the server:
-check the URL in `agent.env`, the TLS certificate, and that both ends hold the
-same token.
-
-On the page itself, the **Pool control** tab says plainly when no agent is
-connected, and disables every button rather than offering controls it cannot
-deliver.
+Signed in, the **Control** tab says plainly when no agent is connected,
+and disables every button rather than offering controls it cannot deliver.
+`/api/health` carries the same count as `agents`, but only for a signed-in
+reader: whether the house is reachable is not a public fact. If no agent
+shows as connected while the service is running, the agent cannot reach the
+server. Check the address in `/etc/poolhound/agent.env` and the TLS
+certificate, and check that both ends hold the same token: a `401` in the
+agent's log means they do not.
 
 
 ## The pieces, in detail
@@ -955,7 +1153,7 @@ flowchart TB
     end
 
     REN["bin/render &mdash; the only thing that makes a page"]
-    SITE["site/index.html &middot; site/admin.html<br/>Poolhound info &middot; Pool control &middot; Pool chemistry &middot; Settings"]
+    SITE["site/index.html &middot; site/admin.html<br/>Poolhound info &middot; Control &middot; Chemistry &middot; Settings"]
 
     AQD -->|HTTP poll| S1
     WGAPI --> S2
@@ -1049,7 +1247,7 @@ it. Concretely:
   | Check | Enforced |
   |---|---|
   | Shape and a well-formed id | `set`, `setpoint`, `heat`, `all_off`, `resync`, `program`, `cron` — nothing else. A `cron` command's every field is rebuilt from known parts (see *AqualinkD's own schedules*) |
-  | Known device | 8 switches and 4 setpoints, by name. `Extra_Aux` — the solar valve — is deliberately absent, so it cannot be commanded at all |
+  | Known device | 8 switches and 5 setpoints, by name. `Extra_Aux` — the solar valve — is deliberately absent, so it cannot be commanded at all |
   | Age | 300 s, so a captured command cannot be replayed later |
   | Replay | ids already executed are refused |
   | Rate | 12 commands a minute |
@@ -1114,7 +1312,7 @@ server holds neither, and rebuilding it loses nothing. See
 | You — chemical additions | when you dose | `chemicals.csv` | the Chemicals tab, or `bin/chem` |
 | You — purchases and stocktakes | when you buy or count | `stock.csv` | the Chemicals tab, or `bin/chem bought` / `bin/chem stocktake` |
 | You — corrections to a bad reading | rarely | `corrections.csv` | the Settings tab |
-| You — a filter or salt cell cleaned | when you clean one | `maintenance.csv` | Home, under Equipment health |
+| You — a filter or salt cell cleaned, the plumbing changed, or the WaterGuru pod's batteries replaced | when you do one | `maintenance.csv` | Home, under Equipment health |
 | *(watchdog)* | every 30 min | email | the server — `/etc/cron.d/poolhound` |
 
 The controller sampler is the one that is not a cron job and not on the server, and
@@ -1279,10 +1477,8 @@ rather than a remembered figure.
 
 ## The web front end
 
-```bash
-bin/render          # writes site/index.html
-bin/serve           # ...and serves it with the write API, on 127.0.0.1:8787
-```
+The server renders the pages (`bin/render`, after every collection and every
+save) and serves them with the write API (`bin/serve`), behind Caddy.
 
 One page, eleven tabs, regenerated at the end of every collection run so it can
 never report something the CSVs do not say. The tab is in the URL hash, so a tab
@@ -1290,20 +1486,21 @@ is linkable, the back button works, and a reload after saving returns you to
 where you were.
 
 The nav is in two groups: the screens that operate the pool, then the ones that
-explain it. Signed in, the page opens on **Pool control**; anonymously it opens
-on **Poolhound info**, which is what the public address is for.
+explain it. Signed in, the page opens on **Home**; anonymously it opens on
+**Poolhound info**, which is what the public address is for. The table is in
+the signed-in nav's order (`render.TAB_ORDER`), under the names the nav shows.
 
 | Tab | What it is | Public |
 |---|---|:--:|
-| **Pool control** | switch the circuits and set the heaters, through the agent | no |
-| **Home** | **what to do next**, current state, what is running right now, trends, lab history, power, and equipment health | no |
-| **Pool chemistry** | the causal reference — what raises and lowers each factor | yes |
+| **Home** | **what to do next**, current state, what is running right now, trends, lab history, power, and equipment health (where you mark the filter or the cell cleaned) | no |
+| **Control** | switch the circuits and set the heaters, through the agent; scenes, schedules, the panel's own programs, and switch off later | no |
+| **Settings** | pool volume, logins, notifications, chemical prices, and where the data comes from | no |
 | **Chemicals** | log a dose, with the effect estimated as you type; what is on the shelf and how long it lasts; what has been added and what it cost, by month, for any period; and what upkeep takes, by week and by year, worked out from this pool's own record | no |
-| **Collection** | every attempt to fetch anything, whether it worked, and whether an alarm was delivered | no |
-| **Settings** | pool volume, credentials, notifications, chemical prices, and where the data comes from | no |
 | **Ask AI** | a question answered against this pool's own record — tuned to its volume, targets and doses rather than pool chemistry in general | no |
+| **Collection** | every attempt to fetch anything, whether it worked, and whether an alarm was delivered; and where you record a test result by hand | no |
 | **Poolhound info** | the public landing page: the three-piece picture above, what this is and what it measures, with screenshots | yes |
-| **Pool Volume Calculator** | any pool's volume from a photo or a stock design; pool and spa separately, with a total | yes |
+| **Volume** | the pool volume calculator: any pool's volume from a photo or a stock design; pool and spa separately, with a total | yes |
+| **Chemistry** | the causal reference — what raises and lowers each factor | yes |
 | **Guide** | what each tab does, whether it is safe, the parts to buy, wiring the Jandy panel, the USB adapter and the AqualinkD settings | yes |
 | **Safety & privacy** | the disclaimer; no support, except for a security report; and what the site keeps, what it sends and to whom | yes |
 
@@ -1335,8 +1532,8 @@ process. Logging a dose and changing the pool volume are writes, and the honest
 options were a form that saves or no form at all — a Save button that quietly
 discards input is worse than a documented command line.
 
-So `bin/serve` runs a small loopback-only server: a handful of POSTs, a health
-check, and static files. No framework, no database, no dependency.
+So `bin/serve` runs a small server: a handful of POSTs, a health check, and
+static files. No framework, no database, no dependency.
 
 **Loopback is not, by itself, a defence.** It is tempting to reason that a socket
 on `127.0.0.1` is unreachable and therefore safe. That is true of the network and
@@ -1522,7 +1719,7 @@ longer than its own usual, and a pump schedule that moved without a poolhound
 command. All of it is `equipment.py`; the physics and the thresholds, and
 which of them are judgements, are in its docstring and in THEORY.md.
 
-### The Pool chemistry tab — the causal reference
+### The Chemistry tab — the causal reference
 
 For each of the six factors: what it is, why it matters, **what raises it and
 what lowers it**, each driver rated dominant / moderate / minor, with the dose
@@ -1535,10 +1732,10 @@ resolution is more calcium rather than a different pH.
 And the **saturation index, computed** rather than quoted: at the water's
 current temperature, at the spa's setpoint, and at the coldest the water has
 been this month, with the oldest reading it rests on named and the labs' own
-figures beside it (THEORY.md has the arithmetic). The tab is public; the
-household's computed index is not — the public build carries the explanation
-and a handbook example pool, and refuses to write a page carrying the private
-card's marker. Home ranks an aggressive index beside low calcium, because both
+figures beside it (THEORY.md has the arithmetic). The tab is public; this
+household's numbers are not — on the public build every figure on the tab is
+computed for a handbook reference pool, labelled as nobody's, and the build
+refuses to write a page carrying the private saturation card's marker. Home ranks an aggressive index beside low calcium, because both
 are damage that does not reverse; a pH-down card says when its dose would tip
 the water aggressive; and the spa scaling or winter water turning aggressive are
 watch items. The assistant is sent the computed index as a fixed field.
@@ -1590,8 +1787,8 @@ configuration where nothing leaves at all. One request shape, so the provider
 is a `base_url` setting rather than a second client. `urllib`: an SDK for one
 POST is not worth the image.
 
-The key is a **vault service** like WaterGuru, Leslie's and SMTP — encrypted
-store on a workstation, Key Vault on the server, set through Settings, never echoed
+The key is a **vault service** like WaterGuru, Leslie's and SMTP — Key Vault on
+the server, or its encrypted store, set through Settings, never echoed
 back. It is deliberately *not* a settable config key, and a check asserts that:
 a secret in the settings map is a secret in `config.toml`, which the rest of
 this product treats as a file it may print.
@@ -1907,10 +2104,11 @@ the total is what the chemistry uses and the split is shown.
 ### HEIC, which is what an iPhone actually writes
 
 Chrome and Firefox cannot decode HEIC at all — the file simply never appears —
-and the EXIF parser only understood JPEG. So the upload goes to the local server,
-which converts with `sips` (shipped with macOS) and reads the EXIF with real
-tools instead of a hand-rolled MakerNote walker in JavaScript. Tags survive the
-conversion, `AccelerationVector` included, so tilt still comes for free.
+and the EXIF parser only understood JPEG. So the upload goes to the server,
+which converts it with Pillow and pillow-heif and reads the EXIF from the
+original, `AccelerationVector` included, so tilt still comes for free. The
+conversion runs in a child process with a memory ceiling per format, so one
+upload cannot take the server down.
 
 Everything is re-encoded to JPEG at 1600px on the way back. Tracing precision is
 limited by how steadily somebody clicks, not by sensor pixels, and it keeps the
@@ -1936,8 +2134,8 @@ colour, so it is asked for rather than guessed at.
 
 ### What your doses actually did
 
-The Pool chemistry tab pairs every logged addition with the reading that followed
-it: predicted change, measured change, and the ratio between them. Until a dose is
+On the signed-in build, the Chemistry tab pairs every logged addition with
+the reading that followed it (the public build says the record is private): predicted change, measured change, and the ratio between them. Until a dose is
 checked against the water, every figure on that page is a textbook number applied
 to an estimated volume — plausible, unverified, and wrong in whichever direction
 this pool happens to differ.
@@ -2093,7 +2291,7 @@ PDA menus, and `docs/JANDY-PROGRAMS.md` has every screen line by line.
 
 **Reading** them: the agent asks AqualinkD to walk the menus once a day (a walk
 holds the panel's menus for about a minute) and reports what it read, with
-AqualinkD's own cron schedules, every 30 minutes. Pool control shows both
+AqualinkD's own cron schedules, every 30 minutes. The Control tab shows both
 under *Programmed on the panel, and in AqualinkD*: a card per programmed
 device, its window drawn on a 24-hour bar with the time now marked, and
 "on now, off at 4:00 PM, in 2 h" written beside it so the bar is never the only
@@ -2139,6 +2337,13 @@ buffer unchecked:
 - **A heater may be switched off, never on.** A cron line fires with nobody
   watching: no authority check, no confirmation, no switch-off afterwards.
   Lighting a heater belongs to poolhound's own schedule, which has all three.
+  **Residual risk:** a cron line may still switch the spa or the filter pump
+  ON, and an enabled heater fires when water flows past it — so cron can light
+  a heater that was left enabled, and toggling either from cron cycles the
+  burner faster than its 300 s cooldown. poolhound's own presses of the pump
+  and spa take the heater's cooldown while the panel reports a heater enabled
+  (`commands.HEATER_FLOW`), and the household max-on covers both heaters; a
+  cron line gets neither, because the agent never sees it fire.
 - **A save never wipes somebody else's edit.** The server refuses one whose
   `expect` is not the Pi's last report; the agent re-reads AqualinkD and
   refuses unless the list there is still that one, then pushes a fresh report
@@ -2155,7 +2360,7 @@ report. Each save is one small write to the Pi's card, of AqualinkD's own file.
 
 **The page says they are different, and recommends the panel's.** The two
 kinds do not know about each other, so equipment scheduled in both is switched
-on two timetables, and one undoes the other. Pool control explains the
+on two timetables, and one undoes the other. The Control tab explains the
 difference, recommends keeping the regular hours in the panel, and shows a
 warning naming any equipment scheduled in both places. The agent sends
 AqualinkD's own device names (`Extra_Aux` is `SOLAR HEAT`) so that the match is
@@ -2164,22 +2369,35 @@ decided.
 
 ### Scenes: several controls in one tap
 
+<a href="docs/screenshots/scenes-light.png"><img src="docs/screenshots/cards/scenes-light.webp" width="640" alt="Two scene cards on the Control tab: Pool and lights, evening, on by the panel's last reading with a Stop button, and Filter, sheer descent and lights, off, with a Run button"></a>
+
 "Filter, sheer descent and pool light." "Spa session: pump, spa, heater to
 102, and off again in two hours." A scene is a named list of ordinary
 commands -- a switch on or off, a heater on or off, a heater's temperature --
 and running one is `/api/control` with `action: "scene"`. `server.command()`
 expands it and issues each step through itself, so every step is validated,
 rate-limited, audited as whoever ran it and checked by the Pi's Guard.
-poolhound local has the same scenes and can make, change, delete and run
-them; the Pi keeps a copy and runs one itself when it is run there or
+poolhound local has the same scenes and can make, change, delete, run and
+stop them; the Pi keeps a copy and runs one itself when it is run there or
 scheduled (*poolhound local and poolhound, kept in step*, below). `scenes.py` decides the order, whatever order it was
 saved in: heaters off, other things off, the pump off last; then the pump on
 first, other things on, temperatures, heaters on last. A scene **stops at the
 first step refused**, so a heater is never started after its pump was
 refused. "Then switch off after" arranges an automatic off for everything the
 scene turned on **except the filter pump**, whose hours belong to the panel's
-program. A scene can be scheduled like any command, and is then fired by the Pi with
-the same ON grace as any schedule.
+program. **Stop** (`action: "scene_stop"`, and `scene/stop` on poolhound
+local) undoes it now: the ordinary off for everything it switched on, heaters
+first and the pump last, the pump included. It carries on past a refused off
+but never switches the pump off while a heater it asked to stop is still on
+(`scenes.run_stop()`, the one statement of that rule for both machines).
+**Run and Stop are one button that follows the panel**: `scenes.running()`
+reads the newest sample and calls a scene running when everything it switches
+on reports on, so a scene pressed at the wall, or half undone by its own
+off-after, shows as what it is. With no fresh reading, or circuits that report
+no state, the card offers both rather than guess. `/api/scenes` and the Pi's
+`/local` view carry it as `running`, and the page re-reads every 30 s and a
+few seconds after a press. A scene can be scheduled like any command, and is
+then fired by the Pi with the same ON grace as any schedule.
 
 ### poolhound local and poolhound, kept in step
 
@@ -2206,7 +2424,7 @@ issues the command through its own path — validated, through the Guard, the
 panel woken first and the result judged by what the panel reports — with `by`
 set to `schedule` or `auto-off`. The server keeps a copy, kept in step, and
 fires nothing once the Pi has synced (*poolhound local and poolhound, kept in
-step*, below).
+step*, above).
 
 The two directions are not treated alike. An **ON** runs only within fifteen
 minutes of its time; later than that — the server was down all evening — it is
@@ -2217,6 +2435,19 @@ raises a **serious** alert. Times are wall-clock times in `config.DEPLOY_TZ`:
 a time that does not exist on the spring-forward night runs once, an hour
 later on the clock; a time that happens twice in the autumn runs once, at the
 first.
+
+<a href="docs/screenshots/switch-off-later-light.png"><img src="docs/screenshots/cards/switch-off-later-light.webp" width="640" alt="The Switch off later card: one-tap buttons for filter pump off in 2 hours, pool heater off in 1 hour, spa heater off in 1 hour and everything off in 2 hours, and menus to pick any off at any delay"></a>
+
+**Switch off later** is the quick way to write a one-off OFF: one tap for
+the filter pump in two hours, either heater in one or everything in two, or
+any off with a delay from 15 minutes to 8 hours. The delay travels as
+`in_min` and is counted on the server's clock, never from a time a browser in
+another zone worked out. **Everything off** (`all_off`, the Control tab's own
+button) can be scheduled like any command — every night at eleven, say. Late,
+it is still sent, because an off is never dropped; refused, it is retried
+until delivered once and then let go, since there is no one device to read
+back and resending it every few minutes would switch off whatever somebody had
+since turned on.
 
 Turning the spa or a heater on can carry **"then off after N hours"**
 (`[schedule.auto_off]`). "Off" is an ordinary command the agent already
@@ -2232,13 +2463,14 @@ sent them to AqualinkD's on/off route, which answers anything but 0 or 1 with
 (`agent.SETPOINT_ROUTE`), and the Control tab's heater cards have On/Off
 beside the temperature. And there is a **household limit**
 that does not depend on anybody choosing it: `[schedule.max_on]`, the spa
-heater at three hours by default, read from what the panel *reports* — so it
+heater at three hours, the pool heater at twelve and spa mode at five by default, read from what
+the panel *reports* — so it
 covers a press at the wall panel or through AqualinkD that this server never
 saw. It acts once per run, and it is not cancellable from the page.
 
 Nothing inside a process can report the process's absence, so the thread's
 liveness is said three ways: `/api/health` carries it from the process that
-owns it, the Pool control tab draws that live, and the tick stamps `alive_at`
+owns it, the Control tab draws that live, and the tick stamps `alive_at`
 into the file, which `bin/watch` — a different process, on cron — alerts on
 when it goes stale.
 
@@ -2402,21 +2634,61 @@ someone should be reserved for cases where waiting until tomorrow costs somethin
 | pH ≥ 8.0 | only about a fifth of the chlorine is still active, and scale starts on the cell |
 | pH ≤ 7.0 | aggressive water, taking calcium out of plaster permanently |
 | Salt below 85% of the cell floor | the cell throttles or stops, which becomes a chlorine problem |
-| WaterGuru reporting RED | the vendor's own most severe assessment |
 
 An alarm that fires for ordinary drift is an alarm that gets dismissed unread,
 which is why these thresholds are set by consequence rather than by distance from
 target. Recovery is announced too, and a standing alarm repeats once a day.
 
+WaterGuru reporting RED is deliberately **not** an alarm. The vendor's status
+rolls the pod and its last lab test into one word, and in practice it was the
+lab half: RED for weeks over alkalinity and calcium from a test sixteen days
+old, which a newer Leslie's test contradicted, mailed SERIOUS every day above
+free chlorine and pH that were both fine.
+
+**The daily status** (`notify.daily`, on by default, email only) replaces it with
+two emails per WaterGuru reading, sent on the first watchdog run after the pod
+reports:
+
+| Email | Carries |
+|---|---|
+| Today's water | free chlorine and pH, each with its verdict and band, and when the pod measured them |
+| Lab results | alkalinity, calcium, cyanuric acid, salt and saturation index from whichever lab tested most recently, each with its verdict, band, source and date (and its age past 14 days); then WaterGuru's status and reasons, naming the test it was judged on and that test's numbers |
+
+Neither is held to `email_min_severity`: a status report asked for daily that
+only arrived on bad days would be the alarm it replaces.
+
+**Choosing and pausing email.** Each group on Settings — sources stopping,
+chemistry, daily status, equipment problems, schedules, the filter, stock, and
+each heater — is a switch `notify()` honours (`watch.GROUPS` holds the
+defaults). A switched-off group is a choice, not a failure: it is never retried
+and never turns a run red.
+
+The **Pause email** card above them pauses mail for 1, 8, 24 or 168 hours or
+until resumed (`mailpause.py`, `notify.paused_until`). Starting a pause emails a
+notice, so everybody on the list knows why it went quiet. While paused:
+
+| Alert | What happens |
+|---|---|
+| Critical, and the urgent alarms that cost equipment or safety by morning: heater with no flow, spa too hot, freeze risk, a schedule that did not switch something off | sent as normal |
+| Everything else that would have been emailed | held in `.mail-held.json`, then listed in ONE email when the pause ends, by hand or by running out |
+| The daily status pair | skipped; the next reading after the pause brings the current pair |
+
+A source going quiet is urgent but is held: it is the noise a pause exists
+for, when somebody is working on the Pi.
+
 **Equipment anomalies** — something wrong this hour that breaks equipment, is
 unsafe, or burns gas for nothing. `anomaly.py` reads them off the same samples,
 each rule a small named function with its severity, its reason and an
-`[anomaly.<rule>]` table that can move its threshold or switch it off:
+`[anomaly.<rule>]` table that can move its threshold or switch it off. The one
+most households will want to change, how long anything may run before it is an
+alert, is on Settings › Notifications:
+
+<a href="docs/screenshots/alerts-light.png"><img src="docs/screenshots/cards/alerts-light.webp" width="640" alt="The Notifications list on Settings: each kind of alert with a tick, and an hours box set to 8 for anything running too long"></a>
 
 | Rule | Severity | Why it will not wait |
 |---|---|---|
 | A heater or the spa on past an absolute limit (spa heater 2 h, pool heater 12 h, spa 4 h) | serious | gas and pump hours; independent of what is usual, because a household that always forgets the spa makes forgetting the usual |
-| A light or the sheer descent left on (8 h) | info | cheap, but nobody meant it |
+| Anything still running — a scene, a light, the sheer, the spa, a heater — past one limit (8 h, set on Settings › Notifications; the filter pump left out) | serious | whatever turned it on, nobody meant it to run all night, and an "info" notice on Home reached nobody at 2 a.m. |
 | On longer than it usually is | info | Equipment health's own judgement, said once |
 | A heater reported firing with the pump stopped | serious | a heat exchanger with no water through it overheats in minutes |
 | A heater firing and the water not warming | serious | failed ignition, no gas, or scale — gas or a lockout for nothing |
@@ -2426,7 +2698,8 @@ each rule a small named function with its severity, its reason and an
 | The pump's draw at one speed moving a quarter within a day | serious | air in the suction or a lost prime (falls); a bearing or debris (rises) |
 | The salt cell asked to produce in low salt or cold water | info | wears the plate coating; the panel reports the output asked for, not given |
 | The pump has not run for a day | serious | no filtration, no chlorine made |
-| A sensor stuck at one value, or reporting the impossible | info | the sampler is wrong, not the pool |
+| The air sensor stuck at one value | serious, always sent | the freeze alarm and the panel's own freeze protection read it, so stuck it blinds both |
+| The water sensor stuck, or any reading impossible | info | the sampler is wrong, not the pool |
 
 Each is said once when it starts and once when it ends, at the same severity —
 the person emailed that the spa was at 106 is the person who needs to hear it
@@ -2446,21 +2719,15 @@ Credentials used to be plaintext files with mode 600, created by hand with
 SMTP credentials never got created, because the friction lands exactly when
 somebody is trying to turn a feature on.
 
-They now go in an **AES-GCM encrypted vault** at `~/.poolhound/vault.enc`,
-entered through the Settings tab, with the key in the **macOS keychain**.
+On the server they are in **Azure Key Vault**, read with the VM's managed
+identity, so the host holds no copy and no key. Anything Key Vault does not hold
+goes in an **AES-GCM encrypted vault** in the container's `/vault` volume,
+entered through the Settings tab, with its key in a 0600 file beside it —
+deliberately not on the share. A copy of the vault without the key is safe;
+anything that can read the directory can read both, and the page says so.
 
-The key location is the whole point. Encrypting a file and leaving its key beside
-it on the same disk protects against nothing — anything that can read one can
-read the other — while looking like security, which is worse than an honest
-plaintext file because it invites people to relax about where the file ends up.
-What makes this real is that the key is held by the OS and unlocked with the
-login password, so the ciphertext can sit in a backup, a Time Machine snapshot or
-an accidentally synced folder without carrying its key along. That is the actual
-threat model: nobody is attacking this machine's RAM, but credential files do get
-backed up and copied.
-
-**What it does not defend against** is anything running as you while the keychain
-is unlocked, which includes poolhound itself. A collector that logs in at two in
+**What it does not defend against** is anything running as the service, which
+includes poolhound itself. A collector that logs in at two in
 the morning needs the password with no human present. That is unavoidable and the
 page says so rather than glossing it.
 
@@ -2479,17 +2746,14 @@ Two channels, configured on the **Settings** tab rather than by editing TOML —
 these are the switches most likely to be changed on a whim, and making that mean
 remembering which key is which is how settings end up never being changed.
 
-**Email** reaches you anywhere, which is the point and also why it is held to a
-higher bar by default: a banner is free to glance past, an email competes with
+**Email** is the one channel. It reaches you anywhere, which is the point and
+also why it is held to a higher bar by default: an email competes with
 everything else on a phone. `serious` sends chlorine, pH and collector failures;
 `info` adds heaters coming on and everything recovering.
 
-**Desktop** is a macOS-only path — `terminal-notifier`, falling back to
-`osascript` — and so reaches nobody on the deployment, which is a Linux
-container. It is kept for running the watchdog by hand on a workstation and
-defaults on, which costs nothing where those binaries do not exist. On the
-server, email is the channel that reaches a person, and the push monitor
-described above is the one that notices when nothing reached anybody at all.
+There was a desktop channel, for running the watchdog on a workstation; it
+reached nobody on the server and is gone. The push monitor described above is
+the one that notices when nothing reached anybody at all.
 
 An alarm email carries the numbers, not just a headline — `Now: FC 0.1 ppm, pH
 8.2, status RED` — because it is read away from the pool where "pH is high" is not
@@ -2505,8 +2769,7 @@ There is a **Send a test email** button, which saves the settings on screen firs
 and then uses them. Finding out that mail was misconfigured at the moment the
 chlorine is gone is the worst possible time to find out.
 
-Email failing does not suppress the desktop notification — verified, along with
-the whole send path, against a local SMTP server.
+The whole send path is verified against a stand-in SMTP server.
 
 ### Two hostnames, and they are not the same hostname
 
@@ -2649,7 +2912,8 @@ section called that was WaterGuru's. These are poolhound's own routes.
 
 There is no API key and no second authentication scheme. **Who** you are is
 settled before the application sees the request — by Caddy and oauth2-proxy on
-the server, or by being on the loopback interface on a workstation — and **what you
+the server, or by being on the loopback interface inside the server's
+container — and **what you
 may do** is then decided by `access.NEEDS`, which is the table below. A route
 that is not in `access.NEEDS` needs `admin`, so a new endpoint is shut until
 somebody deliberately opens it.
@@ -2666,7 +2930,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/control` | POST | `operate` | One command for the queue, validated against `commands.py`. The agent validates it again. May carry `off_after_h` to switch it off again later. `program` changes one of the panel's own programs, checked first against the Pi's last report. `cron` replaces AqualinkD's schedules with the list it carries, refused unless the list it replaces (`expect`) is the one the Pi last reported. |
 | `/api/schedules` | GET | `view` | What is scheduled, what is waiting to be switched off, what ran and what was missed, and whether the scheduler thread is alive. |
 | `/api/scenes` | GET | `view` | Every scene — several controls in one tap — in words, in the order it runs, with what "then off after" switches off, and the templates the form offers. |
-| `/api/scene` | POST | `operate` | Save a scene: a name, up to ten steps (a switch on or off, a heater on or off, a heater's temperature) and an optional off-after. Validated step by step against `commands.py` now; run in a fixed safe order whatever order it was saved in. Running one is `/api/control` with `action: "scene"`. |
+| `/api/scene` | POST | `operate` | Save a scene: a name, up to ten steps (a switch on or off, a heater on or off, a heater's temperature, or another setpoint such as the pump's speed) and an optional off-after. Validated step by step against `commands.py` now; run in a fixed safe order whatever order it was saved in. Running one is `/api/control` with `action: "scene"`. |
 | `/api/scene/delete` | POST | `operate` | Delete a scene. A schedule that runs it then does nothing, and says so. |
 | `/api/panel-schedules` | GET | `view` | The panel's own programs and AqualinkD's cron schedules, as the Pi last reported them, each described in words. Read-only: neither is edited here. See `docs/JANDY-PROGRAMS.md`. |
 | `/api/schedule` | POST | `operate` | Add a schedule: one command, once or daily/weekdays/weekends at a time in the pool's zone. Validated now, issued later through `/api/control`'s own path. |
@@ -2680,13 +2944,14 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/reading` | POST | `operate` | A test you ran yourself: strip, drop kit or pool shop. Lands in `manual.csv`. |
 | `/api/lab-correction` | POST | `operate` | Drop or override one lab reading. Appends to `corrections.csv`; never edits the lab's own file. |
 | `/api/pool-shape` | POST | `operate` | **Saves** the traced outline and the volume it implies. |
-| `/api/maintenance` | POST | `operate` | Mark the filter or the salt cell cleaned. Appends to `maintenance.csv`, and restarts the baseline Equipment health judges that part against. |
+| `/api/maintenance` | POST | `operate` | Mark the filter or the salt cell cleaned, the plumbing changed, or the WaterGuru pod's batteries replaced. Appends to `maintenance.csv`; a cleaning or plumbing change restarts the baseline Equipment health judges that part against, and pod batteries restart nothing. |
 | `/api/refresh` | POST | `operate` | Run a collector now. |
 | `/api/ask` | POST | `operate` | Put a question to the model, with the context `assistant.context()` builds. `operate` rather than `view` because it spends money and sends this pool's readings to a third party. |
 | `/api/settings` | POST | `admin` | Write `config.toml`. Audited with the values, not just the key names. |
 | `/api/credential` | POST | `admin` | Store or forget one login. Never reads one back. |
 | `/api/credential/import` | POST | `admin` | Move the legacy mode-600 files into the encrypted store. |
 | `/api/notify-test` | POST | `admin` | Send a test notification. |
+| `/api/notify-pause` | GET, POST | `admin` | Whether email is paused; pause it for 1, 8, 24 or 168 hours or until resumed, or resume it and send the summary of what was held. |
 | `/api/export` | GET | `admin` | The whole history as a zip. |
 | `/api/export/<name>` | GET | `admin` | One file from it — the list is `server.EXPORTABLE`. |
 
@@ -2710,11 +2975,20 @@ whole of the protocol, and `docs/AGENT-PROTOCOL.md` is the reference:
 | Route | Method | What it does |
 |---|---|---|
 | `/api/agent/commands` | GET | The long-lived outbound stream the Pi holds open. Commands travel back down it. |
-| `/api/agent/sample` | POST | One controller sample. A stored sample re-renders both builds. |
+| `/api/agent/sample` | POST | One controller sample. Stored at once; the pages are re-rendered in the background, at most once per `renderer.SAMPLE_INTERVAL_S` (five minutes), however many samples arrive. |
 | `/api/agent/ack` | POST | What the agent did with a command, and what the panel said. |
 | `/api/agent/note` | POST | Which circuits changed and, when a door claimed it, which door: the story beside a sample, kept out of `samples.csv`. |
 | `/api/agent/sync` | POST | Scenes and schedules, kept in step with the Pi, which runs them (`docs/LOCAL-AND-SYNC.md`). First fingerprints only (`{"same": true}` ends it); then both lists, merged with the later change winning, and the settings the Pi needs. The stream carries `{"type": "sync"}` when the server's side changed. |
 | `/api/agent/schedules` | POST | Both kinds of equipment schedule as the Pi read them — the panel's own programs and AqualinkD's cron schedules — every 30 minutes, and at once when a program change finishes, carrying the panel's own answer to it. A snapshot, replaced whole, in `panel_schedules.json`. |
+
+One more sits under `/api/agent/` so it gets past Caddy's sign-in without a
+browser, but it is not the Pi's. It takes a token of its own, the Key Vault
+secret `poolhound-pod-read-token`, and the agent's token does not open it.
+With no such secret it is closed:
+
+| Route | Method | What it does |
+|---|---|---|
+| `/api/agent/pod` | GET | The WaterGuru pod's battery, signal, MAC and last connection, from the newest saved pull in `data/raw/`, so asking costs WaterGuru nothing. Read only. netinventory reads it to show the pod on its Batteries page. |
 
 
 ## Data
@@ -2737,8 +3011,11 @@ data/stock.csv      manual         a purchase (with what was paid) or a count of
                                    something poured into the pool
 data/corrections.csv on a mistake  drops and field overrides, append-only.
                                    Applied at load; the lab file is untouched
-data/maintenance.csv on a cleaning filter or salt cell cleaned, append-only;
-                                   restarts that part's Equipment health baseline
+data/maintenance.csv on a cleaning filter or salt cell cleaned, or the plumbing
+                                   changed (note required), append-only; restarts
+                                   that part's Equipment health baseline, and a
+                                   plumbing change restarts both; new pod
+                                   batteries are recorded and restart nothing
 data/audit.csv      every write    who changed what, and to what value
 data/wg_targets.csv on change      WaterGuru's own targets for this pool
 data/pool_shape.json on save       the traced pool and spa outline — the only
@@ -2786,7 +3063,7 @@ the whole copy.
 |---|---|
 | RPO | 24 h — one nightly tarball |
 | RTO | minutes — untar into the share and render |
-| Retention | 30 days, pruned by the job, because a disk that fills is an outage |
+| Retention | 30 days of dailies, then 8 weeklies and 12 monthlies, pruned by the job, because a disk that fills is an outage |
 | Recoverable | a corrupting write, a bad migration, a mistaken delete, the share being lost |
 | **Not** recoverable | the whole VM going away with its local disk |
 
@@ -2811,28 +3088,32 @@ the data. `config/config.toml` is ignored for the same reason —
 ## Operating it
 
 ```bash
-bin/serve                                     # the UI, with saving enabled
-bin/render                                    # regenerate the page only
-
-# on the server
-ssh -F /tmp/poolhound-ssh.config "$SERVER_IP"          # az ssh config mints the cert
-sudo docker compose -f $STACK/compose.yml logs poolhound --tail 50
-sudo grep poolhound /var/log/syslog | tail            # did cron fire
-./deploy/bootstrap-server.sh --check                   # is any of it actually working
+# on the server, in the checkout (the standalone stack)
+sudo docker compose -f deploy/compose.yml logs poolhound --tail 50
+sudo tail -n 50 /var/log/poolhound-cron.log           # what the collectors did
+sudo ./deploy/install-cron.sh --check                 # is the schedule this checkout's
+git pull && sudo ./deploy/install.sh                  # update
 
 # on the Pi
 systemctl status poolhound-agent
 journalctl -u poolhound-agent -n 50
+sudo PI_HOST=local ./deploy/update-pi.sh --check      # revision, token, AqualinkD
 ```
 
-Credentials are in **Azure Key Vault** on the server, read through the VM's managed
-identity, and in the encrypted vault on a workstation. The legacy plaintext
+The author's Azure deployment is operated from a workstation instead:
+`ssh -F ~/.ssh/poolhound/ssh.config "$SERVER_IP"` (`az ssh config` mints the
+certificate), `$STACK/compose.yml` in place of `deploy/compose.yml`, and
+`./deploy/bootstrap-server.sh --check`, which grades all of it.
+
+Credentials are in the encrypted vault in the container's `/vault` volume,
+written from the Settings tab. On the Azure deployment, **Azure Key Vault** is
+read first, through the VM's managed identity. The legacy plaintext
 files `~/.waterguru` and `~/.leslies` — two lines each, email then
 password, **mode 600** — are still read if present. Never in this repo, never printed, and the collectors
 refuse to run against a file others can read rather than using it anyway.
 
-An exit code of 1 from the sampler is usually the Pi being briefly unreachable
-over wifi. That is a gap in the data, and it stays a gap: runtime is integrated
+When the Pi is briefly unreachable, over Wi-Fi or during a restart, no sample
+arrives. That is a gap in the data, and it stays a gap: runtime is integrated
 from the interval each sample represents, capped at 20 minutes, so an outage
 never becomes fictional pump hours.
 
@@ -2873,11 +3154,12 @@ poolhound/
   chem.py               the command-line dose log
   pool_shape.py         THE volume arithmetic: outlines, slices, ledge, spa
   templates.py          stock pool shapes, as unit outlines
-  render.py             loaders, charts, the Home tab, and the page shell
+  render.py             loaders, charts, the Home tab, and the page shell;
+                        the page itself is page/template.html, filled by fill()
   info.py               Poolhound info — the public landing page
   assistant.py          Ask — the context it sends, and the provider client
   collection.py         Collection — every fetch, and whether alerts landed
-  chemistry.py          the Pool chemistry tab
+  chemistry.py          the Chemistry tab
   upkeep.py             what keeping it balanced takes, by week and by year
   fit.py                what moves this pool: THEORY.md's coefficients,
                         fitted, each graded measured / combined / not yet
@@ -2889,7 +3171,7 @@ poolhound/
   stock.py              what is on the shelf, and how long it lasts
   help.py               the Guide tab: what each tab does, then the wiring
   policies.py           Safety & privacy: the disclaimer, no support, privacy
-  panels.py             the Pool control, Chemicals, Settings and volume tabs
+  panels.py             the Control, Chemicals, Settings and volume tabs
   style.py              the stylesheet, shared by every tab
   icons.py              inline SVG icons; nothing is fetched from a CDN
   commands.py           THE command vocabulary, shared by server and agent
@@ -2897,12 +3179,12 @@ poolhound/
   schedule.py           commands that wait for a time, the auto-off, and
                         the household max-on net; run on the Pi (pirunner),
                         mirrored and alerted on by a thread in bin/serve
-  schedule_ui.py        the schedule section of Pool control, and its script
+  schedule_ui.py        the schedule section of Control, and its script
   programs.py           the panel's own programs and AqualinkD's schedules:
                         their shape, shared by the agent and the server
-  programs_ui.py        Pool control's section showing both, and its script
+  programs_ui.py        Control's section showing both, and its script
   scenes.py             scenes: several controls in one tap, their safe order
-  scenes_ui.py          Pool control's Scenes section and its editor
+  scenes_ui.py          Control's Scenes section and its editor
   syncdefs.py           how two copies of the scenes and schedules merge:
                         last update wins, deletions as dated markers
   sync.py               the exchange that keeps the Pi and the server in step,
@@ -2918,8 +3200,15 @@ poolhound/
   audit.py              who did what, append-only, on the share
   corrections.py        overrides for readings that are wrong
   locking.py            one writer at a time; header migration lives here too
+  httpread.py           THE way a reply from outside is read: up to a ceiling
+  memwatch.py           the serving process's real peak, read inside the container
+  caddycheck.py         is the running proxy gating exactly the private routes?
+  csvcache.py           each CSV parsed once per process; an append read as one
+  renderer.py           the serving process's render thread: writes mark the
+                        pages dirty, one thread renders them, failures kept
   watch.py              notices a collector has stopped, and says so
   mail.py               THE alert email: one input, text and HTML of it
+  mailpause.py          pausing email, and the one summary of what it held
   vault.py              encrypted credentials; Key Vault on the server
   selftest.py           the runner, and the checks that grew up in it
   contrast.py           the palette checker, over all four palettes
@@ -2927,6 +3216,7 @@ poolhound/
   switchlog.py          every circuit change the samples witnessed, and
                         which of them a command of ours accounts for
   brand.py              THE mark: masthead, favicon, diagrams, README
+  markup.py             THE escaping helper, and JSON safe inside a <script>
 
   seams.py              which module owns which fact, checked not asserted
   inventory.py          every "this is all of them" list, against what is
@@ -2944,18 +3234,30 @@ poolhound/
   checks_gates.py       routes, roles, Caddy, and the two builds' boundary
   checks_lowsev.py      the long tail, each one a defect that shipped
   checks_mail.py        the alert email: both renderings, and no palette
+  checks_parity.py      the gates against the machines: the image's Python, pins
+                        and Node, the Pi agent on the standard library alone,
+                        and the oldest Python the README promises
   checks_photo.py       the tracer, EXIF, HEIC and what is stripped
   checks_render_data.py the loaders, against data shaped to break them
+  checks_review_deploy.py  the deploy, the lockfile, backups, vault and cadence
   checks_saturation.py  the saturation index against the handbook, and the
                         household figure kept off the public page
   checks_switchlog.py   who switched what, and the ways that goes wrong
   checks_schedule.py    daylight saving, missed runs, auto-off, the net
   checks_programs.py    the panel-programs snapshot: shape, refusal, words
   checks_heaters.py     a heater's own switch, and a temperature that arrives
+  checks_pumpspeed.py   pump speed: shown, not set, on a PDA panel; a stopped pump's
+                        0, not an event, and the card that says the current speed
+  checks_local_page.py  poolhound local: the salt cell's Set, reloading the page,
+                        and the Pi serving the same page these checks read
   checks_scenes.py      scenes: their order, refusals, the pump, stopping short
   checks_cron.py        saving AqualinkD's schedules: rebuilt fields, stale pages, read-back
   checks_sync.py        poolhound local and poolhound in step: merge, one runner, the card
+  checks_review_pi.py   the Pi's review findings: offs never held, everything off,
+                        hand-overs rebuilt, the unit, the patch, the local page
   checks_upkeep.py      the acid balance, the salt trend, what follows
+  checks_review_page.py the page review: one inline script, the public build's
+                        figures, the saved shape, escaping, the page script
   checks_equipment.py   the filter, cell and heater estimators, and refusal
   checks_anomaly.py     each anomaly rule fires on its fault and not on an
                         ordinary pool; said once, and once when it ends
@@ -2963,6 +3265,12 @@ poolhound/
   checks_vault.py       the credential store, and its isolation
   checks_weather.py     what weather sends, which day is a day, which source
                         wins — against the synthetic responses in fixtures/
+  checks_review_server.py  the exposed edges: public routes, body caps,
+                        secrets, budgets, exports
+  checks_review_integration.py  where the review's streams met: an OFF never
+                        held by an ON flood, the stale-token wording
+  checks_review_perf.py the performance review: each file parsed once and read
+                        fresh after a write, renders off the request path
 
 config/
   config.example.toml   the template that ships

@@ -30,6 +30,10 @@ if not _go:
 # how bin/watch came to die on every run for weeks with nothing saying so.
 # Counting the rows before and after is what separates "it ran" from "it
 # worked": a pull that returns 200 and adds nothing is a different event.
+# What the run changed, by content, so a pull that added nothing renders
+# nothing -- and one that changed any file the pages read renders both.
+_files = ("readings.csv", "lab.csv", "wg_targets.csv")
+_before = runlog.fingerprint(*_files)
 with runlog.Run("wg-collect", by=_by) as _r:
     before = runlog.row_count("readings.csv")
     rc = collect_wg.main() if hasattr(collect_wg, "main") else 0
@@ -38,13 +42,17 @@ with runlog.Run("wg-collect", by=_by) as _r:
     _r.detail = ("WaterGuru: " + (f"{_r.added} new row(s)" if _r.added
                  else "nothing new — the vendor returned what we already had"))
 
-# Re-render the dashboard so the page never lags the data it reports on. A
-# failure here must not fail the collection — the CSV row is the thing that
-# cannot be recovered later; the HTML can always be rebuilt with bin/render.
-try:
-    from poolhound import render
-    render.build()
-except Exception as e:
-    print(f"  (render skipped: {e})", file=sys.stderr)
+# Re-render so the pages never lag the data they report on -- BOTH of them,
+# and only when the run changed something. This rendered admin.html alone, on
+# every run, so a pull that added nothing cost a render and a pull that did
+# add something left the public page at whatever cron last drew. A failure
+# here must not fail the collection: the CSV row is the thing that cannot be
+# recovered later; the HTML can always be rebuilt with bin/render.
+if runlog.fingerprint(*_files) != _before:
+    try:
+        from poolhound import render
+        render.build_all()
+    except Exception as e:
+        print(f"  (render skipped: {e})", file=sys.stderr)
 
 sys.exit(rc)

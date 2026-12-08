@@ -263,3 +263,360 @@ def t_the_image_carries_every_runtime_asset():
                    for c in copied))
     check(f"every runtime asset is COPYed into the image ({len(uncopied)} not)",
           uncopied, [])
+
+
+def _red_reading():
+    """The reading that prompted this: RED from WaterGuru with the pod's two
+    numbers fine, and the reasons only in the lab measures."""
+    latest = {"free_cl": "4.7", "ph": "7.6", "status": "RED",
+              "alerts": "Total Alkalinity low; Calcium Hardness low; "
+                        "Saturation index very low"}
+    lab = {"ta": {"value": 48.0, "source": "WaterGuru", "measured": "2026-10-03"},
+           "ch": {"value": 180.0, "source": "WaterGuru", "measured": "2026-10-03"},
+           "cya": {"value": 50.0, "source": "WaterGuru", "measured": "2026-10-03"},
+           "salt": {"value": 2400.0, "source": "WaterGuru", "measured": "2026-10-03"},
+           "saturation_index": {"value": -0.8, "source": "WaterGuru",
+                                "measured": "2026-10-03"}}
+    return latest, lab
+
+
+def t_a_chemistry_alarm_names_the_reading_that_is_wrong():
+    """SERIOUS above three numbers that were all fine.
+
+    MEASURED: "WaterGuru is reporting RED" arrived with free chlorine 4.7, pH
+    7.6 and the status -- and the vendor's reasons were alkalinity, calcium and
+    the saturation index, none of which the email showed. Every measure now
+    travels with its band and a verdict that leads the row.
+    """
+    from . import watch
+    from .render import targets
+    print("\n  watch — the chemistry email shows every reading and its range")
+    latest, lab = _red_reading()
+    facts, off = watch.chemistry_facts(latest, lab, targets(lab, "salt_cell"))
+    rows = dict(facts)
+    for name in ("Free chlorine", "pH", "Alkalinity", "Calcium", "Cyanuric acid",
+                 "Salt", "Saturation index"):
+        check(f"it carries {name}", name in rows, True)
+    check("each measure states its target",
+          all("target" in v for k, v in facts), True)
+    check("the fine one says so first", rows["pH"].startswith("OK"), True)
+    check("the low one says so first", rows["Alkalinity"].startswith("LOW"), True)
+    check("a lab value carries its date", "3 Oct" in rows["Calcium"], True)
+    check("and the ones outside their band are named",
+          off, ["Alkalinity (low)", "Calcium (low)", "Salt (low)",
+                "Saturation index (low)"])
+
+
+def t_one_reading_is_one_email():
+    """Two alarms about one reading were two emails.
+
+    High pH and low salt each sent their own message, with its own headline
+    and the same readings. They are now one, and both alarms are recorded as
+    told by it -- so neither comes back as "new" on the next run.
+    """
+    from . import watch
+    print("\n  watch — one chemistry email per run, however many alarms")
+    latest, lab = _red_reading()
+    latest = dict(latest, ph="8.1")
+    sent, state = [], {}
+    files = {"readings.csv": [dict(latest, measured="2026-10-16T09:00:00-0700")],
+             "lab.csv": [], "leslies.csv": [], "samples.csv": []}
+    saved = {n: getattr(watch, n) for n in
+             ("rows", "best_lab", "collector_health", "notify", "load_state",
+              "save_state", "_watch_schedule", "_watch_anomalies")}
+    try:
+        watch.rows = lambda name: files.get(name, [])
+        watch.best_lab = lambda *a, **k: lab
+        watch.collector_health = lambda *a: []
+        watch.notify = lambda **k: sent.append(k) or True
+        watch.load_state = lambda cfg: state
+        watch.save_state = lambda cfg, st: None
+        watch._watch_schedule = watch._watch_anomalies = lambda *a, **k: (0, 0, 0)
+        cfg = {"notify": {"filter": False}, "pool": {"sanitiser": "salt_cell"}}
+        import datetime as dt
+        now = dt.datetime(2026, 10, 16, 9, 30)
+        rc, tally = watch._run(cfg, now, True, False)
+        check("two alarms are one email", len(sent), 1)
+        k = sent[0] if sent else {}
+        check("its headline counts the rest",
+              k.get("title", "").endswith(", and 1 more"), True)
+        check("it carries both alarms",
+              all(w in k.get("message", "") for w in ("Salt is", "pH is")), True)
+        check("both are recorded as told",
+              sorted(r["last_notified"] is not None
+                     for r in state["chemistry"].values()), [True, True])
+        sent.clear()
+        watch._run(cfg, now + dt.timedelta(minutes=30), True, False)
+        check("and the next run says nothing new", len(sent), 0)
+        files["readings.csv"] = [{"measured": "2026-10-17T09:00:00-0700",
+                                  "free_cl": "4.0", "ph": "7.5", "status": "GREEN"}]
+        watch._run(cfg, now + dt.timedelta(hours=1), True, False)
+        check("recovery is one email too", len(sent), 1)
+        check("and names what recovered",
+              "No longer in alarm: pH" in (sent[0].get("message", "") if sent else ""),
+              True)
+    finally:
+        for n, f in saved.items():
+            setattr(watch, n, f)
+
+
+def t_waterguru_red_is_not_an_alarm():
+    """SERIOUS every day over a status the pool did not earn.
+
+    MEASURED: WaterGuru sat at RED from 30 Sep over alkalinity 45 and calcium
+    from its own lab test, while Leslie's measured alkalinity 86 on 10 Oct, and
+    free chlorine 4.7 and pH 7.6 were both fine. The vendor's roll-up is now
+    reported in the daily lab email and is never an alarm on its own.
+    """
+    from . import watch
+    from .render import targets
+    print("\n  watch — WaterGuru's RED alone raises no alarm")
+    latest = {"free_cl": "4.7", "ph": "7.6", "status": "RED",
+              "alerts": "Total Alkalinity low; Calcium Hardness low"}
+    lab = {"salt": {"value": 3690.0, "source": "Leslie's", "measured": "2026-10-10"},
+           "cya": {"value": 38.0, "source": "Leslie's", "measured": "2026-10-10"}}
+    check("a RED reading with every measure fine raises nothing",
+          watch.chemistry_alarms(latest, lab, targets(lab, "salt_cell")), [])
+
+
+def _daily_files():
+    """A RED reading whose lab half comes from a WaterGuru test that a newer
+    Leslie's test has overtaken -- the shape of the mail that prompted this."""
+    return {
+        "readings.csv": [{"measured": "2026-10-15T19:32:03Z", "free_cl": "4.7",
+                          "ph": "7.6", "water_temp": "66", "status": "RED",
+                          "alerts": "Total Alkalinity low; Calcium Hardness low"}],
+        "lab.csv": [{"measured": "2026-09-30T21:23:52Z", "ta": "45", "ch": "292",
+                     "cya": "35", "salt": "3838"}],
+        "leslies.csv": [{"measured": "2026-10-10", "ta": "86", "ch": "291",
+                         "cya": "38", "salt": "3690",
+                         "sanitizer": "Salt 3000-4000"}],
+    }
+
+
+def _run_daily(files, state, outcome=True):
+    """_daily_status against fixture files, with the SMTP send captured."""
+    from . import watch
+    import datetime as dt
+    sent = []
+    saved = {n: getattr(watch, n) for n in
+             ("rows", "send_email", "notifications_disabled")}
+    try:
+        watch.rows = lambda name: files.get(name, [])
+        watch.send_email = lambda cfg, a: (sent.append(a) or (outcome, None))
+        watch.notifications_disabled = lambda: False
+        cfg = {"notify": {"email": True}, "pool": {"sanitiser": "salt_cell"}}
+        tally = watch._daily_status(cfg, dt.datetime(2026, 10, 16, 17, 30),
+                                    state, True)
+    finally:
+        for n, f in saved.items():
+            setattr(watch, n, f)
+    return sent, tally
+
+
+def t_the_daily_status_is_two_emails():
+    """One email for what the pod measured today, one for the lab results.
+
+    The RED alarm mixed the two: a SERIOUS headline about the lab test above
+    the pod's free chlorine and pH, with no band and no date for anything. The
+    pod email carries only free chlorine and pH; the lab email carries every
+    lab measure with its band, source and date, and WaterGuru's status with
+    the test it was judged on.
+    """
+    print("\n  watch — the daily status splits the pod from the lab")
+    sent, _ = _run_daily(_daily_files(), {})
+    check("two emails", len(sent), 2)
+    if len(sent) != 2:
+        return
+    water, lab = (dict(a.rows()) for a in sent)
+    check("the pod email carries free chlorine and pH",
+          ["Free chlorine", "pH"], [k for k in water if k in ("Free chlorine", "pH")])
+    check("each with its band", all("target" in water[k]
+                                    for k in ("Free chlorine", "pH")), True)
+    check("and nothing from the lab, or the vendor's status",
+          [k for k in water if k in ("Alkalinity", "Calcium", "WaterGuru status")], [])
+    check("the lab email carries alkalinity from the newer test",
+          lab.get("Alkalinity", "").startswith("OK · 86 ppm"), True)
+    check("dated and attributed", "Leslie's, 10 Oct" in lab.get("Alkalinity", ""),
+          True)
+    check("WaterGuru's status is there with its reasons",
+          lab.get("WaterGuru status", "").startswith("RED · Total Alkalinity low"),
+          True)
+    check("and the test it was judged on, with that test's number",
+          "lab test of 30 Sep (alkalinity 45" in sent[1].detail, True)
+    check("neither is SERIOUS when nothing is out of range",
+          [a.severity for a in sent], ["info", "info"])
+
+
+def t_the_daily_status_is_sent_once_per_reading():
+    """Twice an hour is not daily.
+
+    The watchdog runs every thirty minutes; the pair goes out on the first run
+    after a reading and not again until the next one. A send that failed is
+    offered again, for the reason every branch in watch.py gives.
+    """
+    print("\n  watch — the daily status goes once per reading, and retries")
+    files, state = _daily_files(), {}
+    _, tally = _run_daily(files, state, outcome=False)
+    check("an undelivered pair is counted undelivered", tally, (2, 0, 2))
+    again, _ = _run_daily(files, state)
+    check("and offered again", len(again), 2)
+    quiet, _ = _run_daily(files, state)
+    check("but once delivered, not again for the same reading", len(quiet), 0)
+    files["readings.csv"] = [dict(files["readings.csv"][0],
+                                  measured="2026-10-16T19:32:03Z")]
+    nxt, _ = _run_daily(files, state)
+    check("and the next reading brings the next pair", len(nxt), 2)
+
+
+def _paused_cfg(tmp, until):
+    return {"notify": {"email": True, "email_min_severity": "info",
+                       "paused_until": until,
+                       "paused_since": "2026-10-16T12:00-07:00"},
+            "paths": {"data": tmp}}
+
+
+def _with_tmp_data(fn):
+    """Run fn(tmp) with POOLHOUND_DATA pointed at a scratch directory, and the
+    SMTP send captured rather than made."""
+    import os, tempfile
+    from . import watch
+    sent = []
+    old_env = os.environ.get("POOLHOUND_DATA")
+    saved = {n: getattr(watch, n) for n in ("send_email", "notifications_disabled")}
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["POOLHOUND_DATA"] = tmp
+        watch.send_email = lambda cfg, a, urgent=None: (sent.append(a) or (True, None))
+        watch.notifications_disabled = lambda: False
+        try:
+            fn(tmp, sent)
+        finally:
+            for n, f in saved.items():
+                setattr(watch, n, f)
+            if old_env is None:
+                os.environ.pop("POOLHOUND_DATA", None)
+            else:
+                os.environ["POOLHOUND_DATA"] = old_env
+
+
+def t_a_pause_holds_alerts_and_sends_one_summary():
+    """Asked for: pause email for a while, like the PetDoor's quiet hours --
+    but a pause that loses a week of alerts is one nobody can trust, so what
+    it holds is listed in one email when it ends, and the alarms that cost
+    equipment or safety by morning get through regardless."""
+    from . import watch, mailpause
+    print("\n  mail — a pause holds alerts, lets critical through, and summarises")
+
+    def body(tmp, sent):
+        cfg = _paused_cfg(tmp, mailpause.FOREVER)
+        ok = watch.notify(title="WaterGuru has stopped", message="m", cfg=cfg,
+                          severity="serious", urgent=True)
+        check("a held alert counts as handled, not as a failed send", ok, True)
+        check("and is not mailed", len(sent), 0)
+        check("it is on the held list",
+              [i["title"] for i in mailpause.held(cfg)], ["WaterGuru has stopped"])
+        watch.notify(title="Free chlorine is 0.2 ppm", message="m", cfg=cfg,
+                     severity="critical")
+        check("a critical alarm still sends", [a.subject for a in sent],
+              ["Free chlorine is 0.2 ppm"])
+        watch.notify(title="Spa is too hot", message="m", cfg=cfg,
+                     severity="serious", through_pause=True)
+        check("so does one its caller says must get through", len(sent), 2)
+        sent.clear()
+        n, ok, _ = mailpause.flush(cfg, lambda a: (sent.append(a) or (True, None)))
+        check("no summary while still paused", (n, len(sent)), (0, 0))
+        cfg = _paused_cfg(tmp, "2020-01-01T00:00-08:00")      # long over
+        check("a pause in the past is over", mailpause.paused(cfg), False)
+        n, ok, _ = mailpause.flush(cfg, lambda a: (sent.append(a) or (True, None)))
+        check("once over, ONE summary", (n, len(sent)), (1, 1))
+        check("naming what was held",
+              [v for _, v in sent[0].facts] if sent else [], ["WaterGuru has stopped"])
+        check("and the list is cleared", mailpause.held(cfg), [])
+    _with_tmp_data(body)
+
+
+def t_a_failed_summary_is_offered_again():
+    """The held list is cleared only by a summary that was delivered."""
+    from . import mailpause
+    print("\n  mail — an undelivered summary keeps the held list")
+
+    def body(tmp, sent):
+        cfg = _paused_cfg(tmp, "")
+        mailpause.hold(cfg, "Pool heater came on")
+        mailpause.flush(cfg, lambda a: (False, "relay refused"))
+        check("still held after a failed send",
+              [i["title"] for i in mailpause.held(cfg)], ["Pool heater came on"])
+    _with_tmp_data(body)
+
+
+def t_a_pause_is_only_what_the_page_offers():
+    """1, 8, 24 or 168 hours, or until resumed -- a duration nobody chose is
+    refused rather than clamped into one they did not."""
+    from . import mailpause
+    import datetime as dt
+    print("\n  mail — pause durations")
+    now = dt.datetime(2026, 10, 16, 12, 0)
+    u = mailpause.updates_for(hours=8, now=now)
+    t = mailpause._parse(u[("notify", "paused_until")])
+    check("eight hours is eight hours", t, now + dt.timedelta(hours=8))
+    check("until resumed is its own word",
+          mailpause.updates_for(forever=True, now=now)[("notify", "paused_until")],
+          mailpause.FOREVER)
+    check("resume clears both",
+          set(mailpause.updates_for(resume=True).values()), {""})
+    try:
+        mailpause.updates_for(hours=5, now=now)
+        refused = False
+    except ValueError:
+        refused = True
+    check("five hours is refused", refused, True)
+
+
+def t_a_switched_off_group_is_a_choice_not_a_failure():
+    """Settings > What is worth telling you about. "A source stops reporting"
+    was a checkbox that nothing read; every group is now one notify() honours,
+    and an unwanted alert is handled -- not retried every run as undelivered."""
+    from . import watch
+    print("\n  mail — a group switched off sends nothing and fails nothing")
+
+    def body(tmp, sent):
+        cfg = {"notify": {"email": True, "email_min_severity": "info",
+                          "collectors": False},
+               "paths": {"data": tmp}}
+        ok = watch.notify(title="WaterGuru has stopped", message="m", cfg=cfg,
+                          severity="serious", group="collectors")
+        check("handled", ok, True)
+        check("and not sent", len(sent), 0)
+        watch.notify(title="Spa heater came on", message="m", cfg=cfg,
+                     severity="info", group="anomalies")
+        check("another group still sends", len(sent), 1)
+    _with_tmp_data(body)
+
+
+def t_a_reading_is_drawn_on_its_range():
+    """Asked for: colours, and the range shown with the value.
+
+    Each reading in the HTML part is its value, a verdict pill coloured by
+    the verdict, and a bar of its range with a marker where the value sits --
+    while the plain part keeps the sentence, so a client with no HTML loses
+    nothing but the drawing.
+    """
+    from . import mail
+    print("\n  mail — a reading is drawn on its range, in colour")
+    a = mail.Alert(subject="Lab results", measures=[
+        mail.Measure("Alkalinity", 45, " ppm", "low", (60, 90), "WaterGuru, 30 Sep"),
+        mail.Measure("Calcium", 291, " ppm", "ok", (250, 450), "Leslie's, 10 Oct")])
+    h = mail.html(a)
+    check("the value is there", ">45<" in h and ">291<" in h, True)
+    check("each verdict is a pill", all(w in h for w in (">LOW<", ">OK<")), True)
+    check("coloured by its verdict",
+          f"background:{mail.tok('badbg')};color:{mail.tok('bad')}" in h, True)
+    check("the band's ends are labelled", all(f">{x}<" in h for x in ("60", "90", "250", "450")), True)
+    check("a pin in the verdict's colour points at the value",
+          f'color:{mail.tok("bad")};text-align:center">\u25bc' in h, True)
+    check("and the bar has its tick and its green band",
+          all(f"background:{mail.tok(k)}" in h for k in ("ink", "good", "line")), True)
+    check("the source and date travel with it", "WaterGuru, 30 Sep" in h, True)
+    t = mail.text(a)
+    check("and the plain part still says it in words",
+          "LOW · 45 ppm · target 60 to 90 · WaterGuru, 30 Sep" in t, True)

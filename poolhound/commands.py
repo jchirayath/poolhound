@@ -140,11 +140,59 @@ SETPOINTS = {
                              "Raising it runs the pump on cold nights; lowering it is "
                              "a decision worth making deliberately, once."},
     "SWG/Percent":   {"label": "Salt cell output", "min": 0, "max": 100, "cooldown_s": 600,
-                      "column": None, "value_column": "swg_pct",
+                      "column": None, "value_column": "swg_pct", "unit": "%",
                       "why": "Chlorine takes days to find its new level after a change. "
                              "Adjusting again before it settles means neither change can "
                              "be attributed afterwards."},
+    # THE FILTER PUMP'S SPEED. The device id is AqualinkD's own route, as
+    # SWG/Percent's is: PUT /api/Filter_Pump/RPM/set with value=<rpm>. 600-3450
+    # is AqualinkD's PUMP_RPM_MIN/MAX for a Jandy ePump, and the daemon refuses
+    # outside it anyway.
+    #
+    # pump_rpm IS A MEASUREMENT AS WELL AS A SETTING, and three keys say so.
+    # `measured`: it moves without anybody commanding it -- 3000 while priming,
+    # then the program's speed -- so the agent's change watcher leaves it in
+    # MEASURED_COLUMNS rather than recording every step as an event.
+    # `zero_means_stopped`: the panel reports 0.0 for a stopped pump (1,105 of
+    # 5,573 samples to 2026-11-10), and 0 is not a speed anybody set; read as
+    # one, it would show "now 0" and make every range check fail. It LATCHES
+    # otherwise -- 2800 with the pump off in 2,449 of those samples -- which
+    # is the speed the pump will run at, so that is shown as the setting.
+    "Filter_Pump/RPM": {"label": "Pump speed", "min": 600, "max": 3450, "cooldown_s": 60,
+                        "column": None, "value_column": "pump_rpm", "unit": " RPM",
+                        "measured": True, "zero_means_stopped": True, "icon": "gauge",
+                        "unreported": "speed not reported",
+           # MEASURED 2026-11-11 on this panel: AqualinkD 3.1.0 logged "Can only
+           # change pump RPM with an extended device id" and answered 200 anyway.
+           # It sets RPM only over OneTouch / iAqualink Touch, and on a PDA panel
+           # it greys extended_device_id out. Shown, not set, until a panel that
+           # takes it; clearing this one key turns the control back on everywhere.
+           "read_only": "AqualinkD changes the pump's speed only over an extended device id "
+                        "(OneTouch or iAqualink Touch), which a PDA panel does not offer — "
+                        "it refuses the change while answering as if it had worked",
+                        "why": "Draw goes roughly as the cube of speed: 10% faster costs "
+                               "about a third more power. Equipment health compares the "
+                               "pump's watts at one fixed speed, so frequent changes thin "
+                               "that comparison."},
 }
+
+
+def setpoint_value(device, row):
+    """What `row` says `device` is set to, as the sample's string, or "".
+
+    One rule for the four readers -- the health endpoint, the control card,
+    the scheduler's read-back and the range check -- so a 0 RPM from a stopped
+    pump cannot read as a setting in one of them and not another.
+    """
+    spec = SETPOINTS.get(device) or {}
+    raw = str((row or {}).get(spec.get("value_column") or "", "") or "").strip()
+    if raw and spec.get("zero_means_stopped"):
+        try:
+            if float(raw) == 0:
+                return ""
+        except ValueError:
+            pass
+    return raw
 
 ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron")
 
@@ -158,6 +206,18 @@ ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron")
 # heater's cooldown, kept apart from the temperature's (cooldown_key), so
 # "set the spa to 102, then heater on" is not refused as short-cycling.
 HEATERS = ("Pool_Heater", "Spa_Heater")
+
+# EVERYTHING OFF, IN THE ORDER THAT LEAVES NOTHING STRANDED. The heaters'
+# own switches first: switching off the pump under an enabled heater stops the
+# burner by losing flow, and leaves it enabled to light again the moment
+# anything runs the pump -- a schedule, the wall panel, a scene still part-way
+# through. Then every circuit; the pump last, because stopping it first
+# strands anything still running. The agent runs this order and the Control
+# tab's confirmation reads it (all_off_summary), so the dialog cannot describe
+# a different sequence from the one that happens.
+ALL_OFF_HEATERS = HEATERS
+ALL_OFF_SWITCHES = ("Spa", "Aux_1", "Aux_2", "Aux_3", "Aux_4", "Aux_5")
+ALL_OFF_LAST = "Filter_Pump"
 
 # A CHANGE TO ONE OF THE PANEL'S OWN PROGRAMS: its ON and OFF times, in 24-hour
 # HHMM, as "1040-1555". The device is named as the panel's PROGRAM list names
@@ -369,6 +429,25 @@ def label_for(device, cfg=None):
     spec = SWITCHES.get(device) or SETPOINTS.get(device) or {}
     return _labels(cfg).get(device) or spec.get("label") or str(device)
 
+def _and(names):
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def all_off_summary(cfg=None):
+    """The confirmation the Control tab shows before Everything off: what goes
+    off, in the order the agent switches it, and what is left alone."""
+    lab = lambda d: label_for(d, cfg).lower()
+    done = set(ALL_OFF_HEATERS + ALL_OFF_SWITCHES + (ALL_OFF_LAST,))
+    kept = [lab(d) + (" temperature" if d in HEATERS else "") for d in SETPOINTS]
+    kept += [lab(d) for d in SWITCHES if d not in done]
+    return (f"This turns off the {_and(lab(d) for d in ALL_OFF_HEATERS)} first, "
+            f"then the {_and(lab(d) for d in ALL_OFF_SWITCHES)}, and the "
+            f"{lab(ALL_OFF_LAST)} last, so nothing is left running without "
+            f"circulation.\n\nThe {_and(kept)} settings are left as they are."
+            "\n\nTurn everything off?")
+
+
 # Appended to `why` for a circuit the panel does not name and the owner has not
 # either. It names the file and the section, because "ask whoever administers
 # this install" is not an answer when the reader IS that person.
@@ -457,7 +536,13 @@ def validate_shape(cmd, now=None):
         raise Refused(f"expired — issued {age/60:.0f} minutes ago, and a command that "
                       f"waited that long should be re-issued deliberately rather than "
                       f"run late")
-    if age < -60:
+    # AN OFF IS NEVER REFUSED FOR A CLOCK. A Pi whose clock runs behind the
+    # server's sees every command as issued in the future, and refusing on
+    # that refused "everything off" and every heater-off with it -- the one
+    # class of command whose late or early arrival is still the right thing to
+    # have happened. Expiry above still applies (an OFF from long ago is a
+    # resend, not a request), and so does the Guard's replay check by id.
+    if age < -60 and not is_off(cmd):
         raise Refused("issued in the future; clocks disagree by more than a minute")
 
     out = {"id": cid, "action": action, "issued": cmd.get("issued"),
@@ -512,6 +597,8 @@ def validate_shape(cmd, now=None):
     if device not in SETPOINTS:
         raise Refused(f"{device!r} is not a setpoint this agent will change")
     spec = SETPOINTS[device]
+    if spec.get("read_only"):
+        raise Refused(f"{spec['label']} is shown, not set, on this panel: {spec['read_only']}")
     try:
         v = int(float(cmd.get("value")))
     except (TypeError, ValueError):
@@ -522,8 +609,21 @@ def validate_shape(cmd, now=None):
     out["value"] = v
     return out
 
-def cooldown_for(cmd):
+# WHAT LIGHTS A HEATER WITHOUT BEING ONE. An enabled heater fires when water
+# flows past it, and on this panel that is the filter pump running or spa mode
+# switching the valves. So while a heater is enabled, toggling either cycles
+# the burner as surely as the heater's own switch would, and gets the heater's
+# cooldown -- an ON only: an OFF is never held (Guard.check).
+HEATER_FLOW = ("Filter_Pump", "Spa")
+
+
+def cooldown_for(cmd, heating=False):
+    """How long `cmd`'s device is held after it last changed. `heating` is the
+    panel's latest word on whether a heater is enabled (HEATER_FLOW)."""
     d = cmd.get("device")
+    if heating and cmd.get("action") == "set" and d in HEATER_FLOW:
+        return max(SWITCHES[d]["cooldown_s"],
+                   max(SETPOINTS[h]["cooldown_s"] for h in HEATERS))
     if cmd.get("action") == "all_off":
         return 30
     if cmd.get("action") == "resync":
@@ -639,7 +739,10 @@ def catalogue(cfg=None):
         # existed and the samples carried them.
         "setpoints": {k: {"label": label_for(k, cfg), "min": v["min"], "max": v["max"],
                           "cooldown_s": v["cooldown_s"], "why": v.get("why"),
-                          "value_column": v.get("value_column")}
+                          "value_column": v.get("value_column"),
+                          "unit": v.get("unit", "°F"), "icon": v.get("icon", "thermo"),
+                          "unreported": v.get("unreported", "setpoint not reported"),
+                          "read_only": v.get("read_only") or None}
                       for k, v in SETPOINTS.items()},
         "actions": list(ACTIONS), "heaters": list(HEATERS), "max_age_s": MAX_AGE_S,
         "rate_limit": RATE_LIMIT, "rate_window_s": RATE_WINDOW_S,
@@ -716,9 +819,24 @@ def drop_stale_flow_readings(row, pump_col="pump"):
     a row that does not say whether the pump ran is left alone, because
     guessing is how a real reading gets thrown away.
     """
-    if str(row.get(pump_col, "")).strip() != "0":
+    if not pump_stopped(row, pump_col):
         return row
     for col in FLOW_DEPENDENT:
         if col in row:
             row[col] = ""
     return row
+
+def pump_stopped(row, pump_col="pump"):
+    """The rule above, as a question: does this row say the pump was off?
+
+    For a READER that wants one flow-dependent figure from a row it may not
+    change -- render.rows() hands out shared rows -- without copying the whole
+    row to blank it. `flow_reading()` is the same rule applied to one cell.
+    """
+    return str(row.get(pump_col, "")).strip() == "0"
+
+def flow_reading(row, col, pump_col="pump"):
+    """`row[col]`, or "" where drop_stale_flow_readings() would have blanked it."""
+    if col in FLOW_DEPENDENT and col in row and pump_stopped(row, pump_col):
+        return ""
+    return row.get(col)

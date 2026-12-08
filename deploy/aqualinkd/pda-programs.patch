@@ -739,7 +739,7 @@ new file mode 100644
 index 0000000..dbbbe4d
 --- /dev/null
 +++ b/source/pda_programs.c
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,842 @@
 +/*
 + * Read the panel's own equipment programs through the PDA PROGRAM menu.
 + *
@@ -1008,6 +1008,12 @@ index 0000000..dbbbe4d
 +  return len;
 +}
 +
++// snprintf answers how much it WOULD have written. Added to `len` unclamped,
++// a full buffer makes `size - len` negative, and that negative int becomes a
++// size_t of nearly four gigabytes at the next call: an overflow, not a
++// truncation. Every append goes through this.
++#define PP_APPEND(n) do { len += (n); if (len > size - 1) len = size - 1; if (len < 0) len = 0; } while (0)
++
 +int build_panel_programs_js(struct aqualinkdata *aqdata, char *buffer, int size)
 +{
 +  static const char *state_name[] = {"never_read", "reading", "ok", "failed"};
@@ -1020,47 +1026,51 @@ index 0000000..dbbbe4d
 +                    "\"error\":\"only PDA panels are read\",\"programs\":[]}");
 +  }
 +
++  if (size < 2)
++    return 0;
 +  json_str(q, sizeof(q), pp->error);
-+  len = snprintf(buffer, size,
++  len = 0;
++  PP_APPEND(snprintf(buffer, size,
 +                 "{\"type\":\"programs\",\"state\":\"%s\",\"read_at\":%ld,"
 +                 "\"started_at\":%ld,\"error\":%s,\"programs\":[",
 +                 state_name[pp->state <= PROGRAMS_FAILED ? pp->state : PROGRAMS_FAILED],
-+                 (long)pp->read_at, (long)pp->started_at, q);
++                 (long)pp->read_at, (long)pp->started_at, q));
 +
 +  for (i = 0; i < pp->count && len < size - 256; i++) {
 +    panel_program *p = &pp->programs[i];
-+    len += snprintf(buffer + len, size - len, "%s{\"device\":", i ? "," : "");
-+    len += json_str(buffer + len, size - len, p->device);
-+    len += snprintf(buffer + len, size - len, ",\"pgm\":%d,\"of\":%d,\"on\":", p->pgm, p->of);
-+    len += json_str(buffer + len, size - len, p->on);
-+    len += snprintf(buffer + len, size - len, ",\"off\":");
-+    len += json_str(buffer + len, size - len, p->off);
-+    len += snprintf(buffer + len, size - len, ",\"days\":");
-+    len += json_str(buffer + len, size - len, p->days);
-+    len += snprintf(buffer + len, size - len, "}");
++    PP_APPEND(snprintf(buffer + len, size - len, "%s{\"device\":", i ? "," : ""));
++    PP_APPEND(json_str(buffer + len, size - len, p->device));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"pgm\":%d,\"of\":%d,\"on\":", p->pgm, p->of));
++    PP_APPEND(json_str(buffer + len, size - len, p->on));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"off\":"));
++    PP_APPEND(json_str(buffer + len, size - len, p->off));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"days\":"));
++    PP_APPEND(json_str(buffer + len, size - len, p->days));
++    PP_APPEND(snprintf(buffer + len, size - len, "}"));
 +  }
-+  len += snprintf(buffer + len, size - len, "]");
++  PP_APPEND(snprintf(buffer + len, size - len, "]"));
 +  if (pp->set.state != PROGRAM_SET_NONE && len < size - 400) {
 +    static const char *set_name[] = {"none", "queued", "running", "ok", "failed"};
 +    char on[12], off[12];
 +    pda_format_clock(pp->set.on_min, on, sizeof(on));
 +    pda_format_clock(pp->set.off_min, off, sizeof(off));
-+    len += snprintf(buffer + len, size - len, ",\"set\":{\"state\":\"%s\",\"device\":",
-+                    set_name[pp->set.state <= PROGRAM_SET_FAILED ? pp->set.state : PROGRAM_SET_FAILED]);
-+    len += json_str(buffer + len, size - len, pp->set.device);
-+    len += snprintf(buffer + len, size - len, ",\"want_on\":\"%s\",\"want_off\":\"%s\","
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"set\":{\"state\":\"%s\",\"device\":",
++                    set_name[pp->set.state <= PROGRAM_SET_FAILED ? pp->set.state : PROGRAM_SET_FAILED]));
++    PP_APPEND(json_str(buffer + len, size - len, pp->set.device));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"want_on\":\"%s\",\"want_off\":\"%s\","
 +                    "\"requested_at\":%ld,\"done_at\":%ld,\"error\":",
-+                    on, off, (long)pp->set.requested_at, (long)pp->set.done_at);
-+    len += json_str(buffer + len, size - len, pp->set.error);
-+    len += snprintf(buffer + len, size - len, ",\"now_on\":");
-+    len += json_str(buffer + len, size - len, pp->set.now.on);
-+    len += snprintf(buffer + len, size - len, ",\"now_off\":");
-+    len += json_str(buffer + len, size - len, pp->set.now.off);
-+    len += snprintf(buffer + len, size - len, "}");
++                    on, off, (long)pp->set.requested_at, (long)pp->set.done_at));
++    PP_APPEND(json_str(buffer + len, size - len, pp->set.error));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"now_on\":"));
++    PP_APPEND(json_str(buffer + len, size - len, pp->set.now.on));
++    PP_APPEND(snprintf(buffer + len, size - len, ",\"now_off\":"));
++    PP_APPEND(json_str(buffer + len, size - len, pp->set.now.off));
++    PP_APPEND(snprintf(buffer + len, size - len, "}"));
 +  }
-+  len += snprintf(buffer + len, size - len, "}");
++  PP_APPEND(snprintf(buffer + len, size - len, "}"));
 +  return len;
 +}
++#undef PP_APPEND
 +
 +/* ------------------------------------------------------------------ setting
 + *
@@ -1176,7 +1186,14 @@ index 0000000..dbbbe4d
 +    pthread_mutex_unlock(&_set_lock);
 +    return "a change is already in progress";
 +  }
-+  memset(&pp->set, 0, sizeof(pp->set));
++  {
++    // A NEW GENERATION, kept across the memset: the thread for the request
++    // this replaces (if any had somehow outlived its RUNNING state) compares
++    // it at its end and publishes nothing into a request that is not its own.
++    unsigned int gen = pp->set.generation + 1;
++    memset(&pp->set, 0, sizeof(pp->set));
++    pp->set.generation = gen;
++  }
 +  snprintf(pp->set.device, sizeof(pp->set.device), "%s", have->device);
 +  pp->set.on_min = on;
 +  pp->set.off_min = off;
@@ -1386,8 +1403,9 @@ index 0000000..dbbbe4d
 +  LOG(PDA_LOG, LOG_ERR, "PDA set program: %s (menu %d, line '%s')\n",
 +      why, pda_m_type(), pda_m_hlight());
 +  snprintf(aqdata->panel_programs.set.error, sizeof(aqdata->panel_programs.set.error), "%s", why);
-+  aqdata->panel_programs.set.state = PROGRAM_SET_FAILED;
-+  aqdata->panel_programs.set.done_at = time(NULL);
++  // The OUTCOME, not the state: the walk goes on to press Back and Home, and
++  // the request stays RUNNING -- refusing any other -- until it has.
++  aqdata->panel_programs.set.outcome = PROGRAM_SET_FAILED;
 +}
 +
 +static bool is_change_editor(void)
@@ -1412,11 +1430,16 @@ index 0000000..dbbbe4d
 +  int i, l, moved = 0, field;
 +  struct hl_was hw;
 +  struct field_at fa;
++  unsigned int gen;
 +  static const struct { int line, col; const char *word; bool hour; } F[] = {
 +    {3, 8, "ON", true}, {3, 11, "ON", false}, {4, 8, "OFF", true}, {4, 11, "OFF", false}};
 +
 +  waitForSingleThreadOrTerminate(threadCtrl, AQ_PDA_SET_PROGRAM);
++  pthread_mutex_lock(&_set_lock);
++  gen = req->generation;
 +  req->state = PROGRAM_SET_RUNNING;
++  req->outcome = PROGRAM_SET_RUNNING;
++  pthread_mutex_unlock(&_set_lock);
 +
 +  goto_pda_home_first(aqdata);
 +  if (!goto_pda_menu(aqdata, PM_PROGRAM)) {
@@ -1527,8 +1550,7 @@ index 0000000..dbbbe4d
 +      aqdata->panel_programs.programs[i] = after;
 +  if (ok) {
 +    if (pda_parse_clock(after.on) == req->on_min && pda_parse_clock(after.off) == req->off_min) {
-+      req->state = PROGRAM_SET_OK;
-+      req->done_at = time(NULL);
++      req->outcome = PROGRAM_SET_OK;
 +      LOG(PDA_LOG, LOG_NOTICE, "PDA set program '%s' now on '%s' off '%s'\n", after.device, after.on, after.off);
 +    } else {
 +      set_fail(aqdata, "saved, but the panel shows different times");
@@ -1544,8 +1566,19 @@ index 0000000..dbbbe4d
 +  else
 +    goto_pda_menu(aqdata, PM_HOME);
 +f_end:
-+  if (req->state == PROGRAM_SET_RUNNING || req->state == PROGRAM_SET_QUEUED)
-+    set_fail(aqdata, "stopped without a result");
++  // PUBLISHED HERE AND NOWHERE ELSE, once Back and Home have been pressed:
++  // a request marked done at f_done while the thread still walked let a new
++  // request in, which this thread then marked FAILED or walked over.
++  pthread_mutex_lock(&_set_lock);
++  if (req->generation == gen) {
++    if (req->outcome != PROGRAM_SET_OK && req->outcome != PROGRAM_SET_FAILED)
++      set_fail(aqdata, "stopped without a result");
++    req->done_at = time(NULL);
++    req->state = req->outcome;
++  } else {
++    LOG(PDA_LOG, LOG_ERR, "PDA set program: a newer request replaced this one; its result is not reported\n");
++  }
++  pthread_mutex_unlock(&_set_lock);
 +  cleanAndTerminateThread(threadCtrl);
 +  return ptr;
 +}
@@ -1554,7 +1587,7 @@ new file mode 100644
 index 0000000..20a0319
 --- /dev/null
 +++ b/source/pda_programs.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,90 @@
 +/*
 + * Read the panel's own equipment programs (on/off times) through the PDA
 + * PROGRAM menu, and serve them as JSON.
@@ -1600,7 +1633,14 @@ index 0000000..20a0319
 +// One change to one device's ON/OFF times, and what became of it. Only the
 +// last request is kept: the caller reads the result back from /api/programs.
 +typedef struct panel_program_set {
-+  panel_program_set_state state;
++  panel_program_set_state state;     // what /api/programs reports
++  // What the walk has decided so far. Published into `state` only when the
++  // thread has FINISHED -- Back and Home pressed -- so a request is never
++  // reported done while the panel is still being driven.
++  panel_program_set_state outcome;
++  // Which request this is. Each set thread captures it at start and
++  // publishes only if it is still the current one.
++  unsigned int generation;
 +  char device[AQ_MSGLEN + 1];
 +  int on_min, off_min;   // wanted, minutes after midnight
 +  time_t requested_at, done_at;

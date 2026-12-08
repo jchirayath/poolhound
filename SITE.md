@@ -59,7 +59,7 @@ PRIVATE_DEFAULT_TAB = "home"
 rather than a coincidence: a nav whose first item is not the page you land on
 reads as a bug in the nav. The authenticated build therefore opens on Home —
 where the water is now, what is running, and what to do next — and the
-controls sit one tab along. It opened on Pool control until the nav put Home
+controls sit one tab along. It opened on Control until the nav put Home
 first, on the reasoning that somebody who signs in came to operate the pool.
 Still true; but the dashboard answers "is anything wrong" before you have asked
 anything, which is the question you actually arrive with.
@@ -120,8 +120,8 @@ freshness line and overall verdict are gated with it.
 
 Home's **What moves this pool** section is the same argument at its
 strongest: fitted coefficients are this household's water and nothing else.
-It sits on Home rather than in Pool chemistry's private corner because it is
-read beside the day strip it is fitted from, and because Pool chemistry is
+It sits on Home rather than in Chemistry's private corner because it is
+read beside the day strip it is fitted from, and because Chemistry is
 public — a private card there survives the tab excision and has to be
 withheld by hand. Even so it is belt and braces: `fit.analyse()` is not called
 for the public build at all, and the card carries `render.HOUSEHOLD_FIT_MARK`,
@@ -132,9 +132,19 @@ pool's readings to a third party and spends money doing it, so `/api/ask` needs
 `operate` rather than `view` — the floor for merely reading the private tabs is
 not enough for a route that acts.
 
-### A public tab can carry one private card
+### A public tab is computed for the reference pool
 
-Pool chemistry is public, and its saturation section has a card that is not:
+Chemistry is public, and on the public build **every figure on it is
+the reference pool's** (`chemistry.REFERENCE_POOL` and `REFERENCE_GALLONS`):
+the factor cards, the dose table, the tension card and the browser's dose
+catalogue. It reads no CSV there at all. It used to read the labs on both
+builds and so published this household's latest calcium, alkalinity, lab date,
+volume, logged doses and the pod's free-chlorine trend to anybody;
+`checks_review_page` renders a fixture pool and asserts none of its figures
+reaches `index.html` while all of them reach `admin.html`. The saved pool
+outline (`saved-shape`) is `null` on the public build for the same reason.
+
+Its saturation section also has a card that is not public:
 this household's computed index, at this household's water and spa
 temperatures. The tab excision cannot remove it — it is inside a public panel —
 so the card is simply **not rendered** for the public build
@@ -146,13 +156,22 @@ explanation and a handbook example pool, labelled as nobody's.
 
 ### Adding a tab
 
-1. Add the panel to `TEMPLATE`, with an `id="tab-<name>"` and a closing
-   `<!-- /<name> -->` marker.
-2. Add a `<button role="tab" data-tab="<name>">` to the nav.
-3. Put `<name>` in `PUBLIC_TABS` **or** `PRIVATE_TABS`, and in `TAB_ORDER`.
-4. Add its heading substrings to `icons.SECTION_ICONS` — the coverage ceiling is
+1. Write the panel's function in a module of its own (see *Where each panel
+   lives*), returning its HTML.
+2. Add the panel to the template (`poolhound/page/template.html`) as
+   `<div class="panel" id="tab-<name>" role="tabpanel" hidden>@@<name>_panel@@</div><!-- /<name> -->`
+   (the closing marker is where the public build cuts a private tab out), and
+   fill the placeholder in `render._build()`'s `fill()` call with
+   `wrap(<module>.panel(public=public), "<prefix>")`, which adds the panel's
+   jump list from its headings.
+3. Add a `<button role="tab" data-tab="<name>">` to the nav, labelled with the
+   short name the docs will use.
+4. Put `<name>` in `PUBLIC_TABS` **or** `PRIVATE_TABS`, and in `TAB_ORDER`.
+5. Give it a row in the Guide's `rows` dict in `help.help_panel()`: the tab
+   table is built from `TAB_ORDER`, so a tab with no row is a `KeyError`.
+6. Add its heading substrings to `icons.SECTION_ICONS` — the coverage ceiling is
    zero, so an unmapped heading fails the build.
-5. If it is public, add its id to `PUBLIC_MUST_SURVIVE`.
+7. If it is public, add its id to `PUBLIC_MUST_SURVIVE`.
 
 `bin/render` will tell you which of these you forgot.
 
@@ -181,13 +200,19 @@ bin/render
           copy_cards()               the landing page's screenshots
 ```
 
-**One render at a time.** `_build()` rebinds this module's globals, and the
-server renders from daemon threads after every write and three times per agent
-sample — two overlapping renders once swapped the pool volume out from under
-each other halfway down a page.
+**One render at a time, on one thread.** `_build()` rebinds this module's
+globals, and two overlapping renders once swapped the pool volume out from
+under each other halfway down a page. In `bin/serve` every render now goes
+through `renderer.py`'s single thread, and requests only mark the pages stale:
+a person's write is rendered within `URGENT_DELAY_S` and the request waits for
+it (up to `WAIT_S`), so the page reloads onto the new data; agent samples are
+coalesced into at most one render per `SAMPLE_INTERVAL_S`. The last error and
+the last good render are in `/api/health` for a signed-in caller. Outside
+`bin/serve` — cron, `docker exec … render`, the tests — a write still renders
+in place.
 
 **A render can happen in a different process from the one serving.** Cron's
-render and `docker compose exec … render` each get their own empty in-memory
+render (in poolhound-jobs) and any other process each get their own empty in-memory
 queue, so anything *live* — whether an agent is connected, what is pending, the
 command history, the current setpoints — must be fetched by the browser from
 `/api/health` or `/api/commands`, never baked in.
@@ -196,14 +221,18 @@ command history, the current setpoints — must be fetched by the browser from
 
 ## The template
 
-`TEMPLATE` is an ordinary triple-quoted string in `render.py`, and it carries the
-page's JavaScript and a JSON catalogue. Two consequences:
+The template is `poolhound/page/template.html`, read once at import into
+`render.TEMPLATE`, and it carries the page's JavaScript and a JSON catalogue.
+What follows from that:
 
 - **Placeholders are `@@name@@`, not `{name}`.** The page is full of braces.
   `fill()` raises on any token left unfilled.
-- **`\n` inside a JavaScript string literal must be written `\\n`**, because
-  Python parses this file first. This has broken the whole page script three
-  times. `\s` and `\d` in a regex literal need the same.
+- **Write the script as the browser reads it.** It used to be a triple-quoted
+  string in `render.py`, where `\n` inside a JavaScript string literal had to be
+  written `\\n` because Python parsed the file first — which broke the whole
+  page script three times. In its own file there is no second parser: `\n`,
+  `\s` and `\d` mean what they say. It was moved by writing the file from the
+  evaluated string, so the rendered pages were byte for byte the same.
 - **A fact the browser holds is still a fact with one owner.** The series
   colours were retyped here as the JS fallbacks — `#2a78d6`, `#eb6834`,
   `#1baf7a` — in the one place `bin/contrast` cannot measure and a screenshot
@@ -214,6 +243,23 @@ page's JavaScript and a JSON catalogue. Two consequences:
   looking for a duplicated fact, which made 59% of the package — and 78% of
   `render.py` — invisible to it; it now asks `ast` which strings are docstrings
   and leaves this one in scope.
+
+**One executable inline `<script>` per build**, and `check_page()` refuses a
+page with more. The Content-Security-Policy hashes the inline script it finds
+in the served file, so a second would be allowed simply by being there;
+`headers.csp_for_text()` hashes none when it finds more than one. Data goes in
+`type="application/json"` blocks, written through `markup.script_json()`,
+which escapes `</` so a stored string cannot close the element. Values go into
+markup through `markup.esc()`, the one escaping helper (seams.py refuses a
+second).
+
+**The page asks `/api/health` through `health()` and nowhere else.** One fetch
+shared by every caller, retried once on a network error, and every answer
+handed to the `onHealth()` listeners -- which is what refreshes `TOKEN`,
+`CANWRITE` and `ROLE` after a server restart. A write refused for a stale
+token is retried once with the fresh one. A redirect or a 401 is reported as
+*signed out*, never as the Pi being offline, and one failed poll keeps the
+last state the page saw.
 
 `bin/render` runs `node --check` over every inline script when node is installed
 — and node **is** in the deploy image, deliberately, because that check is the
@@ -230,23 +276,26 @@ equipment.py    Home's Equipment health section, its form and its script
 anomaly.py      Home's Anomalies section, just above it, and the open
                 serious ones that lead "What to do next"; no script
 info.py         Poolhound info — the public landing page
-chemistry.py    Pool chemistry, and its own EXTRA_CSS
-panels.py       Pool control, Chemicals, Settings, and the volume calculator
-schedule_ui.py  Pool control's schedule section AND its script, which
+chemistry.py    Chemistry, and its own EXTRA_CSS
+panels.py       Control, Chemicals, Settings, and the volume calculator
+schedule_ui.py  Control's schedule section AND its script, which
                 render.TEMPLATE takes as one @@schedule_js@@ inside a priv
                 pair; everything it shows is fetched from /api/schedules
-scenes_ui.py    Pool control's Scenes section (one tap, several controls)
+scenes_ui.py    Control's Scenes section (one tap, several controls)
                 and its editor; @@scenes_js@@ in the same priv pair, fetched
                 from /api/scenes, run through /api/control as action "scene"
-programs_ui.py  Pool control's "Programmed on the panel" section and its
+programs_ui.py  Control's "Programmed on the panel" section and its
                 script, @@programs_js@@ in the same priv pair; fetched from
                 /api/panel-schedules. Its Change form posts a `program`
                 command to /api/control, like any other control; AqualinkD's
                 schedules are edited in the same section, each save one
                 `cron` command carrying the whole list
-collection.py   Collection — every fetch, and whether alerts were delivered
+collection.py   Collection — every fetch, whether alerts were delivered, and
+                the form that records a test result by hand
 assistant.py    Ask — the question, the context it sends, and the client
 help.py         Guide (tab id `help`), and the two architecture drawings
+policies.py     Safety & privacy — the disclaimer, what the site keeps and
+                what it sends, and the footer links
 pool_shape.py   the photo tracer's geometry, and the camera metadata
 style.py        every rule, and the colour tokens
 icons.py        the icon paths, and the heading → icon table
@@ -336,6 +385,18 @@ into Help or a footer-only page. The public build's five still fit one row, and
 at phone width the rail scrolls sideways either way. What must not happen is
 the row count CHANGING with the selected tab, which is the paragraph below.
 
+**On a phone the rail says it scrolls, and the long tabs fold.** Below 640px the
+rail shades whichever edge has more tabs behind it and centres the selected
+one. Home and the Guide carry `data-fold` on their panels, and `FOLD` in the page
+script turns each top-level section into its heading, a button that opens it,
+with the first section left open. Home went from 23,000px to 3,300px at 375px
+and the Guide from 42,000px to 3,200px. Folding is a class, not a move, so no
+element changes parent; a link to anything inside a folded section opens it
+first. `bin/drive` checks the fold, then opens every section before it measures
+anything, because a table inside `display:none` has no overflow to find. On a
+coarse pointer every control is at least 44px and every field 16px, the size
+below which iOS Safari zooms the page on focus.
+
 Ten tabs did not fit one 1098px rail by much, and the **selected** tab is bolder
 than the others — so slack has to be real rather than exact. At 1098 against
 1098 the bar reflowed when you changed tab, and which tab you were on decided
@@ -364,7 +425,8 @@ takes an id prefix. Without one the page carried two `ad-t` titles and
 The landing page's screenshots are a **build input**, not a build output.
 `bin/screenshots` drives a real browser over a synthetic pool from
 `bin/demo-data`, writing full captures to `docs/screenshots/` for README and
-cropped cards to `docs/screenshots/cards/` for the page. The container that
+cropped cards to `docs/screenshots/cards/` for the page, as WebP at quality
+85 (`render.CARD_EXT`; 286 KB for the eight against 507 KB as PNG). The container that
 renders in production has no browser and never will, so the cards are committed
 and `COPY`d into the image; `bin/render` copies them into the site directory.
 

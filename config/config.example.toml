@@ -94,19 +94,22 @@ spa_shares_water = true
 sanitiser = "salt_cell"   # salt_cell | liquid | tablet
 
 [notify]
-# What is worth a desktop notification. Collectors going quiet and chemistry
+# What is worth a notification. Collectors going quiet and chemistry
 # going badly wrong are on by default; equipment is per item, because a
 # notification that fires every sunny afternoon is one nobody keeps reading.
-# Where notifications go. Desktop reaches you at this Mac; email reaches you
-# anywhere, so it is held to a higher bar by default — a banner is free to
-# glance past, an email competes with everything else on a phone.
-desktop = true
+# Where notifications go: email, which reaches you anywhere and so is held to a
+# higher bar by default — it competes with everything else on a phone.
 email = false
 email_to = ""
 email_from = ""
 smtp_host = "smtp.gmail.com"
 smtp_port = 587
 smtp_tls = true
+# The password is never sent without TLS: port 465 is implicit TLS, anything
+# else must complete STARTTLS before login. A relay that offers no STARTTLS
+# gets a login only with this set AND a loopback, private or bare container
+# host (a sibling "postfix", say). Leave it false for anything on the internet.
+# smtp_plaintext_auth = false
 # Two lines: username, then password. Gmail requires an APP password, not the
 # account password. chmod 600, and never put the password in this file.
 smtp_credentials = "~/.poolhound_smtp"
@@ -122,6 +125,12 @@ email_min_severity = "serious"
 
 collectors = true
 chemistry  = true
+# Two status emails per WaterGuru reading: free chlorine and pH, and the lab
+# results with their dates. Email only, and not held to email_min_severity.
+daily      = true
+anomalies  = true      # equipment problems: no flow, too hot, freeze risk, ...
+schedules  = true      # missed or withdrawn schedules, and the scheduler stopping
+filter     = true      # the filter is due a clean
 pool_heat  = true      # gas: costs money, and warms the water
 spa_heat   = true
 spa        = false
@@ -130,6 +139,11 @@ spa        = false
 # default: where no notifier takes an info notice it would count as an alert
 # nobody could be sent.
 stock      = false
+# Set by the Pause email card on Settings, not by hand: an ISO time with its
+# offset, or "forever". While paused, email is held and summarised once when
+# the pause ends; critical and urgent alarms still send.
+# paused_until = ""
+# paused_since = ""
 
 [paths]
 data = "data"             # runtime data; never committed
@@ -293,6 +307,8 @@ site = "site"             # generated dashboard; never committed
 #
 # [schedule.max_on]
 # Spa_Heater = 3
+# Pool_Heater = 12
+# Spa = 5
 
 # ------------------------------------------------------------------ anomaly
 # EQUIPMENT ANOMALIES: something wrong THIS hour that breaks equipment, is
@@ -313,10 +329,15 @@ site = "site"             # generated dashboard; never committed
 # spa_heat = 2
 # pool_heat = 12
 # spa = 4
-# [anomaly.left_on]            # info
+# [anomaly.left_on]            # serious: anything still running, however it
+# hours = 8                    # every circuit; Settings > Notifications sets it
+# spa = 8                      # each circuit below: unset follows `hours`,
+# spa_heat = 8                 #   a number of its own overrides it, 0 removes it
+# pool_heat = 8
 # pool_light = 8
 # spa_light = 8
 # sheer = 8
+# pump = 0                     # its own program runs most of a day
 # [anomaly.long_usual]         # info: Equipment health's "longer than usual"
 # enabled = true
 #
@@ -351,5 +372,7 @@ site = "site"             # generated dashboard; never committed
 # [anomaly.sensor_stuck]       # info: the same reading for this long
 # air_hours = 36
 # water_hours = 96
+# air_serious = 1              # a stuck AIR sensor is serious and sent: the
+#                              # freeze alarm reads it. 0: Home only
 # [anomaly.sensor_range]       # info: a physically impossible reading
 # enabled = true

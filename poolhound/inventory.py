@@ -265,7 +265,9 @@ def _package_modules():
 # green on a working checkout, where the file exists, and bin/selftest failed
 # on a clean tree. A gate that only passes on the machine that already has the
 # untracked files is a gate no CI can run.
-_UNTRACKED_BY_DESIGN = {"server.env"}
+# agent.token is the same case: install.sh writes it on the server, and it is
+# the Pi's credential.
+_UNTRACKED_BY_DESIGN = {"server.env", "agent.token"}
 
 
 def _deploy_files():

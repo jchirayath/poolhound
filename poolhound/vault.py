@@ -1,40 +1,22 @@
 #!/usr/bin/env python3
 """Encrypted credential store.
 
-WHY THE KEY LIVES IN THE KEYCHAIN AND NOT NEXT TO THE FILE
-  Encrypting a file and leaving its key beside it on the same disk is theatre.
-  Anything that can read the ciphertext can read the key, so it protects against
-  nothing except a casual `cat`, while looking like real security — which is
-  worse than an honest plaintext file, because it invites people to relax about
-  where the file ends up.
-
-  What makes this real is where the key goes: the macOS login keychain, which is
-  encrypted with the login password and unlocked by the OS on login. The
-  ciphertext can then sit in a backup, a Time Machine snapshot, a synced folder
-  or an accidental copy without carrying its own key along.
-
-  That is the actual threat model here. Nobody is attacking this machine's RAM.
-  What realistically happens to a credentials file is that it gets backed up,
-  copied to another machine, or committed by accident — and against all three,
-  ciphertext without the key is genuinely safe where a 600-mode plaintext file
-  is not.
+WHERE IT RUNS, AND WHERE THE KEY IS
+  poolhound runs on the server and on the Pi. On the server, credentials come
+  from Azure Key Vault through the VM's managed identity, and this store holds
+  only what Key Vault does not answer for; its file and its key live in the
+  /vault named volume, deliberately not on the CIFS share. The key is a 0600
+  file beside the ciphertext, which protects the backup case and nothing more:
+  a copy of vault.enc without its key file is safe, and anything that can read
+  the directory can read both. That is stated, not glossed over.
 
 WHAT THIS DOES NOT DEFEND AGAINST
-  Anything running as this user while the keychain is unlocked, which includes
-  poolhound itself. That is unavoidable: a collector that must log in to
-  WaterGuru at two o'clock in the morning needs the password without a human
-  present. Stated plainly rather than glossed over.
-
-FALLBACK
-  On a machine with no keychain the key goes in a 0600 file and the module says
-  so, loudly and every time. It is still better than plaintext for the backup
-  case — barely — and the warning exists so nobody mistakes it for the real thing.
+  Anything running as the service's user, which includes poolhound itself. That
+  is unavoidable: a collector that must log in to WaterGuru at two o'clock in
+  the morning needs the password without a human present.
 """
-import base64, json, os, secrets, shutil, stat, subprocess, sys, tempfile
+import base64, json, os, secrets, shutil, stat, sys, tempfile
 import urllib.error, urllib.request
-
-SERVICE = "poolhound"
-ACCOUNT = "vault-key"
 
 # Where the encrypted store lives. POOLHOUND_VAULT moves it; everything else
 # keeps the historical location.
@@ -49,7 +31,7 @@ ACCOUNT = "vault-key"
 # the wrong place for one.
 HOME = os.path.expanduser(os.environ.get("POOLHOUND_VAULT") or "~/.poolhound")
 VAULT = os.path.join(HOME, "vault.enc")
-KEYFILE = os.path.join(HOME, "vault.key")     # fallback only
+KEYFILE = os.path.join(HOME, "vault.key")
 
 # Setting POOLHOUND_VAULT is a statement that THIS store is the one to use, so
 # the implicit ~/.waterguru-style fallbacks below are not consulted. Without
@@ -59,31 +41,6 @@ KEYFILE = os.path.join(HOME, "vault.key")     # fallback only
 # that is a deliberate choice by whoever wrote the config, not a fallback.
 ISOLATED = bool(os.environ.get("POOLHOUND_VAULT"))
 
-
-def _kc_account(account):
-    """The keychain account name for this install.
-
-    POOLHOUND_VAULT RELOCATES EVERYTHING THE STORE HOLDS, OR IT RELOCATES
-    NOTHING. It moved vault.enc and it did not move the two items that are not
-    in vault.enc — the master key under `vault-key` and the Pi's shared secret
-    under `agent-token`. Both were looked up by a FIXED keychain service/account
-    pair, so they were not namespaced by HOME at all: a review server pointed at
-    an empty scratch directory was handed the household's live agent token in
-    one call, and the same `security` lookup returns the key that decrypts every
-    stored password. An isolation that covers the file and not the key is not
-    isolation, it is a file move.
-
-    So when the store is relocated the keychain items are too, under a name
-    derived from where it was relocated TO. Relocating it back finds them again;
-    a different directory is a different install and finds nothing, which is
-    what isolation is supposed to mean. The unrelocated case keeps the
-    historical bare names, so no existing install has to be migrated.
-    """
-    if not ISOLATED:
-        return account
-    import hashlib
-    tag = hashlib.sha256(os.path.abspath(HOME).encode()).hexdigest()[:12]
-    return f"{account}@{tag}"
 
 # The services this holds, and what each field is called where a person can see
 # it. Order is the order they appear on the page.
@@ -196,68 +153,57 @@ def _ensure_home():
     os.makedirs(HOME, exist_ok=True)
     os.chmod(HOME, 0o700)
 
-def _keychain_available():
-    return sys.platform == "darwin" and shutil.which("security")
-
-def _key_from_keychain():
-    try:
-        r = subprocess.run(["security", "find-generic-password", "-s", SERVICE,
-                            "-a", _kc_account(ACCOUNT), "-w"],
-                           capture_output=True, text=True, timeout=20)
-        if r.returncode == 0 and r.stdout.strip():
-            return base64.b64decode(r.stdout.strip())
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return None
-
-def _key_to_keychain(key):
-    # -U updates in place rather than erroring when one already exists, and the
-    # value goes via -w so it never appears in a process listing as an argument
-    # anybody can see... which it does anyway on macOS, so the key is generated
-    # here and written once rather than being a password a human chose.
-    try:
-        r = subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE,
-                            "-a", _kc_account(ACCOUNT), "-w",
-                            base64.b64encode(key).decode(),
-                            "-D", "poolhound vault key",
-                            "-j", "Encrypts poolhound's stored service passwords"],
-                           capture_output=True, text=True, timeout=20)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
 def key_location():
     """Where the master key is, so the page can be honest about it."""
     if keyvault_name():
         return "keyvault"
-    if _keychain_available() and _key_from_keychain() is not None:
-        return "keychain"
     if os.path.exists(KEYFILE):
         return "file"
     return "none"
 
+def _key_from_file():
+    """The fallback key file's key, None when there is no file -- and a refusal,
+    never a replacement, when the file is there and is not a key."""
+    if not os.path.exists(KEYFILE):
+        return None
+    if os.stat(KEYFILE).st_mode & 0o077:
+        raise VaultError(f"{KEYFILE} is readable by others — chmod 600 it")
+    with open(KEYFILE, "rb") as f:
+        raw = f.read().strip()
+    try:
+        k = base64.b64decode(raw, validate=True)
+    except ValueError:
+        k = b""
+    if len(k) != 32:
+        raise VaultError(f"{KEYFILE} is not a vault key. Refusing to replace it: "
+                         f"the stored passwords may be encrypted with what it "
+                         f"held. Move it aside deliberately if it is garbage.")
+    return k
+
+
 def _get_or_make_key():
+    """The vault key, generating one ONLY when it is confirmed absent.
+
+    ABSENT AND UNREADABLE ARE DIFFERENT ANSWERS: a key file that is there and
+    is not a key is refused (_key_from_file), never replaced, because the
+    stored passwords may be encrypted with what it held. A new key is made with
+    O_EXCL, so two processes racing to make one cannot each keep their own.
+    """
     _ensure_home()
-    if _keychain_available():
-        k = _key_from_keychain()
-        if k and len(k) == 32:
-            return k, "keychain"
-        k = secrets.token_bytes(32)
-        if _key_to_keychain(k):
-            return k, "keychain"
-    # Fallback.
-    if os.path.exists(KEYFILE):
-        if os.stat(KEYFILE).st_mode & 0o077:
-            raise VaultError(f"{KEYFILE} is readable by others — chmod 600 it")
-        with open(KEYFILE, "rb") as f:
-            k = base64.b64decode(f.read().strip())
-        if len(k) == 32:
-            return k, "file"
+    file_key = _key_from_file()
+    if file_key is not None:
+        return file_key, "file"
     k = secrets.token_bytes(32)
-    fd = os.open(KEYFILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        fd = os.open(KEYFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return _key_from_file(), "file"
     with os.fdopen(fd, "wb") as f:
         f.write(base64.b64encode(k))
+        f.flush()
+        os.fsync(f.fileno())
     return k, "file"
+
 
 def _aead(key):
     try:
@@ -281,8 +227,8 @@ def _load_raw():
     except Exception:
         raise VaultUnreadable(
             "the vault could not be decrypted — the key does not match. "
-            "If the keychain entry was removed, the stored passwords are "
-            "unrecoverable and will have to be entered again.")
+            "If the key file was removed or replaced, the stored passwords "
+            "are unrecoverable and will have to be entered again.")
     return json.loads(plain.decode())
 
 
@@ -303,8 +249,8 @@ def _load_for_write():
     So a write starts over, and the unreadable file is BACKED UP first, with a
     timestamp, the way locking.migrate_columns backs a CSV up before the one
     operation that rewrites all of it. The ciphertext is worth keeping: it is
-    still the only copy of those passwords, and a keychain entry that was
-    removed can be restored from a backup while a deleted file cannot.
+    still the only copy of those passwords, and a key file that was removed
+    can be restored from a backup while a deleted vault.enc cannot.
 
     Reads are untouched — get() and status() still report the failure rather
     than silently presenting an empty store as a healthy one.
@@ -331,16 +277,45 @@ def _load_for_write():
         return {}
 
 def _save_raw(data):
+    """Encrypt and write the store. THE CALLER HOLDS THE vault LOCK.
+
+    Through a uniquely named temp file, fsync'd, then renamed. A fixed
+    vault.enc.tmp let two writers interleave into the same temp file and
+    rename the mixture over the store -- which then does not decrypt, and
+    _load_for_write() would "recover" from that by starting an empty one.
+    """
     _ensure_home()
     key, where = _get_or_make_key()
     nonce = secrets.token_bytes(12)
     ct = _aead(key).encrypt(nonce, json.dumps(data).encode(), b"poolhound-vault-v1")
-    tmp = VAULT + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(nonce + ct)
-    os.replace(tmp, VAULT)
+    fd, tmp = tempfile.mkstemp(dir=HOME, prefix=".vault.enc.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(nonce + ct)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, VAULT)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return where
+
+
+def _write_lock():
+    """One writer of vault.enc at a time, across threads and processes.
+
+    put() and drop() read the store, change one record and write it back; two
+    of them at once each wrote the store they had read, and the first save was
+    gone while both reported success. locking.exclusive is not re-entrant, so
+    nothing inside the lock may call put() or drop() again.
+    """
+    from . import locking
+    _ensure_home()
+    return locking.exclusive(HOME, "vault", timeout=20.0)
 
 def put(service, username, password):
     """Store one login. A blank password KEEPS the stored one.
@@ -395,23 +370,25 @@ def put(service, username, password):
                 f"moment the vault answers again, and nothing would say so. Fix "
                 f"the vault access, or add poolhound-{service}-user and "
                 f"poolhound-{service}-password there.")
-    data = _load_for_write()
-    if not password:
-        password = (data.get(service) or {}).get("password") or ""
+    with _write_lock():
+        data = _load_for_write()
         if not password:
-            raise VaultError(
-                f"there is no {SERVICES[service]['label']} password stored yet, so "
-                f"this one cannot be left unchanged — enter it as well.")
-    data[service] = {"username": username, "password": password}
-    return _save_raw(data)
+            password = (data.get(service) or {}).get("password") or ""
+            if not password:
+                raise VaultError(
+                    f"there is no {SERVICES[service]['label']} password stored yet, so "
+                    f"this one cannot be left unchanged — enter it as well.")
+        data[service] = {"username": username, "password": password}
+        return _save_raw(data)
 
 def drop(service):
-    data = _load_for_write()
-    if service in data:
-        del data[service]
-        _save_raw(data)
-        return True
-    return False
+    with _write_lock():
+        data = _load_for_write()
+        if service in data:
+            del data[service]
+            _save_raw(data)
+            return True
+        return False
 
 def get(service):
     """Username and password, or None. Never logged, never returned to a page."""
@@ -523,10 +500,10 @@ def put_file(service, user, secret, path=None):
     OFFERED, AND ARGUED AGAINST ON THE PAGE.
 
     A plaintext file is a real downgrade from the vault: anything that can read
-    your home directory can read the password, where the vault at least requires
-    a key the operating system is defending. It exists because some deployments
-    genuinely need it — a collector running as another user, a box with no
-    keychain and no managed identity — and because a person who wants this will
+    the directory can read the password, where the vault at least keeps it
+    apart from a copy of the ciphertext. It exists because some deployments
+    genuinely need it — a collector running as another user, a host with no
+    managed identity — and because a person who wants this will
     otherwise write the file by hand and get the permissions wrong.
 
     Two lines, username then secret, mode 0600, and the directory checked too:
@@ -599,7 +576,7 @@ def credentials_for(service, legacy_path=None):
     stop being safe today.
     """
     # Key Vault first where one is configured — that is the server, and on the
-    # server there is no Keychain and no reason to keep a second copy on disk.
+    # server there is no reason to keep a second copy on disk.
     if keyvault_name():
         u, p = kv_credentials(service)
         if u and p:
@@ -688,6 +665,9 @@ def _imds_token():
 # Read by status(), so a page can distinguish a vault that said no from a vault
 # that could not be reached at all.
 _kv_errors = {}
+# name -> monotonic time of the last failure to ask, and how long it is believed.
+_kv_failed = {}
+KV_FAIL_TTL = 30.0
 
 def kv_get(name):
     """One secret by name, or None. Never raises — a missing secret is a
@@ -700,6 +680,15 @@ def kv_get(name):
         return hit[0]
     vault = keyvault_name()
     if not vault:
+        return None
+    # A FAILURE IS REMEMBERED BRIEFLY. During a Key Vault or IMDS outage every
+    # request that needed a secret -- an anonymous page load included --
+    # waited out a 10 s IMDS and a 15 s vault timeout, one after another, and
+    # tied up a thread doing it. The reason stays in _kv_errors, so status()
+    # still says "could not ask", and the question is put again after
+    # KV_FAIL_TTL rather than on every request.
+    failed = _kv_failed.get(name)
+    if failed is not None and _time.monotonic() - failed < KV_FAIL_TTL:
         return None
     try:
         url = f"https://{vault}.vault.azure.net/secrets/{name}?api-version={KV_API}"
@@ -717,6 +706,7 @@ def kv_get(name):
         # so status() can say "the vault did not answer" instead of "not stored".
         if e.code != 404:
             _kv_errors[name] = f"HTTP {e.code}"
+            _kv_failed[name] = _time.monotonic()
             print(f"vault: Key Vault {vault!r} answered HTTP {e.code} for {name!r} "
                   f"— this is NOT the same as the secret being absent",
                   file=sys.stderr, flush=True)
@@ -725,10 +715,12 @@ def kv_get(name):
         return None
     except Exception as e:
         _kv_errors[name] = type(e).__name__
+        _kv_failed[name] = _time.monotonic()
         print(f"vault: could not reach Key Vault {vault!r} for {name!r}: "
               f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
         return None
     _kv_errors.pop(name, None)
+    _kv_failed.pop(name, None)
     _kv_cache[name] = (val, _time.time())
     return val
 
@@ -748,9 +740,11 @@ def forget_cache(service=None):
     """
     if service is None:
         _kv_cache.clear()
+        _kv_failed.clear()
     else:
         for n in kv_names(service):
             _kv_cache.pop(n, None)
+            _kv_failed.pop(n, None)
 
 
 def kv_credentials(service):
@@ -765,11 +759,10 @@ def kv_credentials(service):
 # other machines, and mixing "things a human types" with "things a machine
 # presents" in one store makes both harder to reason about.
 
-TOKEN_ACCOUNT = "agent-token"
 TOKEN_SECRET = "poolhound-agent-token"
 
-# The file the server and the Pi can be handed a token in, for a host with no
-# keychain and no managed identity.
+# The file the server and the Pi can be handed a token in: the Pi's copy, and
+# the server's when it has no managed identity.
 #
 # IT LIVED IN server.py, AND SO DID THE LOOKUP, WHICH PUT ONE ROUTE TO THE TOKEN
 # OUTSIDE THIS MODULE'S BOUNDARY. server.agent_token() read this file BEFORE
@@ -816,15 +809,16 @@ def _token_from_file(p=None):
 
 
 def agent_token(create=True):
-    """Fetch the agent token, generating one in the keychain if asked.
+    """Fetch the agent token: the token file, then Key Vault.
 
     Returned rather than printed, and never logged. Getting it onto the Pi and
     onto the server is a deliberate act by a person with a terminal — which is the
     point, because a secret that appears in scrollback has been shared with
     every log, backup and screen recording in the room.
 
-    File, then Key Vault, then the keychain — the order server.py used, kept, so
-    no deployment changes which copy it answers with.
+    File, then Key Vault — the order server.py used, kept, so no deployment
+    changes which copy it answers with. Neither is generated here: a token is
+    written by a person to Key Vault and the Pi's file, both ends at once.
     """
     tok = _token_from_file()
     if tok:
@@ -858,39 +852,15 @@ def agent_token(create=True):
             return None
         raise VaultError(f"no {TOKEN_SECRET} in Key Vault; write one there "
                          f"rather than generating a second token on this host")
-    if not _keychain_available():
-        # create=False ASKS A QUESTION; it does not request a store. "Is there a
-        # token here" has a true answer on a machine with no keychain, and that
-        # answer is no — so raising was the wrong shape twice over. server.py
-        # papered over it with a bare `except Exception: return None`, which is
-        # why nobody noticed that agent_token_fingerprint() has no such wrapper
-        # and blew up on any host with neither a keychain nor a Key Vault. The
-        # image build is one: it runs bin/selftest on Linux with the example
-        # config, and that is where this surfaced.
-        if not create:
-            return None
-        raise VaultError("no keychain here; set the token by hand on both ends")
-    try:
-        r = subprocess.run(["security", "find-generic-password", "-s", SERVICE,
-                            "-a", _kc_account(TOKEN_ACCOUNT), "-w"],
-                           capture_output=True, text=True, timeout=20)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    # create=False ASKS A QUESTION; it does not request a store. "Is there a
+    # token here" has a true answer on a host with neither a file nor a Key
+    # Vault, and that answer is no. agent_token_fingerprint() has no wrapper of
+    # its own, and the image build -- Linux, the example config -- is such a
+    # host, which is where raising here once surfaced.
     if not create:
         return None
-    # 32 bytes of urlsafe base64. Long enough that guessing is not a strategy,
-    # short enough to paste into a file over ssh without wrapping.
-    tok = secrets.token_urlsafe(32)
-    r = subprocess.run(["security", "add-generic-password", "-U", "-s", SERVICE,
-                        "-a", _kc_account(TOKEN_ACCOUNT), "-w", tok,
-                        "-D", "poolhound agent token",
-                        "-j", "Shared secret between the server and the pool agent"],
-                       capture_output=True, text=True, timeout=20)
-    if r.returncode != 0:
-        raise VaultError("could not write the token to the keychain")
-    return tok
+    raise VaultError("no agent token: write one to Key Vault and to the Pi's "
+                     "token file, both ends at once")
 
 # ---------------------------------------------------- rotating that token
 #
@@ -917,7 +887,6 @@ def agent_token(create=True):
 # value this module cannot date is REFUSED rather than honoured indefinitely.
 # It says so rather than going quiet, because a rotation that silently never
 # finishes looks exactly like one that did.
-TOKEN_ACCOUNT_PREVIOUS = "agent-token-previous"
 TOKEN_SECRET_PREVIOUS = "poolhound-agent-token-previous"
 
 # `<token> <deadline>`, whitespace separated, the deadline in RFC-3339 UTC.
@@ -926,6 +895,8 @@ TOKEN_SECRET_PREVIOUS = "poolhound-agent-token-previous"
 #
 #     printf '%s %s\n' "$OLD" "2026-10-14T00:00:00Z" > /etc/poolhound/agent.token.previous
 PREVIOUS_FORMAT = "<token> <YYYY-MM-DDTHH:MM:SSZ>"
+# The longest a rotation window may be set for, from the moment it is read.
+PREVIOUS_MAX_DAYS = 14
 
 
 def previous_token_file():
@@ -999,16 +970,6 @@ def _agent_token_previous_uncached():
         raw = None
     if not raw and keyvault_name():
         raw = kv_get(TOKEN_SECRET_PREVIOUS)
-    if not raw and not keyvault_name() and _keychain_available():
-        try:
-            r = subprocess.run(
-                ["security", "find-generic-password", "-s", SERVICE,
-                 "-a", _kc_account(TOKEN_ACCOUNT_PREVIOUS), "-w"],
-                capture_output=True, text=True, timeout=20)
-            if r.returncode == 0:
-                raw = r.stdout.strip() or None
-        except (OSError, subprocess.SubprocessError):
-            raw = None
     if not raw:
         return None
     parsed, why = _parse_previous(raw)
@@ -1017,9 +978,20 @@ def _agent_token_previous_uncached():
         return None
     tok, deadline = parsed
     import datetime as _dt
-    if deadline <= _dt.datetime.now(_dt.timezone.utc):
+    now = _dt.datetime.now(_dt.timezone.utc)
+    if deadline <= now:
         _warn_previous(f"the previous agent token expired at "
                        f"{deadline.isoformat()} — remove the second slot")
+        return None
+    # AND A DEADLINE HAS A CEILING. 9999-12-31 parsed and was honoured, which
+    # is a second permanent credential that merely carries a date. A rotation
+    # is finished in minutes once the Pi is reachable; PREVIOUS_MAX_DAYS
+    # leaves room for a Pi that is offline for a week and no more.
+    if deadline > now + _dt.timedelta(days=PREVIOUS_MAX_DAYS):
+        _warn_previous(f"the previous agent token's deadline "
+                       f"{deadline.isoformat()} is more than {PREVIOUS_MAX_DAYS} "
+                       f"days away — that is not a rotation window, so it is "
+                       f"ignored. Set a deadline within {PREVIOUS_MAX_DAYS} days.")
         return None
     if tok == agent_token(create=False):
         # A no-op rotation that reads as a finished one. Both slots holding the
@@ -1058,3 +1030,23 @@ def agent_token_fingerprint():
     if not tok:
         return None
     return hashlib.sha256(tok.encode()).hexdigest()[:12]
+
+
+# ============================================ THE POD READ TOKEN
+# A second machine secret, for GET /api/agent/pod only: another household
+# system (netinventory) reading the pod's battery and signal. NOT the agent
+# token. That one also posts samples and pulls commands, so handing it to a
+# reader would let it act as the Pi. This one reads one small JSON answer and
+# nothing else.
+#
+# Key Vault only. There is no file route, so a review server or any host
+# without the managed identity has the route closed, which is the safe answer
+# for a reader.
+POD_READ_SECRET = "poolhound-pod-read-token"
+
+
+def pod_read_token():
+    """The pod read token from Key Vault, or None (route closed)."""
+    if not keyvault_name():
+        return None
+    return kv_get(POD_READ_SECRET) or None

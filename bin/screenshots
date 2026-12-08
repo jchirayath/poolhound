@@ -68,6 +68,9 @@ SHOTS = [
 CARD_W = 880           # the card's pixel width; shown at about 440 CSS px
 CARD_RATIO = 0.63      # height as a fraction of width — a shade wider than 16:10
 CARDS = ROOT + "/docs/screenshots/cards"
+# The cards' format is render's, which copies them by it and names them in
+# info.FIGURES; written here by the same constant so the two cannot drift.
+from poolhound.render import CARD_EXT                 # noqa: E402
 WIDTH = 1180
 # 2x looked right and produced 8.4 MB of PNG across six files — 3.3 MB for one
 # of them. These are read on a landing page over somebody's phone connection
@@ -118,7 +121,10 @@ def _card(src, dest, top=0):
     keep = min(im.height - top, round(im.width * CARD_RATIO))
     im = im.crop((0, top, im.width, top + keep))
     im = im.resize((CARD_W, round(CARD_W * keep / im.width)), Image.LANCZOS)
-    im.quantize(colors=192, method=Image.MEDIANCUT).save(dest, optimize=True)
+    # WebP at quality 85 (render.CARD_EXT), not a 192-colour PNG: the eight
+    # cards went from 507 KB to 286 KB on the page every visitor loads, and a
+    # screenshot of a page is exactly what lossy compression is good at.
+    im.save(dest, "WEBP", quality=85, method=6)
     return os.path.getsize(dest)
 
 
@@ -183,15 +189,19 @@ def _pi_payloads(data):
     return devices, status, {"events": list(reversed(events))[:12]}
 
 
-def _pi_local_view():
-    """What the agent's /local answers, from its own code, on a scratch disk."""
+def _pi_local_view(panel):
+    """What the agent's /local answers, from its own code, on a scratch disk.
+
+    `panel` is the reading the page's own circuits are drawn from (the demo
+    pool's newest sample), so a scene card's Run or Stop agrees with the
+    switches beside it -- scenes.running() reads exactly this."""
     import tempfile
     from poolhound import pirunner, scenes as _scenes, schedule as _schedule
     prev = os.environ.get("POOLHOUND_DATA")
     d = tempfile.mkdtemp(prefix="poolhound-pi-shot-")
     os.environ["POOLHOUND_DATA"] = d
     try:
-        r = pirunner.Runner(lambda c, g: {"ok": True}, None, lambda: {"pump": 1},
+        r = pirunner.Runner(lambda c, g: {"ok": True}, None, lambda: dict(panel),
                             log=lambda *a: None, sleep=lambda s: None)
         for t in _scenes.templates()[2:]:
             _scenes.save(t, "door:pool.html", {})
@@ -210,6 +220,9 @@ def _pi_local_view():
 def _pi_page(browser, data, out):
     import json
     devices, status, activity = _pi_payloads(data)
+    import csv
+    with open(os.path.join(data, "samples.csv"), newline="") as f:
+        panel = list(csv.DictReader(f))[-1]
     with open(os.path.join(ROOT, "deploy", "poolhound-local.html"), encoding="utf-8") as f:
         page_html = f.read()
     answers = {"/pool.html": ("text/html", page_html),
@@ -220,7 +233,7 @@ def _pi_page(browser, data, out):
                # Scenes and schedules, as the Pi's runner would serve them,
                # built by that runner in a scratch directory from the starting
                # points the app offers -- pictures of things nobody saved.
-               "/poollocal": ("application/json", json.dumps(_pi_local_view()))}
+               "/poollocal": ("application/json", json.dumps(_pi_local_view(panel)))}
 
     def answer(route):
         from urllib.parse import urlsplit
@@ -251,8 +264,141 @@ def _pi_page(browser, data, out):
     dest = os.path.join(out, f"{PI_STEM}.png")
     pg.screenshot(path=dest, full_page=True)
     pg.close()
-    card = _card(dest, os.path.join(CARDS, f"{PI_STEM}.png"), top=top)
+    card = _card(dest, os.path.join(CARDS, PI_STEM + CARD_EXT), top=top)
     return PI_STEM, (_shrink(dest), card)
+
+
+# SCENES AND SWITCH OFF LATER, which a file:// capture cannot show. Both cards
+# fill themselves from /api/scenes and /api/schedules, and a file has no API,
+# so the Control capture above draws them empty. This one serves the
+# authenticated build from a made-up origin and answers exactly three routes:
+# health (a token, so the buttons are live rather than dimmed -- it is never
+# sent anywhere, because every POST is refused), and the two listings, built by
+# scenes.py and schedule.py themselves on a scratch disk from the starting
+# points the app offers. Run or Stop on each card follows the demo pool's
+# newest reading, as it does on the real page.
+SCENES_STEM = "scenes-light"
+QUICK_STEM = "switch-off-later-light"
+SCENES_ORIGIN = "http://poolhound.example.com"
+
+
+def _scene_payloads(panel):
+    import tempfile
+    from poolhound import config, scenes as _scenes, schedule as _schedule
+    prev = os.environ.get("POOLHOUND_DATA")
+    d = tempfile.mkdtemp(prefix="poolhound-scene-shot-")
+    os.environ["POOLHOUND_DATA"] = d
+    try:
+        cfg = config.load()
+        for t in _scenes.templates()[2:]:
+            _scenes.save(t, "demo", cfg)
+        for body in ({"action": "set", "device": "Aux_1", "value": 1,
+                      "repeat": "daily", "time": "19:30"},
+                     {"action": "set", "device": "Filter_Pump", "value": 0,
+                      "repeat": "once", "in_min": 120},
+                     {"action": "all_off", "repeat": "once", "in_min": 360}):
+            _schedule.create(body, "demo", cfg)
+        now = _schedule.utcnow()
+        row = {k: ("" if v is None else str(v)) for k, v in panel.items()}
+        sched = _schedule.listing(cfg)
+        # No scheduler thread runs in a scratch directory, and the listing
+        # says so honestly with an amber "has not checked the clock" notice.
+        # The picture is of the ordinary state, a scheduler that just ticked.
+        sched["scheduler"] = {**sched["scheduler"], "running": True,
+                              "stale": False, "last_tick": _schedule._iso(now)}
+        return _scenes.listing(cfg, [(now, row)]), sched
+    finally:
+        if prev is None:
+            os.environ.pop("POOLHOUND_DATA", None)
+        else:
+            os.environ["POOLHOUND_DATA"] = prev
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _scenes_shot(browser, site, data, out):
+    import csv
+    import json
+    from urllib.parse import urlsplit
+    with open(os.path.join(data, "samples.csv"), newline="") as f:
+        panel = list(csv.DictReader(f))[-1]
+    scenes, schedules = _scene_payloads(panel)
+    api = {"/api/health": {"token": "screenshot-not-a-token", "role": "admin"},
+           "/api/scenes": scenes, "/api/schedules": schedules}
+
+    def answer(route):
+        u = urlsplit(route.request.url)
+        if f"{u.scheme}://{u.netloc}" != SCENES_ORIGIN or route.request.method != "GET":
+            return route.abort()
+        if u.path in api:
+            return route.fulfill(status=200, content_type="application/json",
+                                 body=json.dumps(api[u.path]))
+        f = os.path.realpath(os.path.join(site, u.path.lstrip("/")))
+        if f.startswith(os.path.realpath(site) + os.sep) and os.path.isfile(f):
+            return route.fulfill(status=200, path=f)
+        return route.abort()
+
+    pg = browser.new_page(viewport={"width": WIDTH, "height": 1400},
+                          color_scheme="light", device_scale_factor=SCALE)
+    pg.add_init_script("window.WebSocket = function () {"
+                       " throw new Error('no live feed in a screenshot'); };")
+    pg.route("**/*", answer)
+    pg.goto(SCENES_ORIGIN + "/admin.html#ctl-scenes", wait_until="networkidle")
+    pg.wait_for_selector("#scene-list button")
+    pg.wait_for_selector("#quick-off button[data-what]")
+    pg.wait_for_timeout(350)
+    # TWO PICTURES, because one card cannot hold both and still be read: the
+    # scenes from their heading to the "New scene" row, and the Switch off
+    # later card on its own. Each is clipped from its heading, so neither card
+    # opens on a sliver of the menu above it.
+    clip = """(ids) => {
+        const a = document.querySelector(ids[0]).getBoundingClientRect();
+        const b = document.querySelector(ids[1]).getBoundingClientRect();
+        const l = Math.min(a.left, b.left) - 14, r = Math.max(a.right, b.right) + 14;
+        return {x: l, y: a.top + scrollY - 14, width: r - l, height: b.bottom - a.top + 28};
+    }"""
+    shots = []
+    for stem, ids in ((SCENES_STEM, ["#ctl-scenes > h2", "#scene-new"]),
+                      (QUICK_STEM, ["#quick-off-card", "#quick-off-card"])):
+        dest = os.path.join(out, f"{stem}.png")
+        pg.screenshot(path=dest, full_page=True, clip=pg.evaluate(clip, ids))
+        if stem == SCENES_STEM:
+            # The scene cards span the column; the row of buttons is narrower.
+            box = pg.evaluate(clip, ["#ctl-scenes > h2", "#scene-list"])
+            row = pg.evaluate(clip, ["#scene-new", "#scene-new"])
+            box["height"] = row["y"] + row["height"] - box["y"]
+            pg.screenshot(path=dest, full_page=True, clip=box)
+        shots.append((stem, _shrink(dest), _card(dest, os.path.join(CARDS, stem + CARD_EXT))))
+    pg.close()
+    return shots
+
+
+# THE ALERTS, cut to what interrupts you: the Notifications list from its
+# heading down to "Running too long", the one setting there that is a number
+# -- how long anything may run before it is an alert. From the static build:
+# these fields are rendered, not fetched, so file:// shows them as served.
+ALERTS_STEM = "alerts-light"
+
+
+def _alerts_shot(browser, page_path, out):
+    pg = browser.new_page(viewport={"width": WIDTH, "height": 1400},
+                          color_scheme="light", device_scale_factor=SCALE)
+    pg.goto("file://" + page_path, wait_until="networkidle")
+    pg.evaluate("() => document.querySelector("
+                "'[role=tab][data-tab=\"settings\"]').click()")
+    pg.wait_for_selector("#notify-form .n-hours", state="visible")
+    pg.wait_for_timeout(350)
+    box = pg.evaluate("""() => {
+        const f = document.getElementById('notify-form');
+        const a = f.querySelector('h3.fh').getBoundingClientRect();
+        const b = f.querySelector(".n-hours").getBoundingClientRect();
+        const r = f.getBoundingClientRect();
+        return {x: r.left - 14, y: a.top + scrollY - 14,
+                width: r.width + 28, height: b.bottom - a.top + 28};
+    }""")
+    dest = os.path.join(out, f"{ALERTS_STEM}.png")
+    pg.screenshot(path=dest, full_page=True, clip=box)
+    pg.close()
+    return ALERTS_STEM, _shrink(dest), _card(dest, os.path.join(CARDS, ALERTS_STEM + CARD_EXT))
 
 
 GLANCE_STEM = "glance"
@@ -367,11 +513,13 @@ def main():
                 panel = pg.query_selector(f"#tab-{tab}")
                 dest = os.path.join(out, f"{stem}.png")
                 (panel or pg).screenshot(path=dest)
-                card = _card(dest, os.path.join(CARDS, f"{stem}.png"))
+                card = _card(dest, os.path.join(CARDS, stem + CARD_EXT))
                 taken.append((stem, _shrink(dest), card))
                 pg.close()
             stem, (size, card) = _pi_page(browser, data, out)
             taken.append((stem, size, card))
+            taken.extend(_scenes_shot(browser, site, data, out))
+            taken.append(_alerts_shot(browser, page_path, out))
             taken.append(_glance(browser, page_path, out))
             browser.close()
         for stem, size, card in taken:
@@ -387,7 +535,7 @@ def main():
         heavy = [(s, c) for s, _, c in taken if c and c > MAX_CARD_BYTES]
         if heavy:
             for stem, c in heavy:
-                print(f"  {stem}.png is {c/1024:.0f} KB — over the "
+                print(f"  {stem}{CARD_EXT} is {c/1024:.0f} KB — over the "
                       f"{MAX_CARD_BYTES/1024:.0f} KB card budget")
             return 1
         return 0

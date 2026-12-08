@@ -25,11 +25,9 @@ upcoming commands baked at 06:00 is wrong by 06:01.
 Everything the server sends is put on the page with textContent. A schedule's
 `by` is an identity from a proxy header and a refusal is the agent's own words.
 """
-import html
 
 from . import commands as C, config, schedule
-
-esc = html.escape
+from .markup import esc  # the one owner; see markup.py
 
 
 def _choices(cfg=None):
@@ -40,13 +38,21 @@ def _choices(cfg=None):
     out for the reason the Control tab gives: it is not a toggle.
     """
     cat = C.catalogue(cfg)
-    out = []
+    out = [("all_off||", "Everything off", "off", None, None)]
     for dev, spec in cat["switches"].items():
         if dev == "SWG/Boost":
             continue
         out.append((f"set|{dev}|1", f"{spec['label']} on", "on", None, None))
         out.append((f"set|{dev}|0", f"{spec['label']} off", "off", None, None))
+    # A heater's own switch -- POOL HEATER / SPA HEATER, the thing that stops
+    # the burner (commands.HEATERS) -- beside its temperature below.
+    for dev in C.HEATERS:
+        lbl = cat["setpoints"][dev]["label"]
+        out.append((f"heat|{dev}|1", f"{lbl} on", "on", None, None))
+        out.append((f"heat|{dev}|0", f"{lbl} off", "off", None, None))
     for dev, spec in cat["setpoints"].items():
+        if spec.get("read_only"):
+            continue                    # shown on its card, never offered to set
         out.append((f"setpoint|{dev}", f"{spec['label']} to…", "set",
                     spec["min"], spec["max"]))
     return out
@@ -81,6 +87,48 @@ def after_select(device, cfg=None, idn=""):
             f'{"".join(opts)}</select></label>'
             f'<p class="ctl-cool">An automatic off is an ordinary command, '
             f'audited as auto-off.{esc(netnote)}</p>')
+
+
+def _mins(m):
+    return f"{m} min" if m < 60 else f"{m / 60:g} h"
+
+
+# One tap each: (what, minutes from now). Pump and everything at two hours,
+# a heater at one -- a heater left on is the one that costs.
+QUICK_OFFS = (("set|Filter_Pump|0", 120), ("heat|Pool_Heater|0", 60),
+              ("heat|Spa_Heater|0", 60), ("all_off||", 120))
+
+
+def quick_offs(cfg=None):
+    """The "switch off later" card: one-off OFFs counted from now (create's
+    `in_min`), as presets and as a pick-any pair. Only offs: an ON offered at
+    one tap is a heater lit by a stray touch."""
+    labels = {v: lbl for v, lbl, k, _, _ in _choices(cfg) if k == "off"}
+    presets = "".join(
+        f'<button type="button" class="btn" data-what="{esc(v)}" data-in="{m}" '
+        f'aria-label="Schedule: {esc(labels[v])} in {_mins(m)}">'
+        f'{esc(labels[v])} in {_mins(m)}</button>'
+        for v, m in QUICK_OFFS if v in labels)
+    whats = "".join(f'<option value="{esc(v)}">{esc(lbl)}</option>' for v, lbl in labels.items())
+    ins = "".join(f'<option value="{m}"{" selected" if m == 120 else ""}>in {_mins(m)}</option>'
+                  for m in schedule.IN_MIN_CHOICES)
+    return f'''
+  <div class="card" id="quick-off-card">
+    <h3 class="fh">Switch off later</h3>
+    <p class="sub">One tap sets a one-off schedule, counted from now; it appears
+    under Due below, where it can be cancelled.</p>
+    <div class="factions" id="quick-off">{presets}</div>
+    <div class="frow">
+      <label class="f"><span>Switch off</span>
+        <select id="quick-what" aria-label="What to switch off later">{whats}</select></label>
+      <label class="f f-sm"><span>When</span>
+        <select id="quick-in" aria-label="How long from now">{ins}</select></label>
+    </div>
+    <div class="factions">
+      <button type="button" class="btn primary" id="quick-add">Schedule it</button>
+      <span class="fmsg" id="quick-msg" role="status"></span>
+    </div>
+  </div>'''
 
 
 def section(cfg=None):
@@ -119,7 +167,8 @@ def section(cfg=None):
   {esc(nets_txt)}. It is set in <code>[schedule.max_on]</code> in config.toml,
   not on this page. Devices that can be switched off automatically:
   {esc(autos_txt)}.</p>
-  <div class="v-warn" id="sched-dead" hidden style="margin-bottom:14px"></div>
+  <div class="v-warn" id="sched-dead" role="alert" hidden style="margin-bottom:14px"></div>
+  {quick_offs(cfg)}
   <div class="card">
     <form id="sched-form" class="form">
       <div class="frow">
@@ -164,7 +213,9 @@ def section(cfg=None):
     <tbody id="sched-hist"><tr><td colspan="5" class="empty">Reading the schedule…</td></tr></tbody>
   </table></div>
   <p class="sub" id="sched-hist-note"></p>
-  <p class="sub" id="sched-alive" role="status"></p>
+  <!-- Not a live region: it restates its age on every poll, which a screen
+       reader would announce every 20 s. #sched-dead is the one that speaks. -->
+  <p class="sub" id="sched-alive"></p>
 </section>'''
 
 
@@ -198,8 +249,9 @@ SCRIPT = r"""
   function chosen() {
     var parts = what.value.split('|');
     var o = what.options[what.selectedIndex];
-    return {action: parts[0], device: parts[1],
-            value: parts[0] === 'set' ? Number(parts[2]) : (val.value === '' ? null : Number(val.value)),
+    return {action: parts[0], device: parts[1] || null,
+            value: parts[0] === 'set' || parts[0] === 'heat' ? Number(parts[2])
+                 : parts[0] === 'all_off' ? null : (val.value === '' ? null : Number(val.value)),
             kind: o ? o.getAttribute('data-kind') : '', opt: o};
   }
 
@@ -298,6 +350,7 @@ SCRIPT = r"""
         cell(tr, o.what + ' (' + o.label + ')');
         cell(tr, o.cause === 'max-on' ? 'household limit'
                : o.cause === 'schedule' ? 'a scheduled off, retrying'
+               : o.cause === 'press' ? 'an off that did not take, retrying'
                : 'switched on by ' + o.by);
         cell(tr, o.sent_at ? 'sent, waiting for the panel'
                : (o.attempts ? 'not delivered yet, ' + o.attempts + ' attempt(s)' : 'waiting'),
@@ -441,14 +494,46 @@ SCRIPT = r"""
     });
   });
 
+  /* Switch off later: a one-off OFF, `in_min` from now by the server's clock. */
+  var qmsg = document.getElementById('quick-msg');
+  function quick(v, mins, label) {
+    var p = v.split('|');
+    qmsg.textContent = 'saving…'; qmsg.className = 'fmsg';
+    post('/api/schedule', {action: p[0], device: p[1] || null,
+                           value: p[0] === 'all_off' ? null : Number(p[2]),
+                           repeat: 'once', in_min: mins}).then(function (res) {
+      if (!res.ok) { qmsg.textContent = res.j.error || 'refused'; qmsg.className = 'fmsg bad'; return; }
+      qmsg.textContent = 'scheduled: ' + label; qmsg.className = 'fmsg ok';
+      load();
+    });
+  }
+  /* Dimmed for a reader without `operate` by access.UI's selector, as the
+     form is; the server refuses regardless. */
+  document.querySelectorAll('#quick-off button[data-what]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      quick(b.getAttribute('data-what'), Number(b.getAttribute('data-in')), b.textContent);
+    });
+  });
+  var qadd = document.getElementById('quick-add');
+  if (qadd) {
+    qadd.addEventListener('click', function () {
+      var w = document.getElementById('quick-what'), n = document.getElementById('quick-in');
+      quick(w.value, Number(n.value), w.options[w.selectedIndex].textContent + ' '
+            + n.options[n.selectedIndex].textContent);
+    });
+  }
+
   /* Sensible starting values: today, the next whole hour. */
   var now = new Date();
   date.value = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
   shape();
   load();
   /* The countdowns tick locally; the list is re-read every half minute, and
-     not while the tab is hidden. */
+     neither happens while the tab is hidden -- the one-second tick used to run
+     regardless, rewriting cells nobody could see all night in a pocket. The
+     visibility handler below reloads, which redraws them, on return. */
   setInterval(function () {
+    if (document.hidden) return;
     document.querySelectorAll('#sched-list [data-next], #sched-offs [data-next]').forEach(function (td) {
       td.textContent = countdown(td.getAttribute('data-next'));
     });

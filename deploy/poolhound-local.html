@@ -156,12 +156,16 @@ button.danger:hover:not(:disabled){border-color:var(--bad);background:rgba(210,8
 .card .what{font-size:.82rem;color:var(--muted);margin:0 0 .3rem;overflow-wrap:anywhere}
 .card .meta{font-family:var(--mono);font-size:.68rem;color:var(--faint);margin:0 0 .6rem}
 .acts{display:flex;flex-wrap:wrap;gap:.45rem}
+.alloff{margin:.8rem 0 0}
 .note{font-family:var(--mono);font-size:.72rem;color:var(--faint);margin:.4rem 0 0}
 .note.bad{color:var(--bad)} .note.ok{color:var(--ok)} .note.warn{color:var(--warn)}
 details.form{margin:.6rem 0 1rem;border:1px solid var(--line);border-radius:var(--radius);
       background:var(--ink-2);padding:.2rem 1rem}
 details.form summary{cursor:pointer;padding:.6rem 0;font-size:.88rem;color:var(--water-lt)}
 .frm{display:grid;gap:.6rem;padding:.2rem 0 1rem}
+/* display:grid outranks the hidden attribute's own display:none, so a form
+   marked hidden stayed on screen -- the read-only pump speed kept its Set. */
+[hidden]{display:none!important}
 .frm label{display:flex;flex-direction:column;gap:.25rem;font-size:.78rem;color:var(--muted)}
 .frm select,.frm input{font:inherit;font-size:.9rem;color:var(--text);background:var(--ink);
       border:1px solid var(--line);border-radius:10px;padding:.5rem .6rem;min-height:2.6rem;max-width:100%}
@@ -171,6 +175,7 @@ details.form summary{cursor:pointer;padding:.6rem 0;font-size:.88rem;color:var(-
 .step{display:grid;grid-template-columns:minmax(7rem,1fr) auto auto;gap:.4rem;align-items:center;font-size:.85rem}
 .step select,.step input{min-height:2.3rem;padding:.3rem .5rem}
 .step input{width:5.2rem}
+.step .unit{color:var(--faint);font-size:.78rem;min-width:2.2rem}
 .hist{font-family:var(--mono);font-size:.74rem;color:var(--muted)}
 .hist div{padding:.25rem 0;border-bottom:1px solid var(--line-soft)}
 .hist .bad{color:var(--bad)}
@@ -233,8 +238,8 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     <span class="dot" id="conn"></span>
     <span class="stamp" id="stamp">never read</span>
     <button class="primary" id="refresh">Refresh</button>
-    <button class="danger" id="alloff">All off</button>
     <button id="resync" title="Restart AqualinkD to re-read the panel">Resync</button>
+    <button id="reload" title="Reload this page, to pick up a new version of it">Reload page</button>
   </div>
 
   <div class="readouts" id="readouts"></div>
@@ -242,14 +247,42 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   <h2>Salt cell</h2>
   <div class="sub2">aquapure swg</div>
   <div class="readouts" id="swg"></div>
+  <!-- Salt cell output: set through poolhound's agent, as the pump speed is
+       (range, 10-minute cooldown, wake and read-back, an Activity row).
+       Hidden until the agent says it offers it. -->
+  <div class="frm" id="swg-form" hidden>
+    <div class="row">
+      <label>Salt cell output, %
+        <input type="number" id="swg-val" step="1" inputmode="numeric"
+               aria-label="New salt cell output, percent"></label>
+      <label>&nbsp;<button type="button" class="primary" id="swg-set">Set output</button></label>
+    </div>
+    <p class="note" id="swg-note" role="status"></p>
+  </div>
+  <p class="note" id="swg-ro" hidden></p>
 
   <h2>Setpoints</h2>
   <div class="sub2">targets held by the panel</div>
   <div class="readouts" id="setpoints"></div>
+  <!-- Pump speed: set through poolhound's agent, under the app's rules (range,
+       cooldown, wake and read-back), and listed under Activity. Hidden until
+       the agent says it offers it. -->
+  <div class="frm" id="speed-form" hidden>
+    <div class="row">
+      <label>Pump speed, RPM
+        <input type="number" id="speed-val" step="1" inputmode="numeric"
+               aria-label="New pump speed, RPM"></label>
+      <label>&nbsp;<button type="button" class="primary" id="speed-set">Set speed</button></label>
+    </div>
+    <p class="note" id="speed-note" role="status"></p>
+  </div>
+  <p class="note" id="speed-ro" hidden></p>
 
   <h2>Circuits</h2>
   <div class="sub2">tap to switch · verified against the panel</div>
   <div class="grid" id="circuits"></div>
+  <div class="acts alloff"><button type="button" class="danger" id="all-off">Everything off</button></div>
+  <p class="note" id="all-off-note" role="status"></p>
 
   <h2>Scenes</h2>
   <div class="sub2">several controls in one tap · the same scenes as the poolhound app</div>
@@ -260,6 +293,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   <h2>Schedules</h2>
   <div class="sub2">run by this Pi · the same schedules as the poolhound app</div>
   <p class="note" id="sched-status" role="status">loading…</p>
+  <div class="frm" id="quick-off"></div>
   <div class="cards" id="sched-list"></div>
   <details class="form" id="sched-form"><summary>New schedule</summary><div id="sched-editor"></div></details>
   <div id="sched-offs"></div>
@@ -352,9 +386,22 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var el = document.getElementById('stamp');
     if (!lastRead) { el.textContent = 'never read'; return; }
     var age = Date.now() - lastRead;
-    el.innerHTML = 'panel read <b>' + fmtAge(age) + '</b>';
+    el.textContent = 'panel read ';
+    el.appendChild(node('b', null, fmtAge(age)));
     // Past a minute the reading is old enough that acting on it is a guess.
     el.className = 'stamp' + (age > 60000 ? ' stale' : '');
+  }
+
+  // EVERY FIELD AQUALINKD SUPPLIES IS TEXT, NEVER MARKUP. Device names,
+  // readings and setpoints come from a daemon with no authentication that
+  // anything on the house network can reconfigure, so they reach the page
+  // through textContent only. node() is the one way this script builds an
+  // element with words in it; there is no innerHTML left that carries data.
+  function node(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
   }
 
   function fetchJSON(url, opts) {
@@ -445,7 +492,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       ['spa',  state['Temperature/Spa'],  '°F'],
       ['pump', state['Filter_Pump'],      ' RPM']
     ];
-    ro.innerHTML = '';
+    ro.textContent = '';
     items.forEach(function (it) {
       var k = it[0], dev = it[1], unit = it[2], v = '—';
       if (dev) {
@@ -461,8 +508,10 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       }
       var el = document.createElement('div');
       el.className = 'ro';
-      el.innerHTML = '<div class="k">' + k + '</div><div class="v">' + v +
-                     (v !== '—' ? '<small>' + unit + '</small>' : '') + '</div>';
+      el.appendChild(node('div', 'k', k));
+      var vv = node('div', 'v', v);
+      if (v !== '—') vv.appendChild(node('small', null, unit));
+      el.appendChild(vv);
       ro.appendChild(el);
     });
 
@@ -470,7 +519,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     paintSetpoints();
 
     var host = document.getElementById('circuits');
-    host.innerHTML = '';
+    host.textContent = '';
     ORDER.forEach(function (id) {
       var dev = state[id];
       if (!dev) return;
@@ -481,9 +530,11 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       tile.className = 'tile';
 
       var left = document.createElement('div');
-      left.innerHTML = '<div class="nm"><span class="dot ' + (busy[id] ? 'busy' : (on ? 'on' : 'off')) + '"></span>' +
-                       meta.name + '</div>' +
-                       '<div class="sub">' + dev.name + (meta.note ? ' · ' + meta.note : '') + '</div>';
+      var nm = node('div', 'nm');
+      nm.appendChild(node('span', 'dot ' + (busy[id] ? 'busy' : (on ? 'on' : 'off'))));
+      nm.appendChild(document.createTextNode(String(meta.name)));
+      left.appendChild(nm);
+      left.appendChild(node('div', 'sub', String(dev.name) + (meta.note ? ' · ' + meta.note : '')));
 
       var b = document.createElement('button');
       b.className = 'tgl';
@@ -503,9 +554,11 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var el = document.createElement('div');
     var empty = (v === null || v === undefined || v === '' || v === '—');
     el.className = 'ro' + (empty ? ' empty' : '');
-    el.innerHTML = '<div class="k">' + k + '</div><div class="v">' + (empty ? '—' : v) +
-                   (!empty && unit ? '<small>' + unit + '</small>' : '') + '</div>' +
-                   (why ? '<div class="why">' + why + '</div>' : '');
+    el.appendChild(node('div', 'k', k));
+    var vv = node('div', 'v', empty ? '—' : v);
+    if (!empty && unit) vv.appendChild(node('small', null, unit));
+    el.appendChild(vv);
+    if (why) el.appendChild(node('div', 'why', why));
     host.appendChild(el);
   }
 
@@ -514,7 +567,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   // moving through it. Saying so is more useful than rendering a blank.
   function paintSWG() {
     var host = document.getElementById('swg');
-    host.innerHTML = '';
+    host.textContent = '';
     var pct = state['SWG/Percent'], ppm = state['SWG/PPM'], boost = state['SWG/Boost'];
     var pumpOff = !state['Filter_Pump'] || state['Filter_Pump'].state !== 'on';
     var why = pumpOff ? 'needs the filter pump running' : 'cell not reporting';
@@ -526,59 +579,127 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
 
   function paintSetpoints() {
     var host = document.getElementById('setpoints');
-    host.innerHTML = '';
+    host.textContent = '';
     // Heater targets ride on the heater device as spvalue, not as a separate
     // entity, and survive even when the water sensors read -999.
     var ph = state['Pool_Heater'], sh = state['Spa_Heater'];
     cell(host, 'pool heat', ph && ph.spvalue ? ph.spvalue : null, '°F');
     cell(host, 'spa heat',  sh && sh.spvalue ? sh.spvalue : null, '°F');
     cell(host, 'freeze',    st.frz_protect_set_pnt || null, '°F');
+    // The speed the pump runs at, or will next run at: AqualinkD keeps the
+    // last one while the pump is off. 0 is a stopped pump, not a setting.
+    var fp = state['Filter_Pump'], rpm = fp ? Number(fp.Pump_RPM) : 0;
+    cell(host, 'pump speed', rpm > 0 ? rpm : null, ' RPM');
   }
 
-  // No ALL OFF api exists — the string in the daemon is the menu landmark it
-  // navigates to, not a command. So this walks the circuits that are actually on
-  // and switches them off one at a time, slowly, because each PDA command drives
-  // the panel into programming mode and they must not overlap.
-  function allOff() {
-    var on = ORDER.filter(function (id) { return state[id] && state[id].state === 'on'; });
-    if (!on.length) { log('nothing is on', 'ok'); return; }
-    // Pump last: it gates the others, so switching it off first can leave the
-    // rest stranded on with no way to command them.
-    on.sort(function (a, b) { return (a === 'Filter_Pump') - (b === 'Filter_Pump'); });
+  // ------------------------------------------- setpoints set from this page
+  // The pump's speed and the salt cell's output, each with a box and a Set
+  // that go through the agent (POST /poollocal/setpoint), so a press from
+  // here gets the app's range, cooldown, wake, read-back and Activity row.
+  // One setter for both; each entry says only what differs.
+  var SETTABLE = {
+    speed: {
+      device: 'Filter_Pump/RPM', noun: 'pump speed', unit: ' RPM',
+      // AqualinkD keeps the last speed while the pump is off; 0 is stopped.
+      now: function () {
+        var fp = state['Filter_Pump'], rpm = fp ? Number(fp.Pump_RPM) : 0;
+        return rpm > 0 ? rpm : null;
+      },
+      // As the app asks: only a faster pump, because draw goes roughly as the
+      // cube of speed. Slower costs less.
+      confirm: function (want, was) {
+        if (!was || want <= was) return true;
+        var more = Math.round((Math.pow(want / was, 3) - 1) * 100);
+        return window.confirm('The pump draws roughly the cube of its speed, so ' + was + ' to ' +
+                              want + ' RPM uses about ' + more + '% more power.\n\nSet the pump to ' +
+                              want + ' RPM?');
+      }
+    },
+    swg: {
+      device: 'SWG/Percent', noun: 'salt cell output', unit: '%',
+      // Absent, not zero, while the cell is not reporting (no flow).
+      now: function () {
+        var p = state['SWG/Percent'];
+        return p && p.value !== undefined && p.value !== '' ? Number(p.value) : null;
+      },
+      // 0 makes no chlorine at all, and chlorine takes days to come back.
+      confirm: function (want) {
+        return want !== 0 || window.confirm('At 0% the salt cell makes no chlorine, and chlorine ' +
+                                            'takes days to recover.\n\nSet the salt cell to 0%?');
+      }
+    }
+  };
+  var setting = 0;   // presses waiting on their read-back; see autoReload
 
-    var names = on.map(function (id) { return (NAMES[id] || {}).name || id; });
-    if (!window.confirm('Switch off ' + on.length + ' circuit(s)?\n\n' + names.join('\n') +
-                        '\n\nThis takes about ' + Math.round(on.length * 20) + 's.')) return;
-
-    document.getElementById('alloff').disabled = true;
-    log('all off: ' + names.join(', '));
-
-    var seq = Promise.resolve();
-    on.forEach(function (id) {
-      seq = seq.then(function () {
-        var nm = (NAMES[id] || {}).name || id;
-        log('  → ' + nm + ' off');
-        // Wake first, same as toggle(): the first command after a sleep is lost
-        // while the panel is still coming up.
-        return fetchJSON(API + '/status').catch(function () { return null; })
-          .then(function () { return new Promise(function (r) { setTimeout(r, 5000); }); })
-          .then(function () { return command('/' + id + '/set', 0); })
-          .catch(function () { return null; })
-          .then(function () { return new Promise(function (r) { setTimeout(r, 15000); }); });
-      });
+  function settableSpec(k) {
+    return ((local && local.devices || {}).setpoints || {})[SETTABLE[k].device];
+  }
+  function setSettable(k) {
+    var o = SETTABLE[k], sp = settableSpec(k);
+    var inp = document.getElementById(k + '-val');
+    var want = Math.round(Number(inp.value));
+    if (!sp) return;
+    if (inp.value === '' || !(want >= sp.min && want <= sp.max)) {
+      note(k + '-note', 'type a ' + o.noun + ' from ' + sp.min + ' to ' + sp.max + o.unit, 'bad');
+      inp.focus();
+      return;
+    }
+    if (!o.confirm(want, o.now())) return;
+    var b = document.getElementById(k + '-set');
+    b.disabled = true;
+    setting++;
+    note(k + '-note', 'sending ' + want + o.unit + ' — the Pi wakes the panel and checks it, about half a minute', 'warn');
+    log(o.noun + ' → ' + want + o.unit + ', through the Pi');
+    post('setpoint', {device: o.device, value: want}).then(function () {
+      // Judged by the panel, not by the send: read back once the Pi has had
+      // time to wake, press and settle (5 s + 20 s), with a margin.
+      setTimeout(function () {
+        read().catch(function () {}).then(function () {
+          b.disabled = false;
+          setting--;
+          loadActivity();
+          var got = o.now();
+          if (got === want) {
+            note(k + '-note', 'the ' + o.noun + ' is ' + want + o.unit, 'ok');
+            log(o.noun + ' is now ' + want + o.unit, 'ok');
+          } else {
+            note(k + '-note', 'the panel still reports ' + (got !== null ? got + o.unit : 'nothing') +
+                 ' — see Activity for what the Pi found', 'bad');
+            log(o.noun + ' did not change to ' + want + o.unit, 'bad');
+          }
+        });
+      }, 35000);
+    }).catch(function (e) {
+      b.disabled = false;
+      setting--;
+      note(k + '-note', 'not sent: ' + e.message, 'bad');
+      log(o.noun + ' not sent: ' + e.message, 'bad');
     });
-    seq.then(function () { return new Promise(function (r) { setTimeout(r, 20000); }); })
-      .then(read)
-      .then(function () {
-        var still = ORDER.filter(function (id) { return state[id] && state[id].state === 'on'; });
-        if (!still.length) log('everything is off', 'ok');
-        else log('still on: ' + still.map(function (id) { return (NAMES[id]||{}).name||id; }).join(', ') +
-                 ' — likely the "is same" bug; use the panel', 'bad');
-        document.getElementById('alloff').disabled = false;
-      })
-      .catch(function () { document.getElementById('alloff').disabled = false; });
   }
+  function paintSettable(k) {
+    var o = SETTABLE[k], sp = settableSpec(k);
+    var f = document.getElementById(k + '-form');
+    var ro = document.getElementById(k + '-ro');
+    // Read-only where the panel cannot take it: the reading stays in the cells
+    // above, and the reason is said instead of a Set the panel would ignore.
+    f.hidden = !sp || !!sp.read_only;
+    ro.hidden = !(sp && sp.read_only);
+    if (sp && sp.read_only) ro.textContent = o.noun.charAt(0).toUpperCase() + o.noun.slice(1) +
+                                             ' is shown, not set: ' + sp.read_only + '.';
+    if (!sp || sp.read_only) return;
+    var inp = document.getElementById(k + '-val');
+    inp.min = sp.min; inp.max = sp.max;
+    inp.placeholder = sp.min + '–' + sp.max;
+  }
+  Object.keys(SETTABLE).forEach(function (k) {
+    document.getElementById(k + '-set').addEventListener('click', function () { setSettable(k); });
+  });
+  function paintSettables() { Object.keys(SETTABLE).forEach(paintSettable); }
 
+  // ONE "everything off", the agent's (#all-off, under the circuits). The
+  // status bar carried a second one that walked the circuits from the browser:
+  // the pump last but the heaters in no order, nothing to stop a scene that was
+  // still turning things on, and a sequence that died with the tab.
   function toggle(id, want) {
     if (busy[id]) return;
     var meta = NAMES[id] || { name: id };
@@ -614,19 +735,56 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
         });
     }
 
-    attempt(1)
-      .then(function (ok) {
-        busy[id] = false;
-        loadActivity();
-        if (ok) {
-          log(meta.name + ' is now ' + (want ? 'on' : 'off'), 'ok');
-        } else if (id !== 'Filter_Pump' && state['Filter_Pump'] && state['Filter_Pump'].state !== 'on') {
-          // Name the most common real cause instead of just reporting failure.
-          log(meta.name + ' did not change — the filter pump is off, and the panel ' +
-              'requires it for most circuits', 'warn');
-        } else {
-          log(meta.name + ' did not change after ' + ATTEMPTS + ' attempts', 'bad');
+    function finish(ok, tries) {
+      busy[id] = false;
+      loadActivity();
+      if (ok) {
+        log(meta.name + ' is now ' + (want ? 'on' : 'off'), 'ok');
+      } else if (id !== 'Filter_Pump' && state['Filter_Pump'] && state['Filter_Pump'].state !== 'on') {
+        // Name the most common real cause instead of just reporting failure.
+        log(meta.name + ' did not change — the filter pump is off, and the panel ' +
+            'requires it for most circuits', 'warn');
+      } else {
+        log(meta.name + ' did not change' + (tries ? ' after ' + tries + ' attempts' :
+            ' yet — the Pi reports the outcome under Activity, and keeps trying an Off'), 'bad');
+      }
+      paint();
+    }
+
+    function direct() {
+      attempt(1).then(function (ok) { finish(ok, ATTEMPTS); })
+        .catch(function () { busy[id] = false; paint(); });
+    }
+
+    // THROUGH THE PI FIRST, as the app presses: the Guard's cooldown (a gas
+    // heater must not short-cycle), the app's "then off after" on an ON, a
+    // wake and a read-back, and an Off that did not take is said and tried
+    // again. Straight to AqualinkD only when the agent cannot answer at all,
+    // has no such route (an older agent), or does not switch this circuit (the
+    // solar valve) -- a refusal is shown, never routed around.
+    fetch(LOCAL + '/press', {method: 'POST',
+      body: JSON.stringify({device: id, value: want ? 1 : 0}),
+      headers: {'Content-Type': 'application/json', 'X-Poolhound-Local': '1'}})
+      .then(function (r) {
+        return r.json().catch(function () { return {}; })
+          .then(function (j) { return {status: r.status, j: j}; });
+      }, function () { return {status: 0, j: {}}; })
+      .then(function (res) {
+        if (res.status === 202) {
+          log('  through the Pi' + (res.j.off_after_h ? ' — it switches off by itself in ' +
+              hours(res.j.off_after_h) + '; cancel that under Switch off later' : ''));
+          return new Promise(function (r) { setTimeout(r, wait + 8000); })
+            .then(read)
+            .then(function () {
+              finish(!!(state[id] && state[id].state === 'on') === want, 0);
+              if (typeof load === 'function') load();
+            });
         }
+        if (res.status === 0 || res.status === 404 || res.status >= 500 || res.j.direct) {
+          return direct();
+        }
+        busy[id] = false;
+        log(meta.name + ' not switched: ' + (res.j.error || ('HTTP ' + res.status)), 'bad');
         paint();
       })
       .catch(function () { busy[id] = false; paint(); });
@@ -809,8 +967,19 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       c.appendChild(el('p', 'meta', sc.off_after_h
         ? 'then off after ' + hours(sc.off_after_h) + ': ' + (sc.then_off || []).join(', ')
         : 'stays on until switched off'));
+      // ONE BUTTON THAT FOLLOWS THE PANEL: Stop while it reports everything
+      // the scene switches on as on, Run otherwise; both when the panel said
+      // nothing usable (running is null). Stop is off for whatever the scene
+      // switched on, heaters first and the pump last.
+      var canStop = (sc.stop || []).length > 0, on = canStop && sc.running === true;
+      if (on) c.appendChild(el('p', 'meta', 'on now, by the panel'));
+      // Said, so an off scene's lone Run does not read as Stop missing.
+      if (canStop && sc.running === false)
+        c.appendChild(el('p', 'meta', 'off now · Stop shows here while it is on'));
       var a = el('div', 'acts');
-      a.appendChild(btn('Run', 'primary', function () { runScene(sc); }));
+      if (!on) a.appendChild(btn('Run', 'primary', function () { runScene(sc); }));
+      if (canStop && sc.running !== false)
+        a.appendChild(btn('Stop', on ? 'primary' : null, function () { stopScene(sc); }));
       a.appendChild(btn('Edit', null, function () { editScene(sc); }));
       a.appendChild(btn('Delete', 'danger', function () {
         if (!window.confirm('Delete the scene ' + sc.name + '? It goes from the poolhound app too.')) return;
@@ -831,11 +1000,47 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     post('scene/run', {id: sc.id}).then(function () {
       note('scenes-note', 'running ' + sc.name + ' — each step appears under Activity as the panel takes it', 'ok');
       log('scene ' + sc.name + ': started on the Pi');
-      var n = 0, t = setInterval(function () { loadActivity(); read(); if (++n > 30) clearInterval(t); }, 10000);
+      var n = 0, t = setInterval(function () { loadActivity(); read(); load(); if (++n > 30) clearInterval(t); }, 10000);
     }).catch(function (e) { note('scenes-note', 'not started: ' + e.message, 'bad'); });
   }
 
-  // The editor: one row per switch and heater, "no change" by default.
+  function stopScene(sc) {
+    if (!window.confirm('Stop ' + sc.name + '?\n\nSwitches off: ' + sc.stop.join(', then ')
+        + '. The filter pump goes off too, if the scene started it; the panel\u2019s program'
+        + ' starts it again at its next time. The pump is left running if a heater does not go off.'
+        + '\n\nThe Pi does it one step at a time, checking each, about 20\u201350 s a step.')) return;
+    post('scene/stop', {id: sc.id}).then(function () {
+      note('scenes-note', 'stopping ' + sc.name + ' \u2014 each step appears under Activity as the panel takes it', 'ok');
+      log('scene ' + sc.name + ': stop started on the Pi');
+      var n = 0, t = setInterval(function () { loadActivity(); read(); load(); if (++n > 30) clearInterval(t); }, 10000);
+    }).catch(function (e) { note('scenes-note', 'not stopped: ' + e.message, 'bad'); });
+  }
+
+  // EVERYTHING OFF, under the circuits: the app's all_off, run by the Pi's
+  // agent rather than pressed here one switch at a time, so it gets the
+  // agent's order (heaters first, the pump last), stops a scene under way
+  // from switching anything back on, and reports each circuit that did not
+  // go off. Asked first: one tap on the wrong button stops the pump.
+  document.getElementById('all-off').addEventListener('click', function () {
+    if (!window.confirm('Switch everything off?\n\nHeaters first, then every circuit, the filter'
+        + ' pump last. A scene that is running stops too. The panel’s own program starts the'
+        + ' pump again at its next time.')) return;
+    var b = this;
+    b.disabled = true;
+    post('all_off', {}).then(function () {
+      note('all-off-note', 'switching everything off — each circuit appears under Activity as the panel takes it', 'ok');
+      log('everything off: started on the Pi');
+      var n = 0, t = setInterval(function () {
+        loadActivity(); read(); load();
+        if (++n > 6) { clearInterval(t); b.disabled = false; }
+      }, 5000);
+    }).catch(function (e) {
+      b.disabled = false;
+      note('all-off-note', 'not sent: ' + e.message, 'bad');
+    });
+  });
+
+  // The editor: one row per switch, heater and setpoint, "no change" by default.
   function editScene(sc) {
     editingScene = sc || null;
     var box = document.getElementById('scene-editor');
@@ -885,6 +1090,24 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       r.appendChild(s); r.appendChild(t);
       steps.appendChild(r);
       rows.push(function () { return s.value === '' ? null : {action: 'heat', device: dev, value: Number(s.value)}; });
+      rows.push(function () { return t.value === '' ? null : {action: 'setpoint', device: dev, value: Number(t.value)}; });
+    });
+    // Every other setpoint -- the pump's speed, the salt cell -- is a number
+    // alone; empty is "no change". The Pi runs it after the pump is on.
+    Object.keys(cat.setpoints || {}).forEach(function (dev) {
+      if ((cat.heaters || []).indexOf(dev) >= 0) return;
+      var sp = cat.setpoints[dev];
+      if (sp.read_only) return;
+      var unit = String(sp.unit || '°F').trim();
+      var r = el('div', 'step');
+      r.appendChild(el('span', null, label(dev)));
+      var t = el('input');
+      t.type = 'number'; t.min = sp.min; t.max = sp.max;
+      t.placeholder = sp.min + '–' + sp.max;
+      t.setAttribute('aria-label', label(dev) + ', ' + unit + ' — empty for no change');
+      if (('setpoint:' + dev) in have) t.value = have['setpoint:' + dev];
+      r.appendChild(t); r.appendChild(el('span', 'unit', unit));
+      steps.appendChild(r);
       rows.push(function () { return t.value === '' ? null : {action: 'setpoint', device: dev, value: Number(t.value)}; });
     });
     f.appendChild(steps);
@@ -992,7 +1215,67 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     if (!hist.firstChild) hist.appendChild(el('div', null, 'nothing yet'));
   }
 
-  // What a schedule can do: switch something, set a temperature, run a scene.
+  // SWITCH OFF LATER: the app's one-tap card, here too. A one-off OFF
+  // counted from now -- `in_min`, which the Pi turns into a time on its own
+  // clock, so a phone in another zone cannot misplace it. Offs only: an ON
+  // at one tap is a heater lit by a stray touch. The same four presets as the
+  // app (schedule_ui.QUICK_OFFS), then any off at any of the app's delays.
+  var QUICK_IN = [15, 30, 60, 120, 180, 240, 360, 480];
+  function mins(m) { return m < 60 ? m + ' min' : (m / 60) + ' h'; }
+  function quickOffs() {
+    var box = document.getElementById('quick-off');
+    var cat = local.devices || {};
+    if (box.firstChild || !Object.keys(cat.switches || {}).length) return;
+    var offs = [['Everything off', {action: 'all_off'}]];
+    Object.keys(cat.switches || {}).forEach(function (dev) {
+      if (dev.indexOf('/') < 0) offs.push([label(dev) + ' off', {action: 'set', device: dev, value: 0}]);
+    });
+    (cat.heaters || []).forEach(function (dev) {
+      offs.push([label(dev) + ' off', {action: 'heat', device: dev, value: 0}]);
+    });
+    function find(action, dev) {
+      return offs.filter(function (o) { return o[1].action === action && o[1].device === dev; })[0];
+    }
+    var msg = el('p', 'note');
+    msg.setAttribute('role', 'status');
+    function send(o, m) {
+      var body = {action: o[1].action, repeat: 'once', in_min: m};
+      if (o[1].device) { body.device = o[1].device; body.value = 0; }
+      return post('schedule/create', body).then(function () {
+        msg.textContent = o[0] + ' in ' + mins(m) + ' — set; cancel it in the list below';
+        msg.className = 'note ok';
+        load();
+      }).catch(function (e) { msg.textContent = 'not set: ' + e.message; msg.className = 'note bad'; });
+    }
+    box.appendChild(el('div', 'sub2', 'Switch off later · one tap, counted from now'));
+    var acts = el('div', 'acts');
+    [[find('set', 'Filter_Pump'), 120], [find('heat', 'Pool_Heater'), 60],
+     [find('heat', 'Spa_Heater'), 60], [offs[0], 120]].forEach(function (p) {
+      if (p[0]) acts.appendChild(btn(p[0][0] + ' in ' + mins(p[1]), null, function () { send(p[0], p[1]); }));
+    });
+    box.appendChild(acts);
+    var row = el('div', 'row');
+    var whatL = el('label', null, 'Switch off');
+    var what = el('select');
+    offs.forEach(function (o, i) { var op = el('option', null, o[0]); op.value = String(i); what.appendChild(op); });
+    whatL.appendChild(what);
+    var inL = el('label', null, 'When');
+    var inS = el('select');
+    QUICK_IN.forEach(function (m) {
+      var op = el('option', null, 'in ' + mins(m)); op.value = String(m); inS.appendChild(op); });
+    inS.value = '120';
+    inL.appendChild(inS);
+    row.appendChild(whatL); row.appendChild(inL);
+    box.appendChild(row);
+    var set = el('div', 'acts');
+    set.appendChild(btn('Set', 'primary', function () {
+      send(offs[Number(what.value)], Number(inS.value)); }));
+    box.appendChild(set);
+    box.appendChild(msg);
+  }
+
+  // What a schedule can do: switch something, set a setpoint, run a scene,
+  // or switch everything off.
   function scheduleForm() {
     var box = document.getElementById('sched-editor');
     box.textContent = '';
@@ -1001,6 +1284,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var whatL = el('label', null, 'What');
     var what = el('select');
     function opt(text, val) { var o = el('option', null, text); o.value = JSON.stringify(val); what.appendChild(o); }
+    opt('Everything off', {action: 'all_off'});
     Object.keys(cat.switches || {}).forEach(function (dev) {
       if (dev.indexOf('/') >= 0) return;
       opt(label(dev) + ' on', {action: 'set', device: dev, value: 1});
@@ -1011,14 +1295,22 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       opt(label(dev) + ' off', {action: 'heat', device: dev, value: 0});
       opt(label(dev) + ': set the temperature', {action: 'setpoint', device: dev});
     });
+    // The other setpoints, as the app's form offers them: pump speed, the
+    // salt cell's output, freeze protection.
+    Object.keys(cat.setpoints || {}).forEach(function (dev) {
+      if ((cat.heaters || []).indexOf(dev) >= 0 || cat.setpoints[dev].read_only) return;
+      opt(label(dev) + ': set to…', {action: 'setpoint', device: dev});
+    });
     ((local.scenes || {}).scenes || []).forEach(function (sc) {
       opt('Run the scene ' + sc.name, {action: 'scene', device: sc.id});
     });
     whatL.appendChild(what);
     f.appendChild(whatL);
 
-    var tempL = el('label', null, 'Temperature, °F');
+    var tempL = el('label');
+    var tempT = el('span', null, 'Temperature, °F');
     var temp = el('input'); temp.type = 'number';
+    tempL.appendChild(tempT);
     tempL.appendChild(temp);
     f.appendChild(tempL);
 
@@ -1048,6 +1340,11 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       if (v.action === 'setpoint') {
         var sp = (cat.setpoints || {})[v.device] || {};
         temp.min = sp.min; temp.max = sp.max;
+        temp.placeholder = sp.min + '–' + sp.max;
+        // The value in the setpoint's own unit, which the catalogue carries:
+        // °F for a heater, RPM for the pump, % for the salt cell.
+        var unit = String(sp.unit || '°F').trim();
+        tempT.textContent = unit === '°F' ? 'Temperature, °F' : label(v.device) + ', ' + unit;
       }
       timeL.hidden = rep.value === 'once';
       atL.hidden = rep.value !== 'once';
@@ -1088,8 +1385,10 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   function load() {
     return fetchJSON(LOCAL).then(function (j) {
       local = j;
+      paintSettables();
       paintScenes();
       paintSchedules();
+      quickOffs();
       if (!document.getElementById('sched-form').open) scheduleForm();
     }).catch(function () {
       note('scenes-note', 'poolhound’s agent on this Pi is not answering, so scenes and schedules cannot be shown', 'bad');
@@ -1119,7 +1418,13 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var b = this;
     b.disabled = true;
     log('resyncing — restarting AqualinkD…', 'warn');
-    fetch('/resync', { method: 'POST', cache: 'no-store' })
+    // OUR HEADER, so the household's resync service can refuse a cross-site
+    // simple POST the way the agent's /local edits do: a header makes the
+    // browser preflight, and nothing answers the preflight. That service is
+    // not in this repository, so whether it CHECKS the header is its own
+    // business -- see docs/LOCAL-AND-SYNC.md.
+    fetch('/resync', { method: 'POST', cache: 'no-store',
+                       headers: { 'X-Poolhound-Local': '1' } })
       .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
       .then(function (r) {
         if (r.s === 429) { log('too soon — wait ' + r.j.retry_after + 's', 'warn'); b.disabled = false; return; }
@@ -1141,12 +1446,47 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       .catch(function (e) { log('resync failed: ' + e.message, 'bad'); b.disabled = false; });
   });
 
-  document.getElementById('alloff').addEventListener('click', allOff);
 
   document.getElementById('refresh').addEventListener('click', function () {
     log('refreshing…');
     read().then(function () { log('panel state re-read', 'ok'); }).catch(function () {});
   });
+
+  // Reload. Refresh above re-reads the panel; this reloads the PAGE, so a new
+  // version of it shows. Saved to the home screen the page has no browser
+  // reload, so this button is the only way there. And it reloads itself:
+  // after an hour in the background (a phone in a pocket), or after twelve
+  // hours on screen (a tablet on the wall), so it never runs on a version
+  // replaced days ago. Never while it is mid-task: a press waiting on its
+  // read-back, a scene or schedule half typed, a box being typed in.
+  document.getElementById('reload').addEventListener('click', function () {
+    location.reload();
+  });
+  var loadedAt = Date.now(), hiddenAt = null;
+  var AWAY_MS = 60 * 60 * 1000, STALE_MS = 12 * 60 * 60 * 1000;
+  function idle() {
+    if (setting > 0) return false;
+    if (Object.keys(busy).some(function (k) { return busy[k]; })) return false;
+    if (document.querySelector('details.form[open]')) return false;
+    var a = document.activeElement;
+    if (a && (a.tagName === 'INPUT' || a.tagName === 'SELECT' || a.tagName === 'TEXTAREA')) return false;
+    return !Object.keys(SETTABLE).some(function (k) {
+      return document.getElementById(k + '-val').value !== '';
+    });
+  }
+  function autoReload(why) {
+    if (!idle()) return;
+    log('reloading the page — ' + why);
+    location.reload();
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (hiddenAt !== null && Date.now() - hiddenAt >= AWAY_MS) autoReload('back after an hour away');
+    hiddenAt = null;
+  });
+  setInterval(function () {
+    if (!document.hidden && Date.now() - loadedAt >= STALE_MS) autoReload('open twelve hours');
+  }, 60 * 1000);
 
   read().catch(function () {});
   // Backup poll only: skip it while the socket is healthy or a command is

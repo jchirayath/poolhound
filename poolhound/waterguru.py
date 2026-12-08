@@ -21,6 +21,7 @@ Credentials: ~/.waterguru, two lines — email, then password. Never printed.
 import base64, json, os, sys
 
 from . import config
+from .httpread import JSON_CAP, read_capped
 
 CRED = os.path.expanduser(config.load()["waterguru"]["credentials"])
 REGION = "us-west-2"
@@ -83,9 +84,11 @@ def fetch():
                       json={"userId": user_id, "clientType": "WEB_APP",
                             "clientVersion": "0.2.3"},
                       headers={"Content-Type": "application/x-amz-json-1.0"},
-                      timeout=45)
-    r.raise_for_status()
-    return r.json()
+                      timeout=45, stream=True)
+    with r:
+        r.raise_for_status()
+        r.raw.decode_content = True         # gzip undone, so the cap counts JSON bytes
+        return json.loads(read_capped(r.raw, JSON_CAP, "WaterGuru's reply"))
 
 
 if __name__ == "__main__":

@@ -73,8 +73,19 @@ CADDY_CTR="${COMPOSE_PROJECT}-caddy-1"
 # The first host, which is the one the verifier fetches and the one the
 # compose service is told to answer on.
 PRIMARY_HOST="$(printf '%s' "$PUBLIC_HOSTS" | cut -d, -f1 | tr -d ' ')"
-SSHCFG="${SERVER_SSH_CONFIG:-/tmp/poolhound-ssh.config}"
+# NOT IN /tmp. `az ssh config` writes the certificate and its private key
+# beside this file, and a fixed name in a world-writable directory is one any
+# other account on the workstation can pre-create, link elsewhere, or read.
+# A 0700 directory under $HOME, the same one pull-backup.sh uses.
+SSHCFG="${SERVER_SSH_CONFIG:-$HOME/.ssh/poolhound/ssh.config}"
+mkdir -p "$(dirname "$SSHCFG")" && chmod 700 "$(dirname "$SSHCFG")"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
+# Every scratch file this run writes -- logs, the fetched page, the payload --
+# lives in one private directory made for this run and removed at exit, never
+# at a predictable /tmp name another account could plant first.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/poolhound-deploy.XXXXXX")"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
 
 c()   { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 ok()  { printf '\033[1;32m  ✓\033[0m %s\n' "$*"; }
@@ -95,49 +106,19 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 #
 # A route is gated if the config names it, or names a wildcard above it. Python
 # because this is prefix logic over a 36 KB JSON blob, and bash substring
-# matching is precisely what got it wrong.
+# matching is precisely what got it wrong; poolhound/caddycheck.py.
 caddy_gaps() {
-  # PYTHONPATH, AND NO 2>/dev/null. The heredoc used neither, so `from poolhound
-  # import access` succeeded only when the operator happened to be standing in
-  # the checkout -- bin/* reach the package via sys.path.insert and this did
-  # not, and the package is not installed into the venv. Run the same script by
-  # absolute path from anywhere else and the import raised, the bare `except`
-  # swallowed it, and the check silently measured SIX hand-typed routes instead
-  # of fifteen. That fallback IS the bug this function's header says it removed,
-  # reintroduced quietly. Nine private routes, both credential routes among
-  # them, went unchecked with the output identical either way.
-  PYTHONPATH="$SRC" "$SRC/.venv/bin/python" - "$1" <<'PYEOF'
-import re, sys
-try:
-    from poolhound import access, server
-    want = sorted(set(access.NEEDS) - set(server.PUBLIC_POST) - {"/api/health"})
-    derived = True
-except Exception as e:
-    # Still check SOMETHING rather than nothing -- but say so, loudly, on
-    # stderr, because a quieter answer from a smaller list is the failure mode.
-    print(f"caddy_gaps: could not import poolhound ({e}); falling back to a "
-          f"hand-typed list of 6 routes instead of the full table", file=sys.stderr)
-    want = ["/api/reading", "/api/commands", "/api/export", "/api/settings",
-            "/api/control", "/api/chemical"]
-    derived = False
-cfg = sys.argv[1] if len(sys.argv) > 1 else ""
-have = set(re.findall(r'"(/api/[A-Za-z0-9/*-]*)"', cfg))
-
-def gated(route):
-    if route in have:
-        return True
-    parts = route.strip("/").split("/")
-    for i in range(len(parts), 0, -1):
-        if "/" + "/".join(parts[:i - 1] + ["*"]) in have:
-            return True
-        if "/" + "/".join(parts[:i]) + "/*" in have:
-            return True
-    return False
-
-print(" ".join(r for r in want if not gated(r)))
-print(f"caddy_gaps: checked {len(want)} route(s)"
-      f"{'' if derived else ' (FALLBACK LIST)'}", file=sys.stderr)
-PYEOF
+  # ON THE SERVER, IN THE CONTAINER, against the deployed code. This was a
+  # Python heredoc run with the workstation's venv, so checking the proxy
+  # needed a Python environment on whatever machine launched the deploy, and
+  # judged the proxy by the code in that checkout rather than the code
+  # serving. poolhound/caddycheck.py holds both questions now.
+  #
+  # A CHECK THAT COULD NOT RUN SAYS SO IN ITS ANSWER. An empty answer means
+  # "nothing missing"; a server whose image predates the module, or an ssh
+  # that drops, must not read as that.
+  printf '%s' "$1" | "${SSH[@]}" "$HOST_IP" "sudo docker exec -i $PH_CTR python -m poolhound.caddycheck gaps" \
+    || echo " (NOT CHECKED: caddycheck could not run in $PH_CTR)"
 }
 
 # Which DELIBERATELY PUBLIC routes has the proxy gated by mistake?
@@ -155,35 +136,8 @@ PYEOF
 # carry their own rate limit. server.PUBLIC_POST is the one place that decides
 # which those are, so it is the one place this reads from as well.
 caddy_overgated() {
-  PYTHONPATH="$SRC" "$SRC/.venv/bin/python" - "$1" <<'PYEOF'
-import re, sys
-try:
-    from poolhound import server
-    want = sorted(server.PUBLIC_POST)
-except Exception as e:
-    # SAY SO, LOUDLY, and check nothing rather than check a guess. The gaps
-    # function's fallback list taught this the hard way: a quieter answer from
-    # a smaller list reads identically to a correct one.
-    print(f"caddy_overgated: could not import poolhound ({e}); the public "
-          f"routes were NOT checked", file=sys.stderr)
-    sys.exit(0)
-cfg = sys.argv[1] if len(sys.argv) > 1 else ""
-have = set(re.findall(r'"(/api/[A-Za-z0-9/*-]*)"', cfg))
-
-def gated(route):
-    if route in have:
-        return True
-    parts = route.strip("/").split("/")
-    for i in range(len(parts), 0, -1):
-        if "/" + "/".join(parts[:i - 1] + ["*"]) in have:
-            return True
-        if "/" + "/".join(parts[:i]) + "/*" in have:
-            return True
-    return False
-
-print(" ".join(r for r in want if gated(r)))
-print(f"caddy_overgated: checked {len(want)} public route(s)", file=sys.stderr)
-PYEOF
+  printf '%s' "$1" | "${SSH[@]}" "$HOST_IP" "sudo docker exec -i $PH_CTR python -m poolhound.caddycheck overgated" \
+    || echo " (NOT CHECKED: caddycheck could not run in $PH_CTR)"
 }
 
 # Which collectors is the share NOT reporting on at all?
@@ -253,14 +207,14 @@ cert_good() {                    # valid, with ten minutes still to spend
 }
 
 c "Entra SSH certificate for $AZ_WHO"
-AZLOG="${TMPDIR:-/tmp}/poolhound-az-ssh.log"
+AZLOG="$WORK/az-ssh.log"
 if cert_good "$SSHCFG"; then
   ok "reusing the certificate in $SSHCFG — valid until $(cert_until "$SSHCFG")"
 else
   bounded 120 az ssh config --file "$SSHCFG" --resource-group "$RG" --name "$VM" \
           --overwrite >"$AZLOG" 2>&1 \
     || { [[ -s "$AZLOG" ]] && sed 's/^/    /' "$AZLOG" >&2
-         die "az ssh config did not finish within 120s (or failed) — needs Virtual Machine Administrator Login; its output is in $AZLOG"; }
+         die "az ssh config did not finish within 120s (or failed) — needs Virtual Machine Administrator Login; its output is printed above"; }
   ok "minted a certificate — valid until $(cert_until "$SSHCFG")"
 fi
 SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20)
@@ -312,7 +266,13 @@ mkdir -p /etc/smbcredentials /mnt/poolhound
 umask 077
 printf 'username=%s\npassword=%s\n' '$STORAGE' '$KEY' > /etc/smbcredentials/poolhound.cred
 chmod 600 /etc/smbcredentials/poolhound.cred
-grep -q '/mnt/poolhound' /etc/fstab || echo '//$STORAGE.file.core.windows.net/$SHARE /mnt/poolhound cifs nofail,_netdev,credentials=/etc/smbcredentials/poolhound.cred,dir_mode=0770,file_mode=0660,uid=1010,gid=1010,serverino,nosharesock,actimeo=30,mfsymlinks 0 0' >> /etc/fstab
+# NO mfsymlinks. Nothing in poolhound makes or follows a link on the share, and
+# with the option the container -- which can write the share -- could plant a
+# link that a root job on this host then wrote through. Without it a CIFS
+# client cannot create a symlink there at all. An fstab line written before
+# this change keeps the option until it is edited by hand and the share is
+# remounted; deploy/README.md has the two commands and --check says so.
+grep -q '/mnt/poolhound' /etc/fstab || echo '//$STORAGE.file.core.windows.net/$SHARE /mnt/poolhound cifs nofail,_netdev,credentials=/etc/smbcredentials/poolhound.cred,dir_mode=0770,file_mode=0660,uid=1010,gid=1010,serverino,nosharesock,actimeo=30 0 0' >> /etc/fstab
 mountpoint -q /mnt/poolhound || mount -a
 # ASSERT THE MOUNT. The fstab line above says nofail on purpose -- a boot must
 # not hang on a missing share -- and the cost is that mount -a exits 0 when the
@@ -359,76 +319,51 @@ EOF
   c "Dependencies"
   if command -v osv-scanner >/dev/null 2>&1; then
     if osv-scanner scan source --lockfile="requirements.txt:$SRC/deploy/requirements.txt" \
-         >/tmp/poolhound-osv.log 2>&1; then
+         >"$WORK/osv.log" 2>&1; then
       ok "no known vulnerabilities in deploy/requirements.txt"
     else
-      sed -n 's/^/    /p' /tmp/poolhound-osv.log | tail -20
+      sed -n 's/^/    /p' "$WORK/osv.log" | tail -20
       die "deploy/requirements.txt has known vulnerabilities — fix or pin before shipping"
     fi
   else
     warn "osv-scanner NOT INSTALLED — dependencies were not scanned (brew install osv-scanner)"
   fi
 
+  # THE PAYLOAD IS WHAT GIT TRACKS, NOT WHATEVER IS IN THE DIRECTORY.
+  #
+  # This rsynced the working tree with a short exclude list, so every deploy
+  # also shipped .claude/ worktrees, .playwright-mcp/, deploy/server.env and
+  # any untracked poolhound/*.py -- code the image would run that no commit
+  # holds and REVISION cannot name. An untracked module under poolhound/ or
+  # bin/ now stops the deploy; the payload is `git ls-files`, staged in a
+  # private directory, with REVISION written into the stage and never into the
+  # checkout (version_string() prefers the file, so a stray copy stamped every
+  # later local render with the last deploy's commit). deploy/server.env is
+  # not shipped: nothing on the server reads it -- this script sources it here,
+  # and the stack's compose reads its own .env.
+  untracked=$(git -C "$SRC" status --porcelain --untracked-files=all -- poolhound bin | grep '^??' || true)
+  if [[ -n "$untracked" ]]; then
+    printf '%s\n' "$untracked" | sed 's/^/    /' >&2
+    die "untracked files under poolhound/ or bin/ — commit or remove them; a deploy ships only what git tracks"
+  fi
   REV="$(git -C "$SRC" describe --always --dirty --tags 2>/dev/null || echo unknown)"
-  # Written for the rsync, then REMOVED. It was left in the checkout, and
-  # version_string() prefers the file over git -- so every page rendered on the
-  # developer's own machine afterwards was stamped with the commit of the last
-  # deploy, for ever. The footer is documented as the only way a reader can tell
-  # a fresh page from a month-old one, and on this machine it was wrong by
-  # thirty-four commits.
-  printf '%s\n' "$REV" > "$SRC/REVISION"
-  trap 'rm -f "$SRC/REVISION"' EXIT
+  STAGE="$WORK/payload"
+  mkdir -p "$STAGE"
+  # tar, not rsync: the workstation's rsync is macOS's openrsync, which has
+  # no option for skipping a missing source and refused the whole deploy. A tracked file
+  # deleted in the working tree is skipped by the loop instead.
+  git -C "$SRC" ls-files -z \
+    | while IFS= read -r -d '' f; do if [[ -e "$SRC/$f" || -L "$SRC/$f" ]]; then printf '%s\0' "$f"; fi; done \
+    | tar -C "$SRC" --null -T - -cf - | tar -C "$STAGE" -xf -
+  printf '%s\n' "$REV" > "$STAGE/REVISION"
   "${SSH[@]}" "$HOST_IP" "sudo mkdir -p $STACK/poolhound/src && sudo chown -R azureuser $STACK/poolhound"
-  rsync -az --delete --rsync-path="sudo rsync" -e "ssh -F $SSHCFG -o BatchMode=yes" \
-    --exclude '.git' --exclude '.venv' --exclude 'data' --exclude 'site' \
-    --exclude '__pycache__' --exclude '*.pyc' --exclude 'config/config.toml' \
-    "$SRC/" "$HOST_IP:$STACK/poolhound/src/"
-  ok "source on the server"
+  rsync -az --delete --rsync-path="sudo rsync" \
+    -e "ssh -F $SSHCFG -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4" \
+    "$STAGE/" "$HOST_IP:$STACK/poolhound/src/"
+  ok "source on the server ($(git -C "$SRC" ls-files | wc -l | tr -d ' ') tracked files, $REV)"
 
-  # DRIVEN BEFORE SHIPPED. The eight most user-visible defects found in review
-# were invisible to every static gate and to reading the diff: a status line
-# that told anonymous visitors they were signed in, invisible spans scrolling
-# the page sideways at phone width, an agent-presence check that ran once, and
-# every accessibility defect. Each was found by asking a browser what it
-# actually had.
-#
-# Skipped without a browser, loudly — a released copy must deploy without a
-# JavaScript toolchain, and "did not run" has to be distinguishable from
-# "passed", which is how two gates in this project came to run nothing at all.
-if [[ -x "$SRC/.venv/bin/python" ]]; then
-  # RENDERED HERE, FROM THE SOURCE BEING SHIPPED. bin/drive drives whatever is
-  # in $SRC/site, and nothing in this script wrote it: a deploy after a pull
-  # drove pages rendered from the code BEFORE the pull, and refused six merged
-  # features for being absent from a page built before they existed. The gate
-  # must judge this build or it judges nothing -- and a render that fails is a
-  # build that fails, so it stops the deploy the same way.
-  if ! "$SRC/.venv/bin/python" "$SRC/bin/render" >/tmp/poolhound-render.log 2>&1; then
-    warn "bin/render FAILED on the source being shipped:"
-    tail -n 8 /tmp/poolhound-render.log | sed 's/^/    /'
-    die "refusing to deploy a build that does not render"
-  fi
-  if "$SRC/.venv/bin/python" "$SRC/bin/drive" >/tmp/poolhound-drive.log 2>&1; then
-    ok "the pages behave in a browser at phone width"
-  else
-    if grep -q "no Playwright here" /tmp/poolhound-drive.log; then
-      warn "bin/drive skipped: no browser on this machine (pip install playwright)"
-    else
-      warn "bin/drive FAILED — the built pages misbehave in a browser:"
-      sed -n 's/^/    /p' /tmp/poolhound-drive.log | grep -E "FAIL|FAILURE" | head -8
-      die "refusing to deploy a page that fails in a browser"
-    fi
-  fi
-else
-  # NO else HERE MEANT NO LINE AT ALL. Two lines above, the comment promises
-  # this is "skipped without a browser, loudly" — and it was, for a missing
-  # Playwright. A missing .venv skipped the whole browser gate and printed
-  # nothing, so a deploy from any machine without one shipped with the gate
-  # that catches every user-visible defect simply absent from the output.
-  # "Did not run" is the third outcome and it has to be said out loud.
-  warn "bin/drive did NOT run: no $SRC/.venv/bin/python on this machine"
-  warn "  the browser gate was not applied to this build — create the venv"
-  warn "  and install playwright, or run bin/drive on a workstation."
-fi
+  # The browser gate runs on the server, in the install below, between the
+  # image build and the container swap (deploy/Dockerfile.gate).
 
 # EVERY `docker compose` BELOW REDIRECTS ITS STDIN, and that is not decoration.
 # This whole block is piped to `sudo bash -s`, so the remote shell is READING
@@ -521,7 +456,10 @@ fi
 # The cron jobs now write to a log instead of into MAILTO="". A log with no
 # rotation is a disk that fills, which is a worse silence than the one this fixed.
 install -m 0644 $STACK/poolhound/src/deploy/poolhound-logrotate /etc/logrotate.d/poolhound
-python3 - <<'PY'
+# POOLHOUND_MERGE_VALIDATE asks the merge to prove the result with docker
+# compose before it replaces anything; the selftest that runs this block
+# against a fixture has no stack to validate against and leaves it unset.
+POOLHOUND_MERGE_VALIDATE=1 python3 - <<'PY'
 p = "$STACK/compose.yml"
 t = open(p).read()
 orig = t
@@ -530,7 +468,10 @@ if "  poolhound:" not in t:
     body = "\n".join(l for l in frag.split("\n") if not l.startswith("#")).strip("\n")
     t = t.replace("\nvolumes:\n", "\n" + body + "\n\nvolumes:\n", 1)
     t = t.replace("volumes:\n  kuma_data:",
-                  "volumes:\n  poolhound_site:\n  poolhound_vault:\n  kuma_data:", 1)
+                  "volumes:\n  poolhound_site:\n  poolhound_vault:\n"
+                  "  poolhound_locks:\n    driver_opts:\n      type: tmpfs\n"
+                  "      device: tmpfs\n      o: size=1m,uid=1010,gid=1010,mode=0700\n"
+                  "  kuma_data:", 1)
 # RECONCILED FROM THE FRAGMENT, NOT PATCHED KEY BY KEY.
 #
 # The branch above only fires on a FIRST install, so an existing service block
@@ -560,7 +501,11 @@ def _block(text, start):
     k = j
     for ln in text[j:].splitlines(keepends=True):
         if ln.strip() and not ln.startswith("    ") and not ln.startswith("  -"):
-            if ln.startswith("  ") and not ln.startswith("   "):
+            # The next service (two spaces) OR a top-level key such as the
+            # volumes: that follows the last service. Only the first was
+            # tested, so a poolhound block written last ran on into the
+            # top-level volumes and a section appended to it landed there.
+            if not ln.startswith("   ") and not ln.lstrip().startswith("#"):
                 break
         k += len(ln)
     return i, k
@@ -591,14 +536,71 @@ def _keys_of(section, text):
     return out
 
 
-frag_txt = open("$STACK/poolhound/src/deploy/compose.poolhound.yml").read()
-frag_txt = "\n".join(l for l in frag_txt.split("\n") if not l.startswith("#"))
+def _vol_target(entry):
+    """The CONTAINER path of a "- source:target[:mode]" mount.
+
+    Compared on this, not on the whole line: an operator who moved the host
+    side of /data keeps their line, and the fragment's own line must not be
+    added beside it as a second mount of the same target, which compose
+    refuses and which would take the service down on the next up.
+    """
+    e = entry.lstrip("-").strip().strip("'").strip('"')
+    parts = e.split(":")
+    return parts[1] if len(parts) >= 2 else parts[0]
+
+
+def _tmpfs_target(entry):
+    """The mount point of a "- /path:options" tmpfs entry."""
+    return entry.lstrip("-").strip().strip("'").strip('"').split(":")[0]
+
+
+# The service's one-line settings this merge also ensures.
+_SCALARS = ("read_only:",)
+
+
+def _frag_section(section):
+    """A section of the fragment's service block, header and entries, as lines."""
+    out, inside = [], False
+    for ln in frag_txt.splitlines():
+        if ln.strip() == section + ":" and ln.startswith("    ") and not ln.startswith("     "):
+            inside = True
+            out.append(ln)
+            continue
+        if inside:
+            if ln.strip().startswith("#") or not ln.strip():
+                continue
+            if not ln.startswith("      "):
+                break
+            out.append(ln)
+    return out
+
+
+frag_all = open("$STACK/poolhound/src/deploy/compose.poolhound.yml").read()
+frag_all = "\n".join(l for l in frag_all.split("\n") if not l.startswith("#"))
+# THE SERVER'S BLOCK OF THE FRAGMENT, NOT THE WHOLE FILE. The fragment held one
+# service until poolhound-jobs joined it; reading every volume and variable in
+# the file then asked for the lock mount twice -- once per service -- and a
+# server block with two mounts of one path is a file compose refuses.
+_fi, _fk = _block(frag_all, "  poolhound:")
+frag_txt = frag_all[_fi:_fk] if _fi is not None else frag_all
 
 bi, bk = _block(t, "  poolhound:")
 if bi is not None:
     block = t[bi:bk]
     added = []
-    for section in ("environment", "volumes"):
+    # THE ONE REMOVAL, AND IT IS A MOVE. The lock directory was a tmpfs of the
+    # server's own; it is now the poolhound_locks volume that poolhound-jobs
+    # mounts too. Adding the volume beside the old tmpfs would mount
+    # /run/poolhound twice, which compose refuses -- so the tmpfs line goes
+    # when the fragment mounts the volume there. The .bak below keeps it.
+    if any(_vol_target(v) == "/run/poolhound" for v in _keys_of("volumes", frag_txt)):
+        kept = [l for l in block.splitlines(keepends=True)
+                if not (l.startswith("      - ") and _tmpfs_target(l.strip()) == "/run/poolhound"
+                        and "uid=" in l)]
+        if len(kept) != len(block.splitlines(keepends=True)):
+            block = "".join(kept)
+            added.append("tmpfs /run/poolhound -> volume poolhound_locks")
+    for section in ("environment", "volumes", "tmpfs"):
         want = _keys_of(section, frag_txt)
         have = _keys_of(section, block)
         if not want:
@@ -618,10 +620,24 @@ if bi is not None:
                 elif ln.strip() and not ln.startswith("      "):
                     break
         if anchor is None:
+            # A SECTION THE HOST'S BLOCK DOES NOT HAVE AT ALL -- tmpfs, on
+            # every host installed before the image went read-only -- is added
+            # whole. Skipping it would add POOLHOUND_LOCK_DIR without the tmpfs
+            # that makes that directory exist.
+            if not inside:
+                sec = _frag_section(section)
+                if sec:
+                    body = block.rstrip("\n")
+                    block = body + "\n" + "\n".join(sec) + block[len(body):]
+                    added.append(f"{section}/(section)")
             continue
         for key in want:
             name = key.split(":")[0] if section == "environment" else key
             if name in have:
+                continue
+            if section == "volumes" and _vol_target(name) in {_vol_target(h) for h in have}:
+                continue
+            if section == "tmpfs" and _tmpfs_target(name) in {_tmpfs_target(h) for h in have}:
                 continue
             src = [l for l in frag_txt.splitlines()
                    if l.strip().startswith(name) and l.startswith("      ")]
@@ -631,6 +647,15 @@ if bi is not None:
             anchor += 1
             added.append(f"{section}/{name}")
         block = "".join(lines)
+    # And the one-line settings of the service, read_only among them: added
+    # when the host's block does not set them, never changed when it does.
+    for ln in frag_txt.splitlines():
+        if ln.startswith("    ") and not ln.startswith("     ") and ln.strip().startswith(_SCALARS):
+            key = ln.strip().split(":")[0]
+            if not any(b.startswith("    " + key + ":") for b in block.splitlines()):
+                body = block.rstrip("\n")
+                block = body + "\n" + ln + block[len(body):]
+                added.append(key)
     if added:
         t = t[:bi] + block + t[bk:]
         print("    reconciled from compose.poolhound.yml: " + ", ".join(added))
@@ -639,6 +664,66 @@ if bi is not None:
 for vol in ("poolhound_site", "poolhound_vault"):
     if f"  {vol}:" not in t:
         t = t.replace("\nvolumes:\n", f"\nvolumes:\n  {vol}:\n", 1)
+if "\n  poolhound_locks:\n" not in t:
+    t = t.replace("\nvolumes:\n", "\nvolumes:\n  poolhound_locks:\n    driver_opts:\n"
+                  "      type: tmpfs\n      device: tmpfs\n"
+                  "      o: size=1m,uid=1010,gid=1010,mode=0700\n", 1)
+
+# THE CRON JOBS' OWN CONTAINER, added whole on a host that predates it: the
+# reconcile above only ever fills in keys of the existing poolhound block.
+# It joins whatever networks the server is on, so mail and the vendors are
+# reachable from it the way they are from the server.
+_ji, _jk = _block(frag_all, "  poolhound-jobs:")
+if "\n  poolhound-jobs:\n" not in t and _ji is not None:
+    jobs = frag_all[_ji:_jk].rstrip("\n") + "\n"
+    si, sk = _block(t, "  poolhound:")
+    nets = [l for l in t[si:sk].splitlines(keepends=True) if l.startswith("    networks:")] if si is not None else []
+    if nets:
+        jobs = jobs.replace('    profiles: ["jobs"]\n', '    profiles: ["jobs"]\n' + nets[0], 1)
+    # AND THE SERVER'S OWN MOUNTS: an operator who moved the host side of
+    # /data did it for the server, and a job writing the fragment's default
+    # path would write a second history beside theirs.
+    if si is not None:
+        theirs = {_vol_target(v): v for v in _keys_of("volumes", t[si:sk])}
+        out = []
+        for l in jobs.splitlines(keepends=True):
+            if l.startswith("      - ") and _vol_target(l.strip()) in theirs:
+                l = "      " + theirs[_vol_target(l.strip())] + "\n"
+            out.append(l)
+        jobs = "".join(out)
+        # AND ITS VALUES. The fragment names the host's values as variables
+        # from the stack's .env; a host whose server block carries them
+        # literally may define none of those variables, and docker compose
+        # refuses the whole file over one that is unset. What the server is
+        # told, the jobs are told.
+        told, inside = {}, False
+        for l in t[si:sk].splitlines():
+            if l.strip() == "environment:":
+                inside = True
+            elif inside and l.startswith("      ") and not l.lstrip().startswith("#"):
+                told[l.strip().split(":")[0]] = l.strip()
+            elif inside and l.strip() and not l.lstrip().startswith("#"):
+                inside = False
+        out = []
+        for l in jobs.splitlines(keepends=True):
+            name = l.strip().split(":")[0]
+            if l.startswith("      ") and not l.startswith("      - ") and name in told:
+                l = "      " + told[name] + "\n"
+            out.append(l)
+        jobs = "".join(out)
+    # BESIDE THE SERVER, UNDER services:. Put before the top-level volumes:
+    # it landed inside networks: on a stack that declares its networks first,
+    # as a network named poolhound-jobs. After the server's last line, and
+    # before any comment that heads the service that follows.
+    if si is not None:
+        kept = t[si:sk].splitlines(keepends=True)
+        while kept and (not kept[-1].strip() or kept[-1].lstrip().startswith("#")):
+            kept.pop()
+        at = si + len("".join(kept))
+        t = t[:at] + "\n" + jobs + t[at:]
+    else:
+        t = t.replace("\nvolumes:\n", "\n" + jobs + "\nvolumes:\n", 1)
+    print("    added the poolhound-jobs service from compose.poolhound.yml")
 
 i = t.find("  poolhound:")
 if i >= 0 and "REVISION:" not in t[i:i + 900]:
@@ -648,8 +733,36 @@ if i >= 0 and "REVISION:" not in t[i:i + 900]:
         t = (t[:j + len(line)]
              + "      args:\n        REVISION: \"\${REVISION:-unknown}\"\n"
              + t[j + len(line):])
+# NEVER IN PLACE. This file is the host's whole stack -- twenty vhosts' worth
+# of services -- it is not in version control, and a bare open(p, "w") left
+# nothing to go back to if the merge was wrong. Now: a timestamped copy first,
+# the new text to a temp file beside it, docker compose asked whether that
+# parses, and only then an atomic rename. A merge that does not validate
+# leaves the old file exactly as it was and stops the deploy.
 if t != orig:
-    open(p, "w").write(t)
+    import os, shutil, subprocess, sys, tempfile, time
+    d = os.path.dirname(os.path.abspath(p))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".compose.yml.", suffix=".new")
+    with os.fdopen(fd, "w") as f:
+        f.write(t)
+    try:
+        shutil.copymode(p, tmp)
+    except OSError:
+        pass
+    if os.environ.get("POOLHOUND_MERGE_VALIDATE") == "1":
+        r = subprocess.run(["docker", "compose", "-f", tmp, "--project-directory", d,
+                            "config", "-q"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            os.unlink(tmp)
+            print("    the merged compose.yml does not validate; the host keeps the old one:",
+                  file=sys.stderr)
+            print("    " + (r.stderr or r.stdout).strip()[-600:], file=sys.stderr)
+            sys.exit(1)
+    bak = p + "." + time.strftime("%Y%m%d-%H%M%S") + ".bak"
+    shutil.copy2(p, bak)
+    os.replace(tmp, p)
+    print("    compose.yml updated; the previous copy is " + bak)
 PY
   # Seed the durable config if the share has none. Nothing in the deploy ever
   # put one there -- the rsync excludes config/config.toml deliberately, which is
@@ -666,14 +779,59 @@ PY
     echo "  REFUSING to seed config.toml: /mnt/poolhound is not a mount point" >&2
     exit 1
   fi
-  if [[ ! -f /mnt/poolhound/config.toml ]]; then
-    sudo cp "$STACK/poolhound/src/config/config.example.toml" /mnt/poolhound/config.toml
+  # AS THE SHARE'S OWNER, AND NEVER THROUGH A LINK. The share is writable
+  # from inside the container, so a config.toml that is a symlink would have
+  # had root copy the example over whatever it pointed at. Refused if it is a
+  # link; otherwise written as uid 1010 to a fresh temp name and renamed into
+  # place without clobbering, so root never opens a path on the share.
+  if [[ -L /mnt/poolhound/config.toml ]]; then
+    echo "  REFUSING to seed: /mnt/poolhound/config.toml is a symlink" >&2
+    exit 1
+  fi
+  if [[ ! -e /mnt/poolhound/config.toml ]]; then
+    setpriv --reuid=1010 --regid=1010 --clear-groups -- sh -c \
+      't=\$(mktemp /mnt/poolhound/.config.toml.XXXXXX) && cat > "\$t" && mv -nT -- "\$t" /mnt/poolhound/config.toml; rm -f -- "\$t"' \
+      < "$STACK/poolhound/src/config/config.example.toml"
     echo "  seeded /mnt/poolhound/config.toml from the example"
   fi
 
 export REVISION="$REV"
 docker compose config --quiet </dev/null
 docker compose build poolhound </dev/null
+# DRIVEN BEFORE SHIPPED, ON THE SERVER. The eight most user-visible defects
+# found in review were invisible to every static gate and to reading the diff:
+# a status line that told anonymous visitors they were signed in, invisible
+# spans scrolling the page sideways at phone width, an agent-presence check that
+# ran once, and every accessibility defect. Each was found by asking a browser
+# what it actually had.
+#
+# This ran on the workstation that launched the deploy, against pages it
+# rendered from its own checkout, and was skipped -- loudly, but skipped -- on
+# any machine without a venv and Playwright. Now it runs here, from the source
+# just shipped, in its own image (deploy/Dockerfile.gate), BEFORE up -d: a
+# build that does not render or misbehaves in a browser exits here and the
+# running container is left as it was. No network: bin/drive serves the pages
+# itself on loopback, and nothing it does can reach the real pool. The pool's
+# own data is not mounted -- the gate renders the example config, and the
+# drive that needs a pool's worth of rows builds a synthetic one.
+docker build -q -t poolhound-gate:local -f $STACK/poolhound/src/deploy/Dockerfile.gate $STACK/poolhound/src </dev/null >/dev/null
+if ! docker run --rm --read-only --tmpfs /tmp:size=64m,mode=1777 --tmpfs /work:size=256m,mode=1777 --shm-size=256m --memory 1536m --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges -v $STACK/poolhound/src:/src:ro -e HOME=/work -e TMPDIR=/work --network none \
+     -e POOLHOUND_CONFIG=/src/config/config.example.toml -e POOLHOUND_DATA=/work/data -e POOLHOUND_SITE=/work/site \
+     poolhound-gate:local sh -c 'mkdir -p /work/data && python /src/bin/render && python /src/bin/drive' \
+     </dev/null >$STACK/poolhound/gate.log 2>&1; then
+  echo "  the browser gate FAILED on the source being shipped; the running container is unchanged:" >&2
+  grep -E "FAIL|Error|Traceback|no Playwright" $STACK/poolhound/gate.log | head -12 | sed 's/^/    /' >&2
+  echo "    the whole log is $STACK/poolhound/gate.log on the server" >&2
+  exit 1
+fi
+# A PASS IS A SENTENCE, NOT AN EXIT STATUS. bin/drive exits 0 when it has no
+# Playwright, which is how two gates in this project came to run nothing.
+if ! grep -q "the page behaves, in a browser" $STACK/poolhound/gate.log; then
+  echo "  the browser gate did not say the pages behave; refusing to ship:" >&2
+  tail -n 6 $STACK/poolhound/gate.log | sed 's/^/    /' >&2
+  exit 1
+fi
+echo "  the pages behave in a browser at phone width (driven on the server)"
 docker compose up -d poolhound </dev/null
 # VALIDATE, AND LET IT FAIL. This redirected to /dev/null with its exit status
 # discarded, so a vhost Caddy could not parse was reloaded anyway.
@@ -788,6 +946,20 @@ chk "container running" "$state" "running"
 mounted=$("${SSH[@]}" "$HOST_IP" 'mountpoint -q /mnt/poolhound && echo yes || echo no')
 chk "share mounted" "$mounted" "yes"
 
+# AND MOUNTED WITHOUT mfsymlinks. The fstab line this script writes no longer
+# carries it, but a host provisioned before that keeps it until somebody edits
+# the line and remounts -- and with it the container can plant a symlink that
+# a root job on this host would follow. Only an integer comes back.
+msym=$("${SSH[@]}" "$HOST_IP" 'findmnt -n -o OPTIONS --target /mnt/poolhound 2>/dev/null | grep -c mfsymlinks' 2>/dev/null | tr -d '\r' | tail -1 || true)
+if [[ "$msym" == "0" ]]; then
+  ok "the share is mounted without mfsymlinks"
+else
+  warn "the share is mounted WITH mfsymlinks — the container can plant symlinks on it"
+  warn "  remove ,mfsymlinks from the /mnt/poolhound line in /etc/fstab, then:"
+  warn "  sudo docker compose stop poolhound && sudo umount /mnt/poolhound && sudo mount /mnt/poolhound && sudo docker compose up -d poolhound"
+  fails=$((fails+1))
+fi
+
 # `sudo wc -l < file` does NOT work: the shell opens the redirect as the
 # unprivileged user before sudo ever runs, so a readable-only-by-root file
 # reports "Permission denied" and this check announces that the history is
@@ -832,8 +1004,15 @@ chk "Key Vault readable from the container" "$kv" "ok"
 # sudo because the directory is 0700 poolhound: an unprivileged ls finds
 # nothing and the check reported "NO BACKUP EXISTS" over a backup that was
 # sitting there.
+#
+# AND NOT BY mtime OR BY ls ORDER, both of which the container controls: a
+# touched or future-named file would have presented a stopped backup job as
+# fresh. The age is taken from the newest STAMP bin/backup writes into the
+# name, a stamp in the future is ignored as planted, links are skipped, and
+# the stamp is read as UTC -- it is the container's local time, behind UTC,
+# so the age errs long by the zone offset, never short.
 bk_age=$("${SSH[@]}" "$HOST_IP" \
-  'sudo sh -c '"'"'f=$(ls -t /var/lib/poolhound/backups/poolhound-*.tgz 2>/dev/null | head -1); [ -n "$f" ] || exit 0; echo $(( ( $(date +%s) - $(stat -c %Y -- "$f") ) / 3600 ))'"'"'' \
+  'sudo bash -c '"'"'now=$(date +%s); best=0; for f in /var/lib/poolhound/backups/poolhound-*.tgz; do [ -f "$f" ] && [ ! -L "$f" ] || continue; s=${f##*/poolhound-}; s=${s%.tgz}; case "$s" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) continue ;; esac; e=$(TZ=UTC date -d "${s:0:8} ${s:9:2}:${s:11:2}:${s:13:2}" +%s 2>/dev/null) || continue; [ "$e" -le $((now + 3600)) ] || continue; if [ "$e" -gt "$best" ]; then best=$e; fi; done; [ "$best" -gt 0 ] || exit 0; echo $(( (now - best) / 3600 ))'"'"'' \
   2>/dev/null | tr -d '\r' | tail -1 || true)
 if [[ "$bk_age" =~ ^[0-9]+$ ]]; then
   if (( bk_age <= 48 )); then
@@ -992,6 +1171,25 @@ else
   warn "  docs/AGENT-PROTOCOL.md has the sequence"
 fi
 
+# THE SERVER'S SHARE OF mem_limit, MEASURED ON THE SERVER. The photo path's
+# memory sum budgets pool_shape.SERVER_SHARE for the serving process, and that
+# figure was first measured on a workstation with no pool history in it. This
+# asks the container for the serving process's real peak, which grows with
+# the history; over the budget, the sum the selftest holds is no longer true
+# and a photo decode can push the container past mem_limit.
+mem=$("${SSH[@]}" "$HOST_IP" "timeout 45 sudo docker exec $PH_CTR python -m poolhound.memwatch" 2>/dev/null | tr -d '\r' | tail -1 || true)
+read -r mem_peak mem_share <<<"${mem:-}"
+if [[ ! "${mem_peak:-}" =~ ^[0-9]+$ || ! "${mem_share:-}" =~ ^[0-9]+$ || "$mem_peak" -eq 0 ]]; then
+  warn "could not measure the server process's memory (answer: '${mem:-nothing}')"
+  warn "  this is not evidence that it fits; ask again after the deploy"
+elif (( mem_peak > mem_share )); then
+  warn "the server process has peaked at $((mem_peak >> 20)) MB, over the $((mem_share >> 20)) MB pool_shape.SERVER_SHARE budgets"
+  warn "  raise SERVER_SHARE and lower PHOTO_DECODE_BUDGET (and the ceilings) to match"
+  fails=$((fails+1))
+else
+  ok "the server process has peaked at $((mem_peak >> 20)) MB, within the $((mem_share >> 20)) MB it is budgeted"
+fi
+
 # CAN THE CREDENTIAL STORE ACTUALLY BE WRITTEN?
 #
 # Docker copies a mountpoint's ownership onto a fresh named volume only when
@@ -1080,13 +1278,13 @@ want_rev=$("${SSH[@]}" "$HOST_IP" "sudo cat $STACK/poolhound/src/REVISION 2>/dev
 # That is the precise failure this block exists to catch, and the block's own
 # shape hid it. Three outcomes now, each named: the page could not be fetched,
 # the page carries no revision, or the revisions can be compared.
-pub_code=$(curl -sS -m 20 -o /tmp/ph-served.html -w '%{http_code}' \
+pub_code=$(curl -sS -m 20 -o "$WORK/served.html" -w '%{http_code}' \
            "https://$PRIMARY_HOST/" 2>/dev/null || echo 000)
-pub_bytes=$(wc -c < /tmp/ph-served.html 2>/dev/null | tr -d ' ' || echo 0)
+pub_bytes=$(wc -c < "$WORK/served.html" 2>/dev/null | tr -d ' ' || echo 0)
 got_rev=""
 if [[ "$pub_code" == "200" && "${pub_bytes:-0}" -gt 1000 ]]; then
   # `|| true`: no match is an answer, not a crash.
-  got_rev=$(LC_ALL=C grep -o 'poolhound</b> v[^<]*' /tmp/ph-served.html 2>/dev/null \
+  got_rev=$(LC_ALL=C grep -o 'poolhound</b> v[^<]*' "$WORK/served.html" 2>/dev/null \
             | head -1 | LC_ALL=C sed 's/.*· //' || true)
 fi
 # BOTH BUILDS. This compared only the public page, and bin/render writes
@@ -1214,25 +1412,29 @@ fi
 # page over the network, read-only. /admin.html is gated and a browser here has
 # no session — the probes below already assert it answers 302.
 #
-# The local-build run in the deploy path tests the CODE; this tests what the server
+# The gate in the deploy path tests the CODE; this tests what the server
 # is actually serving. They are not the same question, and this project has
 # already shipped a fresh public page beside a stale private one.
-if [[ -x "$SRC/.venv/bin/python" ]]; then
-  if "$SRC/.venv/bin/python" "$SRC/bin/drive" --url "https://$PRIMARY_HOST/" \
-       >/tmp/poolhound-drive-live.log 2>&1; then
-    ok "the deployed public page behaves in a browser at phone width"
-  elif grep -q "no Playwright here" /tmp/poolhound-drive-live.log; then
-    warn "browser checks skipped: no Playwright here (pip install playwright)"
-  else
-    warn "THE DEPLOYED PAGE MISBEHAVES IN A BROWSER:"
-    grep -E "FAIL" /tmp/poolhound-drive-live.log | sed 's/^/    /' | head -6
-    fails=$((fails+1))
-  fi
+# ON THE SERVER, in the gate image the deploy built, over the network to the
+# public name -- the same path a visitor's browser takes. bin/drive reads a
+# config and makes its data and site directories before it drives anything,
+# so it is given the gate's: the example config, and both in /work. The first
+# --check after the move stopped on each in turn. No image means a
+# server deployed before the gate moved there: said, and counted, because a
+# check that did not happen must not read as one that passed.
+drive_rc=0
+"${SSH[@]}" "$HOST_IP" "sudo docker image inspect poolhound-gate:local >/dev/null 2>&1 || exit 97
+  timeout 600 sudo docker run --rm --read-only --tmpfs /tmp:size=64m,mode=1777 --tmpfs /work:size=256m,mode=1777 --shm-size=256m --memory 1536m --pids-limit 512 --cap-drop ALL --security-opt no-new-privileges -v $STACK/poolhound/src:/src:ro -e HOME=/work -e TMPDIR=/work -e POOLHOUND_CONFIG=/src/config/config.example.toml -e POOLHOUND_DATA=/work/data -e POOLHOUND_SITE=/work/site poolhound-gate:local python /src/bin/drive --url 'https://$PRIMARY_HOST/'" \
+  </dev/null >"$WORK/drive-live.log" 2>&1 || drive_rc=$?
+if [[ $drive_rc -eq 97 ]]; then
+  warn "the live browser check did NOT run: the server has no poolhound-gate:local image"
+  warn "  a deploy builds it; run ./deploy/bootstrap-server.sh"
+  fails=$((fails+1))
+elif [[ $drive_rc -eq 0 ]] && grep -q "behaves, in a browser" "$WORK/drive-live.log"; then
+  ok "the deployed public page behaves in a browser at phone width (driven on the server)"
 else
-  # Same silent hole as the build-time run above. --check is the thing people
-  # read to decide whether the deployment is working; a check that did not
-  # happen must not read as one that passed.
-  warn "the live browser check did NOT run: no $SRC/.venv/bin/python here"
+  warn "THE DEPLOYED PAGE MISBEHAVES IN A BROWSER (or the check could not run):"
+  grep -E "FAIL|Error|no Playwright" "$WORK/drive-live.log" | sed 's/^/    /' | head -6
   fails=$((fails+1))
 fi
 
@@ -1277,8 +1479,9 @@ statuses=$("${SSH[@]}" "$HOST_IP" "sudo sh -c '
   for t in \$(ls /mnt/poolhound/.collector-status /var/lib/poolhound/status 2>/dev/null \
                | grep -v \"^\$\" | grep -v \":\$\" | sort -u); do
     newest=; newest_ts=0
+    case \"\$t\" in *[!a-z-]*|\"\") continue ;; esac
     for f in \"/mnt/poolhound/.collector-status/\$t\" \"/var/lib/poolhound/status/\$t\"; do
-      [ -e \"\$f\" ] || continue
+      [ -f \"\$f\" ] && [ ! -L \"\$f\" ] || continue
       w=\$(cut -f1 \"\$f\")
       ts=\$(date -d \"\$w\" +%s 2>/dev/null || echo 0)
       if [ \"\$ts\" -ge \"\$newest_ts\" ]; then newest_ts=\$ts; newest=\$f; fi

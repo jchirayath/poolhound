@@ -1088,21 +1088,25 @@ def tilt_from_gravity(gx, gy, gz, orientation=6):
 # decodes it, Chrome and Firefox do not. A tool that asks for a photograph of a
 # pool and then rejects the format that phone took it in is not much of a tool.
 #
-# So the file is handed to the server, which is running on a Mac and therefore
-# has sips — a converter Apple ships with the operating system. That also moves
-# EXIF parsing off the browser, where reading Apple's MakerNote meant walking an
-# IFD by hand in JavaScript, and onto a machine with real tools.
+# So the file is handed to the server, which converts it with Pillow and
+# pillow-heif. That also moves EXIF parsing off the browser, where reading
+# Apple's MakerNote meant walking an IFD by hand in JavaScript.
 
-import base64, os, shutil, subprocess, tempfile
+import base64, os, shutil, subprocess, sys, tempfile
 
-# Pillow's shipped default (89 Mpx) only emits a WARNING; it raises only above
-# twice that. Lowered to our own ceiling so the formats image_size() cannot
-# parse are refused by the decoder rather than decoded.
-try:                                                        # pragma: no cover
-    from PIL import Image as _PILImage
-    _PILImage.MAX_IMAGE_PIXELS = 40_000_000
-except Exception:                                           # noqa: BLE001
-    pass                                # no Pillow here; the header guard stands
+# ONE PATH, PILLOW'S. A photo was handed to host programs when they were there
+# (sips, exiftool, magick, convert, heif-convert): a workstation had all five
+# and the server's image has none, so the same upload took two paths and every
+# measurement taken off the server described the one it never takes. sips
+# shrank a 40 Mpx HEIC in a process of its own while the same photo on the
+# server's Pillow path needed more than the container's 512 MB. poolhound runs
+# on the server, so that path is the only one.
+
+# Pillow's MAX_IMAGE_PIXELS only emits a WARNING above itself and raises
+# DecompressionBombError only above TWICE itself. So setting it to our ceiling
+# -- as this did, at 40 Mpx -- made the real refusal 80 Mpx, double what the
+# comment beside it promised. Half the ceiling makes Pillow raise at exactly
+# MAX_PIXELS. Set where MAX_PIXELS is defined, below, so the two cannot drift.
 
 HEIC_MAGIC = (b"ftypheic", b"ftypheix", b"ftyphevc", b"ftypmif1", b"ftypmsf1",
               b"ftypheim", b"ftypheis", b"ftyphevm", b"ftyphevs")
@@ -1110,22 +1114,6 @@ HEIC_MAGIC = (b"ftypheic", b"ftypheix", b"ftyphevc", b"ftypmif1", b"ftypmsf1",
 def is_heic(data):
     head = data[:64]
     return any(m in head for m in HEIC_MAGIC)
-
-def _exif_via_exiftool(path):
-    if not shutil.which("exiftool"):
-        return {}
-    try:
-        r = subprocess.run(
-            ["exiftool", "-json", "-n", "-Model", "-Make", "-FocalLengthIn35mmFormat",
-             "-AccelerationVector", "-Orientation", "-ImageWidth", "-ImageHeight",
-             path],
-            capture_output=True, text=True, timeout=25)
-        if r.returncode != 0 or not r.stdout.strip():
-            return {}
-        import json as _json
-        return (_json.loads(r.stdout) or [{}])[0]
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return {}
 
 # Apple's MakerNote, read without exiftool.
 #
@@ -1206,19 +1194,6 @@ def apple_acceleration(mn):
     return None
 
 
-def _maker_note(path):
-    """The raw MakerNote bytes, or None. It lives in the Exif sub-IFD, which is
-    a separate table from the one getexif() returns."""
-    try:
-        from PIL import Image as _Image
-        with _Image.open(path) as im:
-            sub = (im.getexif() or {}).get_ifd(0x8769) or {}
-            mn = sub.get(0x927C)
-            return mn if isinstance(mn, (bytes, bytearray)) else None
-    except Exception:
-        return None
-
-
 def _exif_via_pillow(path):
     """Everything the tracer needs, without a host binary.
 
@@ -1287,13 +1262,55 @@ def image_kind(data):
 # this container. See the comment in prepare_photo for why bytes are not enough.
 MAX_PIXELS = 40_000_000
 
+# WHAT ONE DECODE MAY COST, and the pixels each format may have to stay inside
+# it. The ceiling above was argued as "40 Mpx x 3 bytes fits in 512 MB", and a
+# decode is not 3 bytes a pixel: measured on the server's path (Pillow, no host
+# program) it is about 2 for a JPEG Pillow can draft smaller, 6-10 for PNG, 11
+# for HEIC -- libheif's own planes, before Pillow sees a pixel -- and 18-22 for
+# WebP. One 40 Mpx HEIC upload went over the container's 512 MB alone and was
+# OOM-killed in a container built the server's way. So: one budget, and each
+# format's ceiling is what fits in it, measured by
+# t_every_format_decodes_within_the_budget at exactly that ceiling. The
+# budget leaves the server process its own share of mem_limit, and
+# server._PHOTO_SLOTS is one so that only one budget is ever spent at once.
+PHOTO_DECODE_BUDGET = 350 * 1024 * 1024
+# The largest upload taken, on the wire and here. 30 MB: a phone's HEIC or
+# JPEG is under 15, a screenshot's PNG under 20. It was 60, and 60 MB in
+# flight plus 60 MB staged in /tmp did not leave a decode room in 512 MB.
+# server.PHOTO_MAX_BYTES and the vhost's request_body for /api/photo are it.
+MAX_PHOTO_BYTES = 30 * 1024 * 1024
+# What the server process holds besides a photo: measured at 93 MB peak with
+# both pages built, so 96 with a margin that is honest rather than generous.
+SERVER_SHARE = 96 * 1024 * 1024
+PIXEL_CEILINGS = {"jpeg": 40_000_000, "gif": 40_000_000, "png": 30_000_000,
+                  "bmp": 20_000_000, "heic": 25_000_000, "webp": 13_000_000}
+
+try:                                                        # pragma: no cover
+    from PIL import Image as _PILImage
+    _PILImage.MAX_IMAGE_PIXELS = MAX_PIXELS // 2
+except Exception:                                           # noqa: BLE001
+    _PILImage = None                    # no Pillow here; the header guard stands
+
+# How far into a JPEG the header parser may look for a frame header. The
+# segments before SOF are EXIF, ICC and thumbnails -- tens of KB on a phone,
+# a few hundred at most. A 60 MB body of FF D8 FF and then zeros made the
+# byte-at-a-time loop below walk all 60 MB in pure Python, about 1.9 s of a
+# request thread per upload, from anyone.
+JPEG_SCAN_LIMIT = 1 << 20
+
 
 def image_size(data):
     """Width and height from the file header, with no imaging library.
 
     Needed because the resize step is optional now: where there is no converter
     the dimensions still have to come from somewhere, and the page uses them to
-    scale the outline. Only the two formats a phone or a screenshot produces.
+    scale the outline. Only the two formats a phone or a screenshot produces;
+    (None, None) for everything else.
+
+    A PRE-FILTER, NOT THE AUTHORITY. It returns the FIRST frame header it
+    finds, and a JPEG can carry a small decoy SOF ahead of the real one: it
+    reported 16x16 for a file Pillow decoded at 9000x8800. decoded_size() asks
+    Pillow, which reads the header the decoder will actually use.
     """
     try:
         if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
@@ -1301,7 +1318,8 @@ def image_size(data):
                     int.from_bytes(data[20:24], "big"))
         if data[:3] == b"\xff\xd8\xff":
             i = 2
-            while i + 9 < len(data):
+            end = min(len(data), JPEG_SCAN_LIMIT)
+            while i + 9 < end:
                 if data[i] != 0xFF:
                     i += 1; continue
                 m = data[i + 1]
@@ -1309,20 +1327,93 @@ def image_size(data):
                 if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
                     return (int.from_bytes(data[i + 7:i + 9], "big"),
                             int.from_bytes(data[i + 5:i + 7], "big"))
+                # Start of scan: entropy-coded data follows and no header
+                # after it is a frame header for this image.
+                if m == 0xDA:
+                    break
                 i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
     except Exception:
         pass
     return (None, None)
 
 
+def decoded_size(path, data):
+    """(w, h) as the DECODER will see them, or (None, None)."""
+    return decoded_size_and_format(path, data)[0]
+
+
+# Pillow's name for each format it decodes, as PIXEL_CEILINGS names it.
+_PIL_FORMATS = {"JPEG": "jpeg", "MPO": "jpeg", "PNG": "png", "GIF": "gif",
+                "BMP": "bmp", "DIB": "bmp", "WEBP": "webp", "HEIF": "heic",
+                "AVIF": "heic"}
+
+
+def decoded_size_and_format(path, data):
+    """((w, h), format) as the DECODER will see them.
+
+    The format is the decoder's, never the bytes': it is what picks the pixel
+    ceiling, and a sniff can be lied to -- a WebP carrying "ftypheic" in its
+    first 64 bytes was given HEIC's 25 Mpx ceiling while Pillow decoded it as
+    a WebP, whose ceiling is 13. A format Pillow names and the ceilings do not
+    is "unknown", which gets the smallest ceiling there is. Without Pillow the
+    format is None and the caller falls back to the sniffed kind.
+
+    Pillow's open() parses the header and stops: no pixel is decoded until
+    load(). So this is cheap, and it is the authority whenever Pillow is here
+    -- it is the library that would do the decoding. pillow-heif is registered
+    first so a HEIC answers too. Falls back to the stdlib parser without
+    Pillow. A DecompressionBombError from open() is a refusal in itself and
+    is reported as the ceiling being exceeded.
+    """
+    if _PILImage is None:
+        return image_size(data), None
+    # Re-read at every call, so the ceiling is MAX_PIXELS wherever it is set
+    # from -- including by a test, or by the breaker that proves the guard.
+    _PILImage.MAX_IMAGE_PIXELS = MAX_PIXELS // 2
+    try:
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:                                   # noqa: BLE001
+            pass
+        with _PILImage.open(path) as im:
+            return tuple(im.size), _PIL_FORMATS.get(im.format, "unknown")
+    except _PILImage.DecompressionBombError:
+        return _OVER_CEILING, "unknown"
+    except Exception:                                       # noqa: BLE001
+        return image_size(data), "unknown"
+
+
+# What decoded_size() answers when Pillow refused at open: over the ceiling, by
+# an amount Pillow did not say.
+_OVER_CEILING = ("over", "over")
+
+
+def _too_many_pixels(wh, ceiling=None, kind=None):
+    """The refusal for a (w, h) over the ceiling, or None. Unknown is not over.
+
+    `ceiling` defaults to MAX_PIXELS; prepare_photo passes the format's own
+    from PIXEL_CEILINGS once it knows the format."""
+    ceiling = ceiling or MAX_PIXELS
+    limit = f"{ceiling / 1_000_000:g} megapixels" + (f" for {kind.upper()}" if kind else "")
+    if wh == _OVER_CEILING:
+        return (f"that image has more pixels than this can decode. Resize it "
+                f"under {limit} and try again.")
+    if not wh or wh[0] is None or wh[1] is None:
+        return None
+    if wh[0] * wh[1] <= ceiling:
+        return None
+    return (f"that image is {wh[0]}x{wh[1]} pixels, more than this can decode. "
+            f"Resize it under {limit}, or send it as a JPEG, and try again.")
+
+
 def _pillow_to_jpeg(src, dst, max_px=None):
     """Convert (and optionally shrink) an image with Pillow. True on success.
 
-    The cross-platform half of this pipeline. Everything else here shells out to
-    sips, magick, convert or exiftool — and the server's image has none of them, so
-    the resize, the EXIF read and HEIC decoding had never once run on the machine
-    that serves the public calculator. It was exercised only on a laptop, which
-    is the same way the original `sips` 502 shipped.
+    The whole of this pipeline's image work. It used to shell out to sips,
+    magick, convert or exiftool where they existed -- and the server's image has
+    none of them, so the resize, the EXIF read and HEIC decoding had never once
+    run on the machine that serves the public calculator.
 
     Pillow is a wheel, not an apt tree, which keeps the image close to the size
     the Dockerfile argues for. pillow-heif registers a HEIC opener when present;
@@ -1339,12 +1430,21 @@ def _pillow_to_jpeg(src, dst, max_px=None):
         except Exception:
             pass
         with Image.open(src) as im:
+            # SHRINK FIRST, THEN TURN. Each step below copies the bitmap, and it
+            # was done turn-then-shrink at full size: a 40 Mpx HEIC took the
+            # decoded image, a rotated copy and an RGB copy at once, more than
+            # the container's 512 MB, and the HEIC path did it twice (convert,
+            # then resize the conversion). Shrinking into a square box is the
+            # same box whichever way up, so the order changes nothing visible.
+            # draft() lets a JPEG decode straight at a fraction of its size;
+            # it is a no-op for every other format.
+            if max_px and max(im.size) > max_px:
+                im.draft("RGB", (max_px, max_px))
+                im.thumbnail((max_px, max_px), Image.LANCZOS)   # only ever shrinks
             # Honour the EXIF orientation tag rather than baking a sideways
             # photo in: the tracer asks people to click along the waterline, and
             # a rotated image makes every one of those clicks wrong.
             im = ImageOps.exif_transpose(im)
-            if max_px and max(im.size) > max_px:
-                im.thumbnail((max_px, max_px), Image.LANCZOS)   # only ever shrinks
             im.convert("RGB").save(dst, "JPEG", quality=72, optimize=True)
         return os.path.exists(dst)
     except Exception:
@@ -1362,8 +1462,8 @@ def prepare_photo(data, max_px=1600):
     """
     if not data:
         return None, "no image data"
-    if len(data) > 60 * 1024 * 1024:
-        return None, "image is larger than 60 MB"
+    if len(data) > MAX_PHOTO_BYTES:
+        return None, f"image is larger than {MAX_PHOTO_BYTES >> 20} MB"
 
     kind = image_kind(data)
     if not kind:
@@ -1374,49 +1474,44 @@ def prepare_photo(data, max_px=1600):
     #
     # The byte cap above bounds the upload and does not bound the DECODE, which
     # is what allocates. A PNG of 170 million white pixels compresses to a few
-    # hundred KB, passes the 60 MB test, and expands to roughly 510 MB of RGB
+    # hundred KB, passes the byte cap, and expands to roughly 510 MB of RGB
     # in a container whose mem_limit is 512 MB: one request, one OOM kill, from
     # anyone on the internet, because /api/photo is a deliberate public POST.
     # Pillow's own bomb check only WARNS below 179 Mpx, so it does not stop this.
     #
-    # image_size() parses the header with no imaging library, which is exactly
-    # what a guard in front of the decoder needs. For the formats it cannot read
-    # (HEIC, WebP, GIF, BMP) MAX_IMAGE_PIXELS below is the backstop.
+    # TWO READINGS OF THE HEADER, and the second is the one that counts.
+    # image_size() parses with no imaging library and refuses the obvious bomb
+    # before anything is written to disk. It returns (None, None) for HEIC,
+    # WebP, GIF and BMP -- and `wh[0] * wh[1]` on that raised TypeError, so
+    # every such upload was a 502. It can also be lied to: it reports the
+    # FIRST frame header in a JPEG, and a small decoy one ahead of the real
+    # frame passed a 9000x8800 image as 16x16. decoded_size() then asks
+    # Pillow, which reads the header its decoder will use and decodes nothing.
     wh = image_size(data)
-    if wh and wh[0] * wh[1] > MAX_PIXELS:
-        return None, (f"that image is {wh[0]}x{wh[1]} pixels, more than this "
-                      f"can decode. Resize it under "
-                      f"{MAX_PIXELS // 1_000_000} megapixels and try again.")
+    refused = _too_many_pixels(wh)
+    if refused:
+        return None, refused
 
     tmpdir = tempfile.mkdtemp(prefix="poolhound-photo-")
     try:
         src = os.path.join(tmpdir, "in.bin")
         with open(src, "wb") as f:
             f.write(data)
+        real, fmt = decoded_size_and_format(src, data)
+        if fmt is None:                         # no Pillow: the sniff is all there is
+            fmt = "heic" if is_heic(data) else kind
+        ceiling = PIXEL_CEILINGS.get(fmt, min(PIXEL_CEILINGS.values()))
+        refused = _too_many_pixels(real, ceiling, None if fmt == "unknown" else fmt)
+        if refused:
+            return None, refused
+        if real and isinstance(real[0], int):
+            wh = real
 
         converted = False
         work = src
         if is_heic(data):
             out = os.path.join(tmpdir, "conv.jpg")
-            ok = False
-            if shutil.which("sips"):
-                r = subprocess.run(["sips", "-s", "format", "jpeg", src, "--out", out],
-                                   capture_output=True, timeout=60)
-                ok = r.returncode == 0 and os.path.exists(out)
-            if not ok:
-                ok = _pillow_to_jpeg(src, out)          # works on the server too
-            if not ok:
-                for argv in (["magick", src, out], ["convert", src, out],
-                             ["heif-convert", src, out]):
-                    if not shutil.which(argv[0]):
-                        continue
-                    try:
-                        r = subprocess.run(argv, capture_output=True, timeout=60)
-                    except (OSError, subprocess.SubprocessError):
-                        continue
-                    if r.returncode == 0 and os.path.exists(out):
-                        ok = True
-                        break
+            ok = _pillow_to_jpeg(src, out, max_px)  # shrunk as it converts; see _pillow_to_jpeg
             if not ok:
                 return None, ("this is a HEIC file and there is no converter here. "
                               "Export it as JPEG on the phone, or set Camera > Formats "
@@ -1424,9 +1519,9 @@ def prepare_photo(data, max_px=1600):
             work, converted = out, True
 
         # EXIF IS READ FROM THE ORIGINAL. This read the CONVERTED copy, on the
-        # stated grounds that "sips carries the tags across, and reading the
-        # original would mean a second HEIC parser". Both halves stopped being
-        # true when the server learned to convert for itself.
+        # stated grounds that the converter carried the tags across and reading
+        # the original would mean a second HEIC parser. Neither is true of
+        # the converter the server uses.
         #
         # The converter here is _pillow_to_jpeg, which saves without an `exif=`
         # argument and therefore carries NOTHING across. So for HEIC — the
@@ -1437,51 +1532,24 @@ def prepare_photo(data, max_px=1600):
         #
         # And there is no second parser: pillow-heif registers HEIC with
         # Pillow, so the original is opened by exactly the code that opens
-        # everything else. The converted copy stays as a fallback for the sips
-        # path, where Pillow cannot open the original at all.
+        # everything else. The converted copy is read only if it cannot be.
         #
         # THE SERVED COPY STAYS STRIPPED, DELIBERATELY. It goes back to the
         # browser as a data URL, and "carry the tags across the conversion"
         # would have put the GPS fix of somebody's house into the response of a
         # public endpoint. Reading the original and serving a stripped copy is
         # the combination that is right; the two must not be conflated.
-        meta = (_exif_via_exiftool(src) or _exif_via_pillow(src)
-                or _exif_via_exiftool(work) or _exif_via_pillow(work))
+        meta = _exif_via_pillow(src) or _exif_via_pillow(work)
 
-        # Resize AND re-encode as JPEG. sips -Z alone keeps the input format, so
-        # a screenshot came back as a 3.5 MB PNG — which then has to travel as
-        # base64 inside a JSON response. The page only ever draws this at 900px.
-        # OPTIONAL, because sips is macOS-only and this runs on Linux in a
-        # container. It was called unconditionally, so every upload on the
-        # server died with FileNotFoundError: 'sips' — a 502 on the public
-        # calculator's headline feature, on a path that had only ever been
-        # exercised on a laptop.
+        # Resize AND re-encode as JPEG, so a screenshot does not come back as a
+        # 3.5 MB PNG that has to travel as base64 inside a JSON response; the
+        # page only ever draws this at 900px. Only ever SHRINK: a 120x80 image
+        # once came back as a 1600x1066 JPEG of invented pixels.
         small = os.path.join(tmpdir, "small.jpg")
         final = work
-        # Only ever SHRINK. `sips -Z` enlarges too, so a 120x80 test image came
-        # back as a 1600x1066 JPEG — twenty-eight kilobytes of invented pixels
-        # that the page then has to carry as base64. ImageMagick's `>` suffix
-        # says the same thing; sips has no equivalent, so the check is here.
-        _w, _h = image_size(data)
+        _w, _h = wh if wh and wh[0] and wh[1] else (None, None)
         too_big = (not _w) or max(_w, _h) > max_px
-        for argv in ([] if not too_big else
-                    [["sips", "-s", "format", "jpeg", "-s", "formatOptions", "72",
-                      "-Z", str(max_px), work, "--out", small],
-                     ["magick", work, "-resize", f"{max_px}x{max_px}>", "-quality", "72", small],
-                     ["convert", work, "-resize", f"{max_px}x{max_px}>", "-quality", "72", small]]):
-            if not shutil.which(argv[0]):
-                continue
-            try:
-                r = subprocess.run(argv, capture_output=True, timeout=60)
-            except (OSError, subprocess.SubprocessError):
-                continue
-            if r.returncode == 0 and os.path.exists(small):
-                final = small
-                break
-        # No host tool did it — which on the server is every time, since the image
-        # carries none of them. Pillow needs no subprocess and is the only one of
-        # these that is guaranteed present wherever the dependencies installed.
-        if too_big and final is work and _pillow_to_jpeg(work, small, max_px):
+        if too_big and _pillow_to_jpeg(work, small, max_px):
             final = small
 
         with open(final, "rb") as f:
@@ -1540,3 +1608,79 @@ def prepare_photo(data, max_px=1600):
         }, None
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+# THE DECODE RUNS IN A CHILD PROCESS on the server. A decode is the one thing
+# here whose memory a stranger chooses, and it ran inside the process that
+# serves every page: past the container's mem_limit the kernel kills the
+# largest process, which was the server. The child volunteers to be that
+# process (oom_score_adj 1000, which needs no privilege), so the worst a photo
+# can do is fail itself; the ceilings above are what keep it from getting
+# there at all. And it takes the server's path wherever it runs -- no host
+# programs -- so a measurement of it on a workstation is a measurement of the
+# server.
+PHOTO_CHILD_TIMEOUT_S = 90
+TOO_BIG_TO_DECODE = ("that image needs more memory to decode than this server "
+                     "allows. Resize it smaller, or send it as a JPEG, and try again.")
+
+
+def prepare_photo_bounded(data, max_px=1600, argv=None):
+    """prepare_photo in a child process: (result, None) or (None, why).
+
+    `argv` replaces the child's command, for the selftest only."""
+    import json
+    # THE PARENT OWNS THE CHILD'S SCRATCH. /tmp is a tmpfs, so a file left in
+    # it is memory the container keeps; a child the kernel kills runs no
+    # `finally`, and its copy of the upload would stay there for good. Made and
+    # removed here, around the child, whatever the child's end was.
+    scratch = tempfile.mkdtemp(prefix="poolhound-photo-child-")
+    cmd = argv or [sys.executable, "-I", "-c",
+                   "import sys; sys.path.insert(0, sys.argv[1]); "
+                   "from poolhound.pool_shape import _photo_child; "
+                   "_photo_child(int(sys.argv[2]), sys.argv[3])",
+                   config.root(), str(max_px), scratch]
+    try:
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        except OSError:
+            return None, "the photo reader could not start on this server"
+        try:
+            out, err = p.communicate(data, timeout=PHOTO_CHILD_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            return None, "that image took too long to read. Resize it smaller and try again."
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if err:
+        sys.stderr.write(err.decode("utf-8", "replace")[-2000:])
+    if p.returncode != 0:
+        # -9 is the OOM killer (or anything else that sent SIGKILL); a
+        # MemoryError inside the child exits non-zero too. Both mean the same
+        # to the person who sent it.
+        return None, TOO_BIG_TO_DECODE
+    try:
+        answer = json.loads(out.decode("utf-8"))
+        return answer.get("result"), answer.get("error")
+    except (ValueError, AttributeError):
+        return None, "that image could not be read. JPEG, PNG or HEIC from a phone works best."
+
+
+def _photo_child(max_px, scratch=None):
+    """The other end of prepare_photo_bounded: bytes on stdin, JSON on stdout."""
+    import json
+    if scratch:
+        tempfile.tempdir = scratch      # the parent removes it, however this ends
+    import contextlib
+    # Not Linux, or no /proc: then there is no OOM killer to steer.
+    with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+    data = sys.stdin.buffer.read()
+    real_stdout, sys.stdout = sys.stdout, sys.stderr   # only the answer goes to stdout
+    try:
+        result, err = prepare_photo(data, max_px)
+    except MemoryError:
+        result, err = None, TOO_BIG_TO_DECODE
+    real_stdout.write(json.dumps({"result": result, "error": err}))
+    real_stdout.flush()

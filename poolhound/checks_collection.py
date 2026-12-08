@@ -493,6 +493,26 @@ def t_a_tick_that_is_not_due_spends_nothing():
               cadence.due("wg-collect", cfg,
                           now=dt.datetime(2026, 9, 21, 23, 0, 0, tzinfo=UTC))[0], True)
 
+        # A LATE REFRESH MUST NOT COST TOMORROW. MEASURED 2026-11-11: a manual
+        # pull at 23:39 UTC was 23h21m old at the next 23:00 tick, so not due;
+        # at midnight the hour floor said "not before 23:00", and the day was
+        # lost -- WaterGuru's 19:44 UTC test sat unfetched while an email gave
+        # the one before it. One pull per window, whenever the last one was.
+        # (Dated in the past: _last_success ignores a stamp from the future.)
+        _seed(runlog, dt.datetime(2026, 9, 10, 23, 39, 13, tzinfo=UTC))
+        check("a Refresh at 23:39 UTC does not cancel the next day's 23:00 pull",
+              cadence.due("wg-collect", cfg,
+                          now=dt.datetime(2026, 9, 11, 23, 0, 0, tzinfo=UTC))[0], True)
+        _seed(runlog, dt.datetime(2026, 9, 12, 7, 46, 12, tzinfo=UTC))
+        check("nor does one in the morning cancel that evening's",
+              cadence.due("wg-collect", cfg,
+                          now=dt.datetime(2026, 9, 12, 23, 0, 0, tzinfo=UTC))[0], True)
+        _seed(runlog, dt.datetime(2026, 9, 12, 23, 10, 0, tzinfo=UTC))
+        check("but a Refresh after the window's pull is that window's",
+              cadence.due("wg-collect", cfg,
+                          now=dt.datetime(2026, 9, 13, 0, 0, 0, tzinfo=UTC))[0], False)
+        _seed(runlog, old)              # the cases below read the three-day-old pull
+
         # A FAILED PULL IS NOT THIS PERIOD'S PULL. Otherwise one vendor outage
         # at the due hour costs the whole day's reading, and the product would
         # report itself as having collected.

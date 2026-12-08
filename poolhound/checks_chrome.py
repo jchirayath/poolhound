@@ -364,6 +364,10 @@ def t_a_class_the_page_wears_has_a_rule():
             src.append(inspect.getsource(importlib.import_module(f"poolhound.{m.name}")))
         except OSError:
             pass
+    # And the page template, which is not a module: render.py loads it, and
+    # most of the classes the page script toggles are written there.
+    from . import render as _render
+    src.append(open(_render.TEMPLATE_PATH, encoding="utf-8").read())
     body = "\n".join(src)
     check("and no exemption outlives the class it excused",
           sorted(c for c in SCRIPT_ONLY_CLASSES if c not in body), [])
@@ -464,9 +468,11 @@ def t_the_page_and_the_masthead_describe_the_same_product():
     # text and made an anchor only AFTER escaping, so the text cannot carry
     # markup of its own through the same door.
     body = [b for i, _, _, b in info.PURPOSE if i == "plug"][0]
-    check("the remote-control purpose links AqualinkD",
+    check("the remote-control purpose points at its note",
+          body.endswith("*") and info.PURPOSE_NOTE.startswith("* "), True)
+    check("and the note under the cards links AqualinkD",
           '<a href="https://github.com/sfeakes/AqualinkD" rel="noopener">'
-          'AqualinkD</a>' in info._prose(body), True)
+          'AqualinkD</a>' in info._prose(info.PURPOSE_NOTE), True)
     check("and a tag in the prose is still escaped",
           info._prose('<img src=x onerror=alert(1)> [x](https://a.example/")'),
           '&lt;img src=x onerror=alert(1)&gt; [x](https://a.example/")')

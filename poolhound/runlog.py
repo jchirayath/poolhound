@@ -138,6 +138,36 @@ def started_by():
     return access.CONSOLE if sys.stdin.isatty() else "manual"
 
 
+def fingerprint(*names, cfg=None):
+    """What the named CSVs hold right now, as checksums: None for an absent one.
+
+    For a collector deciding whether its run changed anything a page shows.
+    A row count answers "added" and misses a revised row and a second file --
+    WaterGuru writes lab.csv and wg_targets.csv beside readings.csv, and
+    counting only the last made a new lab result wait for cron's render. The
+    content is what the page is drawn from, so the content is what is compared.
+    """
+    import zlib
+    out = []
+    for name in names:
+        # FILE NAMES ONLY. `fingerprint(*("leslies.csv"))` -- a string where a
+        # one-tuple was meant -- arrives as eleven one-character names, and "."
+        # joined to the data directory is the directory: IsADirectoryError, on
+        # the server, on the first real run. Refused here, where it is a
+        # programming error and can say so.
+        if (not isinstance(name, str) or name != os.path.basename(name)
+                or name.strip(".") == "" or "." not in name):
+            raise ValueError(f"fingerprint takes file names, got {name!r} -- "
+                             f"a bare string splatted with * gives one character each")
+        p = os.path.join(config.data_dir(cfg), name)
+        try:
+            with open(p, "rb") as f:
+                out.append(zlib.crc32(f.read()))
+        except FileNotFoundError:
+            out.append(None)
+    return tuple(out)
+
+
 def row_count(name, cfg=None):
     """How many data rows a CSV holds right now, header excluded.
 

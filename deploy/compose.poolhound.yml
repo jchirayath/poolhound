@@ -25,7 +25,7 @@
       # Secrets are NOT here. The container reads them from Key Vault at the
       # moment it needs them, using the VM's managed identity — so there is no
       # credential in this file, in the image, or in `docker inspect`.
-      POOLHOUND_KEYVAULT: "${POOLHOUND_KEYVAULT:?set it in server.env}"
+      POOLHOUND_KEYVAULT: "${POOLHOUND_KEYVAULT:?set it in the stack .env}"
       # The shared secret that proves a request reached this container through
       # Caddy rather than straight off the docker bridge. Empty is allowed and
       # means the check is OFF — /api/health then reports the boundary as
@@ -66,6 +66,12 @@
       # container with the cause named instead of quietly starting a second
       # history beside the real one. A first install does not set it.
       POOLHOUND_REQUIRE_DATA: "1"
+      # WHERE THE WRITERS' LOCK FILES LIVE. /run in the image is root's, so
+      # locking.lock_dir() fell back to /tmp, the one directory a cleaner may
+      # empty under a holder. A tmpfs volume, poolhound_locks, owned by the
+      # process and SHARED with poolhound-jobs below, so the cron jobs and the
+      # server's threads take the same locks.
+      POOLHOUND_LOCK_DIR: "/run/poolhound"
       TZ: "America/Los_Angeles"
     volumes:
       # The Azure Files share. The container and the VM are disposable; this is
@@ -81,6 +87,17 @@
       - poolhound_site:/site
       # Survives a container rebuild; deliberately not on the share.
       - poolhound_vault:/vault
+      # The lock files, a tmpfs volume (defined in the stack's volumes:) that
+      # poolhound-jobs mounts too: one set of locks for every writer.
+      - poolhound_locks:/run/poolhound
+    # THE IMAGE IS READ-ONLY AT RUN TIME. Every path the process writes is a
+    # mount of its own -- /data, /backups, /site, /vault, the locks above, and
+    # the tmpfs below for scratch -- so nothing it does can alter the code a
+    # job will run next. /tmp holds a photo upload while it is traced; tmpfs
+    # counts against mem_limit, hence the ceiling.
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
     expose:
       - "8787"
     security_opt:
@@ -88,4 +105,43 @@
     cap_drop: [ALL]
     mem_limit: 512m
     pids_limit: 256
+    logging: *logging
+
+  # THE CRON JOBS, IN A CONTAINER OF THEIR OWN. collect.sh used to run them
+  # with `docker compose exec` into the server's container, so render, watch
+  # and the collectors spent the same 512 MB as the server and its photo
+  # decode -- and the sum the selftest holds under mem_limit counted none of
+  # them. Measured on the server: the server alone peaked at 92 MB, the container
+  # at 157 MB with the jobs in it; one photo decode on top is over 512.
+  # `docker compose run --rm poolhound-jobs` starts one per job, from the same
+  # image, with the same mounts, and its own memory. The profile keeps
+  # `docker compose up` from starting it as a service.
+  poolhound-jobs:
+    image: poolhound:local
+    profiles: ["jobs"]
+    environment:
+      POOLHOUND_PUBLIC_HOST: "${PUBLIC_HOSTS:?set it in server.env}"
+      POOLHOUND_DATA: "/data"
+      POOLHOUND_SITE: "/site"
+      POOLHOUND_KEYVAULT: "${POOLHOUND_KEYVAULT:?set it in the stack .env}"
+      POOLHOUND_BACKUP_DIR: "/backups"
+      POOLHOUND_BACKUP_OFFBOX: "${POOLHOUND_BACKUP_OFFBOX:-}"
+      POOLHOUND_VAULT: "/vault"
+      POOLHOUND_REQUIRE_DATA: "1"
+      POOLHOUND_LOCK_DIR: "/run/poolhound"
+      TZ: "America/Los_Angeles"
+    volumes:
+      - /mnt/poolhound:/data
+      - /var/lib/poolhound/backups:/backups
+      - poolhound_site:/site
+      - poolhound_vault:/vault
+      - poolhound_locks:/run/poolhound
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 384m
+    pids_limit: 128
     logging: *logging

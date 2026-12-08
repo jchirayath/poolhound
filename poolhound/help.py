@@ -37,6 +37,32 @@ from . import config
 from .style import SERIES as _SERIES
 from . import brand as _brand
 from . import weather as _wx
+from . import vault as _vault
+
+
+def _on_azure():
+    """Whether THIS deployment is the reference one: secrets in Azure Key Vault,
+    the history on an Azure Files share, Entra sign-in.
+
+    The Guide was written about the author's install and said so of every
+    install, on a public page: a server set up with deploy/install.sh keeps its
+    data in docker volumes and signs in with a password at Caddy, and its own
+    Guide told its visitors about Azure and Entra. POOLHOUND_KEYVAULT is set
+    exactly where Key Vault is in use, and a render reads it from the process
+    that renders, which on the server is the container.
+    """
+    return bool(_vault.keyvault_name())
+
+
+def _reference_note():
+    """One sentence for the drawings that are of the reference install."""
+    if _on_azure():
+        return ""
+    return ('<p class="sub">These drawings are of the reference install, which '
+            'runs on Azure with Entra sign-in. This one differs in two places: '
+            'sign-in is a password checked by Caddy, and the readings and the '
+            'credentials are in volumes on this server, the credentials '
+            'encrypted. Everything else is the same.</p>')
 
 # The project's own home. One constant, because it appears in several places
 # here and in the footer, and a repository that has moved should move once.
@@ -416,8 +442,12 @@ def _arch_simple(idp=""):
       "Raspberry Pi running AqualinkD and the poolhound agent. The Pi opens both "
       'connections to the web server, pushing a sample out every fifteen minutes '
       'and holding one open for commands to come back down it; nothing outside '
-      'the house opens a connection toward the pool. The server runs Caddy, an '
-      "Entra ID sign-in, the poolhound container and Azure storage. A browser "
+      'the house opens a connection toward the pool. The server runs Caddy, '
+      + ("an Entra ID sign-in, the poolhound container and Azure storage. "
+         if _on_azure() else
+         "a password sign-in and the poolhound container, with its data in "
+         "volumes on the server. ") +
+      "A browser "
       "out on the public internet reaches the server, and the server pulls "
       "WaterGuru and Leslie's once a "
       'day. There is a second route that does not involve the server at all: a '
@@ -555,12 +585,20 @@ def _arch_simple(idp=""):
     a('<path class="a-rule" d="M732 250 H968"/>')
     a('<g class="a-ic">' + _logo("caddy", 732, 264, 17) + '</g>')
     a('<text class="a-s" x="756" y="277">Caddy — TLS, and who may do what</text>')
-    a(_logo("entra", 732, 294, 17))
-    a('<text class="a-s" x="756" y="307">Entra ID — sign-in for the private half</text>')
+    if _on_azure():
+        a(_logo("entra", 732, 294, 17))
+        a('<text class="a-s" x="756" y="307">Entra ID — sign-in for the private half</text>')
+    else:
+        a('<g class="a-ic">' + _logo("caddy", 732, 294, 17) + '</g>')
+        a('<text class="a-s" x="756" y="307">a password — sign-in for the private half</text>')
     a(_logo("docker", 732, 324, 17))
     a('<text class="a-s" x="756" y="337">poolhound — the site, API and queue</text>')
-    a(_logo("azure", 732, 354, 17))
-    a('<text class="a-s" x="756" y="367">Azure Files + Key Vault — data, secrets</text>')
+    if _on_azure():
+        a(_logo("azure", 732, 354, 17))
+        a('<text class="a-s" x="756" y="367">Azure Files + Key Vault — data, secrets</text>')
+    else:
+        a(_logo("docker", 732, 354, 17))
+        a('<text class="a-s" x="756" y="367">volumes — data, encrypted secrets</text>')
     a('<path class="a-rule" d="M732 384 H968"/>')
     a('<text class="a-s" x="732" y="404">public · private · agent — which one a</text>')
     a('<text class="a-s" x="732" y="420">request is, is decided at the proxy</text>')
@@ -1258,20 +1296,20 @@ def help_panel(public=False):
       "stale.</p>")
     a(_table(None, ("The problem", "Where it is answered", "What it does"),
         [("<b>Reaching the controller from anywhere</b>",
-          _tablink("control", "Pool control", public),
+          _tablink("control", "Control", public),
           "The panel's own software has no password of its own, so it can never be "
           "exposed to the internet. A small agent in the house connects OUTWARD to "
           "this site and waits, which means nothing on the internet can open a "
           "connection toward the pool. Covered in detail below."),
          ("<b>Dosing from this pool's own response</b>",
-          _tablink("home", "Home", public) + " and " + _tablink("chemistry", "Pool chemistry", public),
+          _tablink("home", "Home", public) + " and " + _tablink("chemistry", "Chemistry", public),
           "A chart tells you a number; this works out what to do about it, for this "
           "pool's actual volume, against the targets a salt pool wants rather than a "
           "generic band. Log what you pour on " + _tablink("chemicals", "Chemicals", public) +
           " and the page compares what was predicted with "
           "what the water then did."),
          ("<b>Knowing how much water there is</b>",
-          _tablink("volume", "Pool Volume Calculator", public),
+          _tablink("volume", "Volume", public),
           "Every dose figure multiplies through the volume, so a guess there is a "
           "wrong answer everywhere. Trace a photograph or pick a stock design and it "
           "measures the real shape, with an uncertainty band. Open to anybody \u2014 "
@@ -1328,8 +1366,12 @@ def help_panel(public=False):
           "running right now, what the pool did, <i>Power and runtime</i> — "
           "pump hours and what they cost — and how close the model is to "
           "having enough doses to fit this pool's own response.",
-          "Nothing. Home only reads."),
-         "volume": (_tablink("volume", "Pool Volume Calculator", public),
+          "One thing: under <b>Equipment health</b>, press <b>Mark it done</b> "
+          "when the filter or the salt cell is cleaned, the plumbing changes, or "
+          "the pod's batteries are replaced. A cleaning restarts the comparison "
+          "the filter and salt-cell alerts are judged against, so mark it the "
+          "same day. Everything else on Home only reads."),
+         "volume": (_tablink("volume", "Volume", public),
           "<b>How much water there actually is.</b> Every dose figure multiplies "
           "through the volume, so a guess there is a wrong answer everywhere. "
           "Trace the outline on a photograph or pick a stock shape; it slices "
@@ -1343,21 +1385,24 @@ def help_panel(public=False):
           + _c("pool_shape.json") + " and is the only thing in the export that "
           "was made by hand rather than collected. An anonymous visitor gets the "
           "arithmetic and nothing is stored."),
-         "chemistry": (_tablink("chemistry", "Pool chemistry", public),
+         "chemistry": (_tablink("chemistry", "Chemistry", public),
           "<b>What to pour, and why.</b> What the last doses actually did, what "
           "the salt cell does to pH and where the rise stops, where the common "
           "advice conflicts, the interaction map, and a dose reference worked "
           "for this pool's volume against the targets a salt pool wants rather "
           "than a generic band.",
           "Nothing. The dose arithmetic is read from one catalogue and displayed."),
-         "control": (_tablink("control", "Pool control", public),
-          "<b>Switch something, from wherever you are.</b> Two halves: "
-          "<i>Circuits</i>, which are on or off, and <i>Setpoints</i>, which "
-          "carry a number — pool heater, spa heater, freeze protection and "
-          "salt cell output, each with the panel's range, a cooldown and the "
-          "panel's own readback. Both are enumerated in full further down this "
-          "page. There is an everything-off, and a log of what has been "
-          "switched and by whom.",
+         "control": (_tablink("control", "Control", public),
+          "<b>Switch something, from wherever you are.</b> <i>Circuits</i>, "
+          "which are on or off, and <i>Setpoints</i>, which carry a number — "
+          + ", ".join(html.escape(v["label"].lower()) for v in C.SETPOINTS.values())
+          + " — each with the panel's range, a cooldown and the panel's own "
+          "readback. Both are enumerated in full further down this page. Below "
+          "them: <i>Scenes</i> (several controls in one tap), <i>Scheduled</i> "
+          "(a command at a time, run by the Pi), <i>Programmed on the panel</i> "
+          "(the panel's own programs, and AqualinkD's schedules), and "
+          "<i>Switch off later</i>. There is an everything-off, and a log of "
+          "what has been switched and by whom.",
           "Commands. Every one is recorded with the identity that sent it."),
          "chemicals": (_tablink("chemicals", "Chemicals", public),
           "<b>Record what you poured, so the next answer can be better than a "
@@ -1478,8 +1523,8 @@ def help_panel(public=False):
       "which is what makes it worth telling you about, and it runs until the air "
       "warms up so it can add hours the schedule did not ask for. If it fires in "
       "daylight in summer, the sensor or the setpoint is wrong. Its setpoint is "
-      "on " + _tablink("control", "Pool control", public) +
-      " and the notification can be switched off on " +
+      "on the " + _tablink("control", "Control", public) +
+      " tab and the notification can be switched off on " +
       _tablink("settings", "Settings", public) + ".</p>")
 
     a("<h3>When the equipment is doing something it should not</h3>")
@@ -1489,9 +1534,12 @@ def help_panel(public=False):
       "firing and the water not warming, the spa above 104 °F, freezing air "
       "with the pump stopped, a sudden change in what the pump draws at its "
       "speed, the pump not running for a day, and a heater or the spa left "
-      "on far past any soak. The serious ones notify once when they start "
-      "and once when they end; the rest — a light left on, a sensor stuck "
-      "at one value — are listed on Home and notify only if asked. Every "
+      "on far past any soak, and anything at all — a scene, a light, the "
+      "sheer — still running after the hours set on Settings (8 unless "
+      "changed). The serious ones notify once when they start "
+      "and once when they end; the rest — a sensor stuck "
+      "at one value, a run longer than usual — are listed on Home and notify "
+      "only if asked. Every "
       "threshold is set under <code>[anomaly]</code> in the configuration "
       "file, and samples arrive every fifteen minutes, so anything shorter "
       "is not seen.</p>")
@@ -1565,14 +1613,23 @@ def help_panel(public=False):
     # drawing, and a reader who does not yet know which box is which reads them
     # as a list of unrelated components.
     a('<section id="help-architecture"><h2>The parts, and how they connect</h2>')
-    a('<p class="sub">The pool, the server, and Azure</p>')
-    a('<p>The system runs in three places, and most of what is confusing about '
-      'it stops being confusing once you know which is which. At the <b>pool</b> '
-      'are the panel and a Raspberry Pi. On the <b>server</b> are the proxy that '
-      'decides who may do what and the application that renders this page. In '
-      '<b>Azure</b> are the readings and the passwords — deliberately not on the '
-      'server. Everything else in the drawing is somebody else\'s service being '
-      'read once a day.</p>')
+    if _on_azure():
+        a('<p class="sub">The pool, the server, and Azure</p>')
+        a('<p>The system runs in three places, and most of what is confusing about '
+          'it stops being confusing once you know which is which. At the <b>pool</b> '
+          'are the panel and a Raspberry Pi. On the <b>server</b> are the proxy that '
+          'decides who may do what and the application that renders this page. In '
+          '<b>Azure</b> are the readings and the passwords — deliberately not on the '
+          'server. Everything else in the drawing is somebody else\'s service being '
+          'read once a day.</p>')
+    else:
+        a('<p class="sub">The pool and the server</p>')
+        a('<p>The system runs in two places, and most of what is confusing about '
+          'it stops being confusing once you know which is which. At the <b>pool</b> '
+          'are the panel and a Raspberry Pi. On the <b>server</b> are the proxy that '
+          'decides who may do what, the application that renders this page, and the '
+          'readings and the encrypted credentials. Everything else in the drawing is '
+          'somebody else\'s service being read once a day.</p>')
     a(_arch_simple())
     a('<p>The pair of arrows in the middle is the design, and the rest follows '
       'from it. <b>Nothing outside the house ever opens a connection toward the '
@@ -1590,8 +1647,10 @@ def help_panel(public=False):
       'things that deliberately do not live on the server. Everything in it is '
       'also written out below, one section per box.</p>')
     a(_arch_detail())
+    a(_reference_note())
     a(_table(
-        "What each piece is for. The last three are not on the server, which is "
+        "What each piece is for, in the reference install. There the last "
+        "three are not on the server, which is "
         "what makes the server disposable: it can be rebuilt from the repository "
         "and nothing is lost.",
         ("Piece", "Where it runs", "What it does"),
@@ -1624,9 +1683,10 @@ def help_panel(public=False):
           "secret is what makes an identity provable rather than inferred from which "
           "network the request arrived on."),
          ("<b>oauth2-proxy</b>", "the server",
-          "The sign-in gate, backed by Entra ID. It stands in front of the private "
-          "half and deliberately not in front of the agent's path, for the reason in "
-          "the second table."),
+          "The sign-in gate of the reference install, backed by Entra ID. An "
+          "install made with deploy/install.sh has Caddy check a password instead. "
+          "Either stands in front of the private half and deliberately not in "
+          "front of the agent's path, for the reason in the second table."),
          ("<b>poolhound</b>", "the server, in a container",
           "This application. It renders both builds of the site, serves them, and "
           "holds the queue a command waits in until the agent collects it."),
@@ -1665,15 +1725,15 @@ def help_panel(public=False):
         [("<b>Public</b>", "anyone",
           "The stats, the chemistry reference and the volume calculator. No sign-in, "
           "on purpose: a reference nobody can open explains this pool to nobody."),
-         ("<b>Private</b>", "you, via Entra ID",
+         ("<b>Private</b>", "you, once signed in",
           "The controls, the dose log and the settings — and the build of this page "
           "that contains them, which is a <i>different file</i> rather than the same "
           "file with tabs hidden."),
          ("<b>Agent</b>", "the Pi",
           _c("/api/agent/*") + ", on a bearer token checked by the application "
-          "itself. It has to bypass the sign-in gate entirely, because oauth2-proxy "
-          "answers a machine with an HTML sign-in page — which the agent cannot "
-          "satisfy and would retry for ever.")]))
+          "itself. It has to bypass the sign-in gate entirely, because a sign-in "
+          "gate answers a machine with a sign-in page or a password challenge, "
+          "which the agent cannot satisfy and would retry for ever.")]))
     a('<p>What stops a command being something the panel should not be asked to do '
       'is a separate question, and it is at the end of this tab: '
       '<a class="jump" href="#help-agent">How this page reaches the pool</a>.</p>')
@@ -1690,7 +1750,7 @@ def help_panel(public=False):
       'rather than in a file on a laptop because it is read at the panel, with the '
       'breaker off and often with no working internet.</p>')
     a('<section id="help-controller"><h2>The pool controller</h2>')
-    a('<p class="sub">Jandy Aqualink, PDA-6 Combo</p>')
+    a('<p class="sub">This pool\'s: a Jandy Aqualink, PDA-6 Combo</p>')
     a('<p>AqualinkD talks to the Jandy panel over an RS485 pair at 9600 baud '
       'through a USB adapter on the Pi. It reads temperatures, pump RPM and '
       'watts and the salt cell, it can switch the auxiliary circuits, and it '
@@ -1770,8 +1830,8 @@ def help_panel(public=False):
     # the second copy, and the gate that holds the Dockerfile and the compose
     # file to that constant found it.
     a('<p>AqualinkD runs with ' + _c("sync_panel_time = yes") + ', so it <b>writes '
-      'the Pi\'s local time into the panel</b>. The Pi shipped set to Europe/London '
-      'and was eight hours ahead for its first month, which the panel simply '
+      'the Pi\'s local time into the panel</b>. This pool\'s Pi shipped set to '
+      'Europe/London and was eight hours ahead for its first month, which the panel simply '
       'believed — every schedule ran at the wrong time and nothing reported an '
       'error. Both now read ' + html.escape(config.DEPLOY_TZ) + ', which is also '
       'the zone the server\'s container is pinned to \u2014 two of this product\'s '
@@ -1793,13 +1853,13 @@ def help_panel(public=False):
       'AqualinkD or this site are down, which is what they are for. AqualinkD’s '
       '<b>schedules</b> are cron entries on the Pi that press a button through '
       'AqualinkD; easier to edit, and they stop with the Pi. Both are shown, side '
-      'by side, on ' + _tablink("control", "Pool control", public) + '. There, '
+      'by side, on the ' + _tablink("control", "Control", public) + ' tab. There, '
       'a panel program\u2019s on and off times can be changed too; adding or '
       'deleting a program, its days, and AqualinkD\u2019s schedules are '
       'changed at the panel or in AqualinkD.</p>')
     a('<p><b>Use the panel\u2019s programs first.</b> The two kinds do not '
       'know about each other, so equipment scheduled in both is switched on two '
-      'timetables and one undoes the other; Pool control says so when it sees '
+      'timetables and one undoes the other; the Control tab says so when it sees '
       'it. Put the regular hours \u2014 the pump, the heaters \u2014 in the '
       'panel, where they survive everything, and keep AqualinkD\u2019s '
       'schedules for what the panel cannot do.</p>')
@@ -1909,7 +1969,7 @@ def help_panel(public=False):
         "Optional. A machine that is always on and can be reached from wherever "
         "you are. This install rents one; a box on a shelf does the same job.",
         ("Option", "What it costs you", "What it buys"),
-        [("<b>A small cloud VM</b> \u2014 this install uses Azure",
+        [("<b>A small cloud VM</b> \u2014 the reference install uses Azure",
           "A few dollars a month, and the pool's data lives on somebody else's "
           "disk.",
           "The pool answers from anywhere, behind a real sign-in, with a "
@@ -1917,7 +1977,9 @@ def help_panel(public=False):
          ("<b>A machine on your own network</b> \u2014 a NAS, a mini PC, a second Pi",
           "Nothing recurring. You own the backups and the uptime.",
           "Everything except access from outside the house. The Pi still "
-          "pushes to it; it is the same software."),
+          "pushes to it; it is the same software. deploy/install.sh does not set "
+          "this up as it stands: its certificate comes from Let's Encrypt, which "
+          "must reach the server on ports 80 and 443 from the internet."),
          ]))
 
     a("<h3>To measure the water</h3>")
@@ -2078,7 +2140,14 @@ def help_panel(public=False):
       " was tried; the panel refused to answer and AqualinkD disabled it by "
       "itself.</p><p>Pump telemetry comes from the " + _c("read_RS485_*") +
       " sniffing instead, which is not bound by the PDA limitation. Do not re-run "
-      "the extended-ID experiment.</p>"))
+      "the extended-ID experiment.</p><p>The same limit is why the pump's "
+      "speed is <b>shown, not set</b>. AqualinkD's RPM route, " +
+      _c("PUT /api/Filter_Pump/RPM/set") + ", answers 200 and then logs " +
+      _c("Can only change pump RPM with an extended device id") + " and does "
+      "nothing — measured on 2026-11-11, with the pump running at 2500 and a "
+      "request for 2400 that the panel never reported. So the speed card keeps "
+      "the reading and has no Set, schedules and scenes do not offer it, and " +
+      _c("commands.validate()") + " refuses it on both the server and the Pi.</p>"))
     a(_danger("Schedules need a file nobody creates",
       "<p>The scheduler writes its jobs into " + _c("/etc/cron.d/aqualinkd") + " and "
       "will not create that file. Without it every schedule save is dropped with " +
@@ -2154,7 +2223,6 @@ def help_panel(public=False):
     # generated from the same catalogue the browser, this server and the agent
     # all validate against, and a control added to commands.py turns up here
     # without anybody having to remember this page exists.
-    _UNIT = {"SWG/Percent": "%"}
     _degF = "\u00b0F"
     a("<h3>Everything this site can ask the panel to do</h3>")
     a(_table(
@@ -2174,8 +2242,10 @@ def help_panel(public=False):
         "declared 55\u201365 here while every sample reported 34.",
         ("Setpoint", "In the catalogue", "Range", "Cooldown", "Why the cooldown"),
         [(f"<b>{html.escape(v['label'])}</b>", _c(k),
-          f"{v['min']}\u2013{v['max']}" + _UNIT.get(k, _degF),
-          _dur(v["cooldown_s"]), html.escape(v.get("why") or ""))
+          f"{v['min']}\u2013{v['max']}" + v.get("unit", _degF),
+          _dur(v["cooldown_s"]),
+          ("<b>Shown, not set on this panel.</b> " + html.escape(v["read_only"]) + ". "
+           if v.get("read_only") else "") + html.escape(v.get("why") or ""))
          for k, v in C.SETPOINTS.items()]))
     # THE THIRD KIND, kept out of the tables above because it is not a
     # circuit: a change to one of the panel's own programs. The words come
@@ -2197,7 +2267,8 @@ def help_panel(public=False):
     a(_table("Where a command that should not happen gets stopped.",
         ("Layer", "Refuses"),
         [("The page", "Offers only buttons built from the shared catalogue, so an unsupported control cannot be drawn."),
-         ("This server", "Shape, device, range, age and a ceiling of 12 commands a minute."),
+         ("This server", "Shape, device, range, age and a ceiling of "
+          f"{C.RATE_LIMIT} commands a minute."),
          ("The agent", "All of the above again, plus per-device cooldowns and replay of a command it already ran.")]))
     # SCHEDULES ADD NO CONTROL, and the paragraph says so in as many words,
     # because the two tables above are the ones that claim completeness. Every
@@ -2216,11 +2287,19 @@ def help_panel(public=False):
       "last; offs before ons) and <b>stops at the first press refused</b>, so a "
       "heater is never started after its pump was refused. \u201cThen switch off "
       "after\u201d switches off what it turned on, except the filter pump, whose "
-      "hours belong to the panel\u2019s own program. A scene can be scheduled like "
-      "any command.</p>")
+      "hours belong to the panel\u2019s own program. <b>Stop</b> undoes a scene now: "
+      "the ordinary off for everything it switched on, heaters first and the pump "
+      "last, the pump included \u2014 but never the pump while a heater it asked to "
+      "stop is still on. Run and Stop are one button that follows the panel: "
+      "Stop while it reports everything the scene switches on as on, Run "
+      "otherwise, and both when the panel has not said. A scene can be "
+      "scheduled like any command.</p>")
     a("<h3>Later, and switched off again</h3>")
-    a("<p>A schedule is one of the commands above, pressed later by this server "
-      "rather than now by a person. It goes through the same three layers, the "
+    a("<p>A schedule is one of the commands above, pressed later by the Pi's "
+      "agent rather than now by a person. The agent keeps the schedules and "
+      "watches the clock itself, so a schedule runs with the internet down; "
+      "this server keeps a copy, in step, for the page. It goes through the "
+      "same three layers, the "
       "same cooldowns and the same audit, recorded as " + _c("schedule") + " or "
       + _c("auto-off") + " rather than as whoever set it up. It adds nothing to "
       "the two tables above — the tables are still the whole of what can be "
@@ -2228,7 +2307,10 @@ def help_panel(public=False):
       f"{_S.GRACE_S // 60} minutes of its time and is otherwise recorded as "
       "missed; something switched <b>off</b> that cannot be delivered is "
       "retried until the panel reports it off, and somebody is told. Times are "
-      "the pool's clock, " + html.escape(config.DEPLOY_TZ) + ".</p>")
+      "the pool's clock, " + html.escape(config.DEPLOY_TZ) + ". "
+      "<b>Switch off later</b> is the quick way to make a one-off off — the "
+      "filter pump, a heater or everything, in a chosen time from now; and "
+      "“everything off” can be scheduled at a time like any command.</p>")
     _offs = []
     for dev in list(C.SWITCHES) + list(C.SETPOINTS):
         offc = C.off_command(dev)
@@ -2253,9 +2335,10 @@ def help_panel(public=False):
     a("<p>If the agent is not connected the controls say so and do nothing. The "
       "pool carries on running its own schedule regardless — the panel's "
       "schedule lives in the panel, not here, so losing this site loses the "
-      "remote control and nothing else. Schedules made <i>here</i> live on this "
-      "server; one that falls due while the agent is away is recorded as missed, "
-      "or, if it was switching something off, retried.</p>")
+      "remote control and nothing else. Schedules made <i>here</i> run on the "
+      "Pi, so they keep running while this site is unreachable; one that falls "
+      "due while the agent itself is down is recorded as missed, or, if it was "
+      "switching something off, retried.</p>")
     a("</section>")
 
     # -- acknowledgements -----------------------------------------------------
@@ -2323,10 +2406,18 @@ def help_panel(public=False):
         [("What is each tab for? Is it safe? How is the panel wired, what does the "
           "adapter need, which AqualinkD settings matter?",
           "<b>Here.</b> Everything above."),
-         ("How do I install it &mdash; the Pi, the agent, the server, sign-in "
-          "without an identity provider, the optional lab accounts?",
-          _link(REPO + "#setting-it-up-component-by-component",
-                "README &rarr; Setting it up, component by component")),
+         ("How do I install it &mdash; the server, the Pi and its agent, "
+          "sign-in, the optional lab accounts?",
+          _link(REPO + "/blob/main/DEPLOY.md", "DEPLOY.md") + ": one command on "
+          "the server and one on the Pi. The reasons behind each step are in "
+          + _link(REPO + "#setting-it-up-component-by-component",
+                  "README &rarr; Setting it up, component by component") + "."),
+         ("The site or the internet is down. Can I still switch things?",
+          "Yes, from the house network. AqualinkD's own page on the Pi, at port "
+          "8000, drives the panel directly, and so does <i>poolhound local</i> "
+          "if your Pi serves it (an optional page; a copy is in "
+          + _c("deploy/poolhound-local.html") + "). Scenes and schedules keep "
+          "running either way, because the Pi runs them."),
          ("Why is this safer than a forwarded port or a VPN, in full?",
           _link(REPO + "#why-this-is-safer-than-exposing-it-or-using-a-vpn",
                 "README &rarr; Why this is safer")),

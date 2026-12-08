@@ -436,9 +436,9 @@ NOT-SHIPPABLE**.
 >
 > **No gate here fully reaches the browser. Static review will miss most of what a
 > user would hit.** Where
-> you can, run it — `bin/serve` then drive `http://127.0.0.1:8787/` in a browser — and
-> back every behavioural claim with having watched it. Check the live site too:
-> `https://poolhound.example.com/` is the public build, `/admin.html` the authenticated one.
+> you can, drive the deployed site in a browser — `https://poolhound.example.com/` is
+> the public build, `/admin.html` the authenticated one — and back every behavioural
+> claim with having watched it.
 >
 > **This is a RE-RUN — read §0.** The code has moved 34 commits since the last
 > review; previous findings are history, not a checklist. The surfaces listed in §1 as
@@ -511,9 +511,9 @@ Fan out by (persona × scope). Scopes that work for this product:
 - **per tab** — control, home, chemicals, ask, collection, settings, info, volume,
   chemistry, help
 - **app-wide** — P3, P6, P8, P10, P13, P14
-- **per machine** — the server, the Pi, a workstation (for P1, P9, P14)
+- **per machine** — the server and the Pi (for P1, P9, P14)
 
-**Drive it, do not only read it.** `bin/serve` and a browser. For anything touching the
+**Drive it, do not only read it.** The deployed site and a browser. For anything touching the
 pool, use a command that changes nothing physically — a circuit set to the state it is
 already in exercises the whole path and switches nothing.
 

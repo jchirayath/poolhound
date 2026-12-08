@@ -13,8 +13,7 @@ from poolhound import render, runlog
 # page. It used to be the one job whose outcome nothing recorded.
 with runlog.Run("render", by=runlog.started_by()) as _r:
     _built = []
-    for public in (True, False):
-        p, s = render.build(public=public)
+    for public, p, s in render.build_all():
         _built.append(f"{'public' if public else 'authenticated'} {s/1024:.0f} KB")
         print(f"  wrote {p}  ({s/1024:.1f} KB)  {'public' if public else 'authenticated'}")
     _r.detail = ", ".join(_built)

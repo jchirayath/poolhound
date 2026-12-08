@@ -55,7 +55,6 @@ builds: client-side hiding is not a boundary.
 # "who did this" need the same spelling.
 CONSOLE = "local"
 ANONYMOUS = "anonymous"
-NOT_A_PERSON = (CONSOLE, ANONYMOUS)
 
 # THE TWO ANSWERS THAT ARE A MACHINE ACTING ON A PERSON'S EARLIER DECISION.
 # schedule.py issues commands through the same path a button press takes, and
@@ -129,6 +128,7 @@ NEEDS = {
     "/api/credential":       "admin",
     "/api/credential/import": "admin",
     "/api/notify-test":      "admin",
+    "/api/notify-pause":     "admin",
     "/api/export":           "admin",
 }
 
@@ -170,7 +170,8 @@ ROLE_UI = {
     "/api/refresh":          ".refresh-wrap button",
     "/api/maintenance":      "#maint-form button, #maint-form input, #maint-form select",
     "/api/ask":              "#ask-form button, #ask-form input, #ask-form textarea",
-    "/api/schedule":         "#sched-form button, #sched-form input, #sched-form select",
+    "/api/schedule":         ("#sched-form button, #sched-form input, #sched-form select, "
+                              "#quick-off-card button, #quick-off-card select"),
     # The Cancel buttons are drawn by the page script from /api/schedules, so
     # there is nothing in the rendered markup for a selector to find -- and the
     # check that every selector here matches the page is right to refuse one
@@ -181,6 +182,7 @@ ROLE_UI = {
     "/api/scene/delete":     "",
     "/api/settings":         "#settings-form button, #settings-form input, #settings-form select",
     "/api/notify-test":      "#notify-form button, #notify-form input, #notify-form select",
+    "/api/notify-pause":     "#notify-pause button",
     "/api/credential":       ".cred button, .cred input, .cred select",
     "/api/credential/import": ".cred button, .cred input, .cred select",
     # Read routes. The page reads them to DRAW itself, so there is no control to

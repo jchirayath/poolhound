@@ -3,9 +3,9 @@
 
 WHY THIS WATCHES THE DATA, NOT THE JOBS
   "Did the job run?" is the wrong question. It has three different failure modes
-  and only one of them is visible to launchd:
+  and only one of them is visible to the scheduler:
 
-    the job never fired            — the Mac was off, or the job was unloaded
+    the job never fired            — the server was down, or cron was not running
     the job fired and failed       — the Pi unreachable, credentials expired,
                                      the vendor changed their API
     the job fired and succeeded    — but the pod itself stopped measuring, so
@@ -13,17 +13,17 @@ WHY THIS WATCHES THE DATA, NOT THE JOBS
 
   Only the second shows up as a non-zero exit code. All three produce exactly
   one symptom, which is that the newest row is older than it should be — so that
-  is what is checked. The job's exit code is read too, but as corroboration for
-  the message rather than as the trigger.
+  is what is checked.
 
-THE SLEEPING-MAC PROBLEM
-  This machine sleeps. When it does, the sampler stops as surely as if the Pi
-  had died, and a watchdog that only compared timestamps would announce a fault
-  every morning. That is worse than no watchdog: an alarm that is usually wrong
-  gets dismissed without being read, including on the day it is right.
+AFTER THE SERVER WAS DOWN
+  When the server is down -- a reboot, a deploy, a stopped container -- the
+  collectors stop as surely as if the Pi had died, and a watchdog that only
+  compared timestamps would announce a fault the moment it came back. That is
+  worse than no watchdog: an alarm that is usually wrong gets dismissed without
+  being read, including on the day it is right.
 
   So the watchdog keeps its own heartbeat. If its previous run is also long ago,
-  the machine was not awake, and the collectors are given a grace period to
+  the server was not running, and the collectors are given a grace period to
   catch up before anything is said. The test is self-referential and needs no
   power-management API: whatever stopped the watchdog stopped the collectors
   too.
@@ -35,7 +35,7 @@ NOT SAYING IT TWICE
   is the message that closes the loop and stops someone chasing a fixed problem.
   A standing fault is repeated once a day, so it is not forgotten either.
 """
-import datetime as dt, json, os, re, shutil, subprocess, sys
+import datetime as dt, json, os, re, sys
 
 from . import config
 from . import locking
@@ -94,7 +94,6 @@ def chemistry_alarms(latest, lab, TG):
     fc = num(latest.get("free_cl"))
     ph = num(latest.get("ph"))
     salt = (lab.get("salt") or {}).get("value")
-    status = (latest.get("status") or "").upper()
 
     if fc is not None:
         floor = TG["free_cl"][0]
@@ -135,15 +134,142 @@ def chemistry_alarms(latest, lab, TG):
                     "stop entirely rather than run dry, so this usually turns into a "
                     "chlorine problem within a couple of days."))
 
-    if status == "RED":
-        out.append(("status", "serious", "WaterGuru is reporting RED",
-                    "The vendor's own assessment of this reading is its most severe. "
-                    + (latest.get("alerts") or "")))
+    # WATERGURU'S RED IS NOT AN ALARM HERE. It is the vendor's roll-up of the
+    # pod AND its last lab test, and in practice it was the lab half: it sat at
+    # RED for weeks over alkalinity and calcium from a test sixteen days old,
+    # which a newer Leslie's test contradicted, and mailed SERIOUS every day
+    # above free chlorine and pH that were both fine. The measures it is made
+    # of are judged above on their own thresholds; the status itself is
+    # reported, dated and attributed, in the daily lab email instead.
     return out
 
+# What the chemistry email shows, in the dashboard's order. The pod reads free
+# chlorine and pH daily; the rest is lab work that arrives whenever a sample
+# was last analysed, so those rows carry their date.
+FACTS = (("free_cl", " ppm", "pod"), ("ph", "", "pod"),
+         ("ta", " ppm", "lab"), ("ch", " ppm", "lab"), ("cya", " ppm", "lab"),
+         ("salt", " ppm", "lab"), ("saturation_index", "", "lab"))
+
+# A lab value older than this is shown with its age, because it is no longer a
+# description of the water. Alkalinity can move 20 ppm in a week on one dose of
+# acid (render.best_lab), and WaterGuru's RED sat for weeks on a test this old.
+LAB_STALE = dt.timedelta(days=14)
+
+def _n(v):
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+def chemistry_facts(latest, lab, TG, src=None, now=None):
+    """chemistry_measures as (label, sentence) rows, the plain-text form."""
+    measures, off = chemistry_measures(latest, lab, TG, src=src, now=now)
+    return [(m.name, m.line) for m in measures], off
+
+def chemistry_measures(latest, lab, TG, src=None, now=None):
+    """Every reading, its target and its verdict -- not only the ones in alarm.
+
+    The email used to carry free chlorine, pH and the pod status. A RED from
+    WaterGuru is usually about the lab measures, so the message said SERIOUS
+    above three numbers that were all fine, and the ones that were not were
+    nowhere in it. Each row now leads with its verdict so the bad one is found
+    at a glance, and states the band it was judged against.
+
+    `src` keeps only "pod" or "lab" rows, which is how the two daily emails
+    split them. With `now`, a lab value older than LAB_STALE says how old.
+
+    Returns (measures, off): mail.Measure rows, and the names of the
+    measures outside their band.
+    """
+    from . import mail
+    from .render import verdict, MEASURE_NAMES
+    from .chemicals import LSI_BALANCED
+    bands = dict(TG, saturation_index=(LSI_BALANCED[0], 0.0, LSI_BALANCED[1]))
+    facts, off = [], []
+    for key, unit, kind in FACTS:
+        if src and kind != src:
+            continue
+        note = ""
+        if kind == "pod":
+            v = num(latest.get(key))
+        else:
+            e = lab.get(key) or {}
+            v = e.get("value")
+            t = when(e.get("measured"))
+            if t:
+                note = f"{e.get('source') or 'lab'}, {t:%-d %b}"
+                if now and now - t > LAB_STALE:
+                    note += f", {(now - t).days} days old"
+        if v is None:
+            continue
+        band = bands.get(key)
+        state, _ = verdict(v, band, key)
+        if state in ("low", "high"):
+            off.append(f"{MEASURE_NAMES[key]} ({state})")
+        facts.append(mail.Measure(MEASURE_NAMES[key], v, unit, state,
+                                  (band[0], band[2]) if band else None, note))
+    return facts, off
+
+def water_status(latest, TG, now):
+    """The daily pod email: free chlorine and pH, judged against their bands.
+
+    Only the two numbers the pod measured today. WaterGuru's own status is
+    left out on purpose -- it folds in the lab test, which is the other email's
+    subject, and putting it here is what made a fine reading arrive as RED.
+    """
+    from . import mail
+    measures, off = chemistry_measures(latest, {}, TG, src="pod")
+    facts = []
+    t = when(latest.get("measured"))
+    if t:
+        facts.append(("Measured", f"{t:%-d %b %H:%M}"))
+    temp = num(latest.get("water_temp"))
+    if temp is not None:
+        facts.append(("Water", f"{temp:.0f}°F"))
+    fc, ph = latest.get("free_cl", "?"), latest.get("ph", "?")
+    return mail.Alert(
+        subject=f"Today's water: free chlorine {fc} ppm, pH {ph}",
+        detail=("Outside its range: " + ", ".join(off) + "." if off
+                else "Both within range."),
+        measures=measures, facts=facts, severity="serious" if off else "info")
+
+def lab_status(latest, lab, wg_lab, TG, now):
+    """The daily lab email: every lab measure, its band, its source and its date.
+
+    The newest value per measure, whichever lab measured it (render.best_lab).
+    WaterGuru's status closes the list, attributed to the test it is built
+    on -- because that test may be older than one from the other lab, and the
+    RED this replaced never said so.
+    """
+    from . import mail
+    measures, off = chemistry_measures(latest, lab, TG, src="lab", now=now)
+    facts = []
+    paras = ["Outside its range: " + ", ".join(off) + "." if off
+             else "Every lab measure is within range."]
+    status = (latest.get("status") or "").strip()
+    if status:
+        reasons = (latest.get("alerts") or "").strip()
+        facts.append(("WaterGuru status",
+                      status + (f" · {reasons}" if reasons else "")))
+        wg_t = when((wg_lab or {}).get("measured"))
+        from .render import MEASURE_NAMES
+        # The measures where the row above is another lab's newer number, with
+        # what WaterGuru's own test said -- which is what its status judged.
+        over = [(k, e) for k, e in lab.items()
+                if wg_t and any(k == f[0] for f in FACTS)
+                and (when(e.get("measured")) or wg_t) > wg_t]
+        theirs = [f"{MEASURE_NAMES[k].lower()} {_n(num(wg_lab.get(k)))}"
+                  for k, _ in over if num(wg_lab.get(k)) is not None]
+        if wg_t:
+            paras.append(
+                f"WaterGuru's status is built on its own lab test of {wg_t:%-d %b}"
+                + (f" ({', '.join(theirs)})" if theirs else "")
+                + (f"; the rows above use the newer "
+                   f"{', '.join(sorted({e.get('source') for _, e in over}))} "
+                   f"result." if over else "."))
+    return mail.Alert(subject="Lab results: " + (", ".join(off) + " out of range"
+                                                 if off else "all within range"),
+                      detail="\n\n".join(paras), measures=measures,
+                      facts=facts, severity="serious" if off else "info")
+
 LABELS = {"sample": "Pool controller (Pi)", "waterguru": "WaterGuru"}
-JOBS   = {"sample": "net.aspl.poolhound-sample",
-          "waterguru": "net.aspl.poolhound-waterguru"}
 
 # If our own previous run is older than this, the machine was asleep or off.
 HEARTBEAT_GAP = dt.timedelta(minutes=45)
@@ -215,31 +341,7 @@ def save_state(cfg, st):
     """
     locking.replace_atomically(state_path(cfg), lambda f: json.dump(st, f, indent=1))
 
-def last_exit(job):
-    """The launchd exit code, for the message only. A collector that cannot
-    reach the Pi exits 1, and saying so turns 'no data' into 'no data, and the
-    sampler is reporting an error', which points at a different fix.
-
-    macOS only, and that is now stated rather than discovered. On the server this runs
-    inside python:3.12-slim where there is no launchctl and the job names are
-    launchd labels for a machine that stopped being the system on 2026-09-12 --
-    so the subprocess raised FileNotFoundError, the except swallowed it, and the
-    answer was always None. Returning None is still right there; spending a
-    process launch per check to arrive at it is not.
-    """
-    if not shutil.which("launchctl"):
-        return None
-    try:
-        r = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{job}"],
-                           capture_output=True, text=True, timeout=10)
-        for line in r.stdout.splitlines():
-            if "last exit code" in line:
-                return line.split("=")[-1].strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
-
-# Severity ordering, so email can be held to a higher bar than the desktop.
+# Severity ordering, so email can be held to a bar of its own.
 SEVERITY = {"info": 0, "serious": 1, "critical": 2}
 
 def recipients(cfg):
@@ -300,8 +402,7 @@ def resolved_sender(cfg):
 def send_email(cfg, alert, urgent=None):
     """One message, over STARTTLS.
 
-    A desktop banner is glanced at while standing next to the pool; an email is
-    read on a phone somewhere else, so it carries the numbers and the reasoning
+    An email is read on a phone somewhere away from the pool, so it carries the numbers and the reasoning
     rather than a headline, and it has to survive being read in whatever client
     happens to open it. That last clause is why it is multipart rather than the
     HTML some of this used to be assembled into: `mail.text()` is a first-class
@@ -365,9 +466,17 @@ def send_email(cfg, alert, urgent=None):
     # be worse than sending over a link that never leaves the house. Anything
     # reaching the internet must keep it on.
     use_tls = n.get("smtp_tls", True)
+    # Port 465 (or smtp_tls = "ssl") is TLS from the first byte.
+    implicit = port == 465 or str(use_tls).lower() == "ssl"
     try:
-        with smtplib.SMTP(host, port, timeout=30) as s:
-            if use_tls:
+        if implicit:
+            conn = smtplib.SMTP_SSL(host, port, timeout=30,
+                                    context=ssl.create_default_context())
+        else:
+            conn = smtplib.SMTP(host, port, timeout=30)
+        with conn as s:
+            encrypted = implicit
+            if use_tls and not implicit:
                 # An in-stack relay on a private bridge may not advertise
                 # STARTTLS at all. Refusing to send in that case would be worse
                 # than sending over a link that never leaves the host, so this
@@ -377,7 +486,20 @@ def send_email(cfg, alert, urgent=None):
                 if s.has_extn("starttls"):
                     s.starttls(context=ssl.create_default_context())
                     s.ehlo()
+                    encrypted = True
             if creds[0] and creds[1]:
+                # THE DOWNGRADE ABOVE MUST NOT REACH THE PASSWORD. Anybody on
+                # the path can strip STARTTLS from the EHLO reply, and login()
+                # then sent the credential in clear base64. Without TLS the
+                # login is refused unless it is explicitly allowed AND the
+                # relay is local -- loopback, a private address, or a bare
+                # container name such as this deployment's "postfix".
+                if not encrypted and not plaintext_auth_allowed(host, n):
+                    return False, (
+                        f"refusing to send the SMTP password to {host} without "
+                        f"TLS: it did not offer STARTTLS. Fix the relay, or -- for "
+                        f"a relay on this host or its private network only -- set "
+                        f"smtp_plaintext_auth = true under [notify].")
                 s.login(creds[0], creds[1])
             s.send_message(msg)
         return True, None
@@ -386,17 +508,40 @@ def send_email(cfg, alert, urgent=None):
         # usually the actionable part ("application-specific password required").
         return False, f"{type(e).__name__}: {e}"
 
+def plaintext_auth_allowed(host, notify_cfg):
+    """May the SMTP password cross an unencrypted link to `host`?
+
+    Only when `smtp_plaintext_auth = true` is set AND the host cannot be on
+    the internet: a loopback or private address, "localhost", or a bare name
+    with no dot -- which on a docker network is a sibling container, the way
+    this deployment's relay is "postfix". A setting alone is not enough,
+    because the setting would then be one typo away from mailing a Gmail app
+    password in clear.
+    """
+    import ipaddress
+    if notify_cfg.get("smtp_plaintext_auth") is not True:
+        return False
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        pass
+    return h == "localhost" or "." not in h
+
+
 def site_url(cfg=None, anchor="#home"):
     """Where to send somebody who is reading this on a phone.
 
     Every alert used to carry http://127.0.0.1:8787 -- the loopback address of
-    the machine that SENT it. On a workstation that is merely useless in an
-    email; on the server it is a port inside a container that nothing outside can
-    reach, and the notification's one call to action was a dead link. site.host
+    the machine that SENT it: on the server, a port inside a container that
+    nothing outside can reach, and the notification's one call to action was a dead link. site.host
     exists for this and nothing used it.
 
-    Falls back to loopback only when no host is configured, which is the
-    workstation case where loopback is the right answer.
+    Falls back to loopback only when no host is configured, which is a first
+    install before site.host is set.
 
     AND IT POINTS AT THE BUILD THAT HAS THE TAB. Every alert links to the tab
     named in `anchor`, and all of them name private ones -- these mails go to
@@ -429,25 +574,36 @@ def notifications_disabled():
     return bool(os.environ.get("POOLHOUND_NO_NOTIFY"))
 
 
-def notify(title, message, subtitle="", url=None, urgent=False,
-           cfg=None, severity="info", facts=()):
-    """Raise a notification on every channel that is switched on.
+# What each `group` a notify() call names defaults to when config does not
+# say. They are the "What is worth telling you about" switches on Settings.
+GROUPS = {"collectors": True, "chemistry": True, "daily": True,
+          "anomalies": True, "schedules": True, "filter": True, "stock": False}
 
-    Desktop and email are not the same medium and should not carry the same
-    traffic. A banner is free to glance past; an email arrives on a phone and
-    competes with everything else there, so it defaults to a higher severity bar.
-    Both are driven from this one call so a new kind of alert cannot reach one
-    channel and quietly miss the other.
+def wants(cfg, group):
+    """Has the household asked to hear about this group? None asks nothing."""
+    if group is None:
+        return True
+    return bool(((cfg or {}).get("notify") or {}).get(group, GROUPS.get(group, True)))
+
+
+def notify(title, message, subtitle="", url=None, urgent=False,
+           cfg=None, severity="info", facts=(), group=None, through_pause=None,
+           measures=()):
+    """Send a notification by email, when email is switched on.
+
+    An email arrives on a phone and competes with everything else there, so it
+    is held to its own severity bar. Every kind of alert goes through this one
+    call, so none can find a way around the bar, the pause or the kill switch.
     """
     # A KILL SWITCH THAT NO CALLER CAN GET PAST.
     #
     # bin/selftest runs bin/watch for real — it has to, because the watchdog
     # once died with a TypeError on every run and nothing noticed, so the case
     # that matters is "did it complete". It ran it against a fixture config
-    # with no [notify] section, and `desktop` defaults to TRUE, so on a Mac
-    # every run of the test suite raised a real notification on a real desk
-    # about the chlorine and pH of a pool that does not exist. The suite was
-    # run twenty-five times in one afternoon.
+    # with no [notify] section, and a channel that defaulted on raised a real
+    # notification on every run of the test suite, about the chlorine and pH
+    # of a pool that does not exist. The suite was run twenty-five times in one
+    # afternoon.
     #
     # Checked HERE rather than in the test's fixture, because the fixture is a
     # thing each caller has to remember and this is a thing no caller can
@@ -456,22 +612,36 @@ def notify(title, message, subtitle="", url=None, urgent=False,
     if notifications_disabled():
         return False
 
+    # TRUE, NOT FALSE, for a group nobody wants and for an email the pause
+    # holds. Every caller reads False as "could not deliver" and retries it
+    # every run and exits 1 -- right for a broken relay, and wrong for a
+    # choice somebody made on Settings.
+    if not wants(cfg, group):
+        return True
+
     n = (cfg or {}).get("notify", {})
     ok = False
 
     if n.get("email", False):
         bar = SEVERITY.get(n.get("email_min_severity", "serious"), 1)
-        if SEVERITY.get(severity, 0) >= bar:
+        if through_pause is None:
+            through_pause = severity == "critical"
+        from . import mailpause
+        if SEVERITY.get(severity, 0) >= bar and not through_pause \
+                and mailpause.paused(cfg):
+            mailpause.hold(cfg, title, severity)
+            ok = True
+        elif SEVERITY.get(severity, 0) >= bar:
             # STRUCTURED, not joined here. The old join filtered on
             # `is not None` against values that are "" when absent, so it
             # removed nothing: an alert with no subtitle and no link opened
             # with two blank lines and carried a gap where the link was not.
-            # And it signed off with os.uname().nodename -- somebody's laptop
-            # on a workstation, a fresh random container id on the server.
+            # And it signed off with os.uname().nodename -- a fresh random
+            # container id on the server.
             from . import mail
-            # The subtitle is the one-line summary under the title on a desktop
-            # banner; in an email the equivalent slot is the first paragraph, so
-            # it leads the detail rather than being dropped. It must not restate
+            # The subtitle is the one-line summary under the title; in an
+            # email that slot is the first paragraph, so it leads the detail
+            # rather than being dropped. It must not restate
             # the severity -- the chip already carries that word, and the
             # chemistry alarm used to pass sev.capitalize() here, which in an
             # email renders "Critical" twice, once as a badge and once as a
@@ -482,57 +652,13 @@ def notify(title, message, subtitle="", url=None, urgent=False,
             detail = f"{lead}\n\n{message}" if lead else message
             sent_ok, err = send_email(cfg or {}, mail.Alert(
                 subject=title, headline=title, detail=detail,
-                facts=facts, url=url, severity=severity, urgent=urgent))
+                facts=facts, url=url, severity=severity, urgent=urgent,
+                measures=measures))
             ok = ok or sent_ok
             if err:
                 print(f"  email failed: {err}", file=sys.stderr)
 
-    if not n.get("desktop", True):
-        return ok
-    return _desktop(title, message, subtitle, url, urgent) or ok
-
-def _desktop(title, message, subtitle="", url=None, urgent=False):
-    """Send a desktop notification.
-
-    terminal-notifier is preferred only because its notifications can carry a
-    click target — landing on the dashboard is the first thing anyone will want
-    to do. osascript is the fallback and is always present on macOS.
-    """
-    if shutil.which("terminal-notifier"):
-        cmd = ["terminal-notifier", "-title", title, "-message", message,
-               "-group", "poolhound"]
-        if subtitle: cmd += ["-subtitle", subtitle]
-        if url: cmd += ["-open", url]
-        if urgent: cmd += ["-sound", "Basso"]
-        try:
-            # returncode is the point: terminal-notifier and osascript both exist
-            # and still fail — notifications denied for the terminal, no GUI
-            # session, a launchd context with no Aqua access. Returning True on
-            # "the binary was found" reported a banner nobody saw, and the caller
-            # then recorded a send and suppressed the alert for 24 hours.
-            r = subprocess.run(cmd, capture_output=True, timeout=15)
-            if r.returncode == 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if shutil.which("osascript"):
-        # Quotes are the only metacharacter that matters inside an AppleScript
-        # string literal, and these strings are ours — but escape anyway, since
-        # an alert text will eventually include a device name someone chose.
-        def q(s): return s.replace("\\", "\\\\").replace('"', '\\"')
-        script = f'display notification "{q(message)}" with title "{q(title)}"'
-        if subtitle:
-            script += f' subtitle "{q(subtitle)}"'
-        if urgent:
-            script += ' sound name "Basso"'
-        try:
-            r = subprocess.run(["osascript", "-e", script],
-                               capture_output=True, timeout=15)
-            if r.returncode == 0:
-                return True
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return False
+    return ok
 
 def _started_by():
     """cron, or a person at a terminal. The page's refresh control passes its
@@ -675,7 +801,7 @@ def _run(cfg, now, quiet, force):
     sit on branches the local data never takes; the fourth -- the one that stops
     a second alert about something already reported -- is on the path every real
     run walks, so the server raised NameError on every thirty-minute run while the
-    workstation's selftest passed.
+    selftest, over fixture data, passed.
 
     That is the SAME defect this function was extracted to fix, one layer along:
     the watchdog not running, and nothing saying so. It was caught within the
@@ -742,19 +868,12 @@ def _run(cfg, now, quiet, force):
                 except ValueError:
                     due = True
             if due:
-                code = last_exit(JOBS[key])
-                extra = ""
-                if code and code not in ("0",):
-                    extra = f" The job is also exiting with code {code}."
-                elif code == "0":
-                    extra = " The job itself is running without error, so the "\
-                            "source is answering but not with new data."
                 ok = notify(
                     title=f"{LABELS[key]} has stopped",
                     subtitle=h["text"].capitalize(),
-                    message=f"{h['fix']}{extra}",
+                    message=h["fix"],
                     url=site_url(cfg, "#home"), urgent=True,
-                    cfg=cfg, severity="serious")
+                    cfg=cfg, severity="serious", group="collectors")
                 # Only a send that actually happened counts. Recording it
                 # regardless meant a failed notification still suppressed the
                 # next 24 hours of alerts — the collector stays down and the
@@ -782,7 +901,7 @@ def _run(cfg, now, quiet, force):
                 ok = notify(title=f"{LABELS[key]} is reporting again",
                             message=f"Data is flowing.{dur}",
                             url=site_url(cfg, "#home"),
-                            cfg=cfg, severity="info")
+                            cfg=cfg, severity="info", group="collectors")
                 raised += 1
                 sent += 1 if ok else 0
                 undelivered += 0 if ok else 1
@@ -861,7 +980,7 @@ def _run(cfg, now, quiet, force):
     # person has to go and look. Keyed to the cleaning it is measured from, so
     # marking the filter cleaned is what re-arms it, and recorded only on a
     # send that happened, for the reason every branch above gives.
-    if notify_cfg.get("filter", True):
+    if wants(cfg, "filter"):
         from . import equipment as _eq
         try:
             f = _eq.filter_loading(
@@ -894,7 +1013,7 @@ def _run(cfg, now, quiet, force):
                 print(f"  {'NOTIFIED ' if ok else 'COULD NOT NOTIFY'} filter due a clean")
 
     # ---------------------------------------------------------- chemistry
-    if notify_cfg.get("chemistry", True):
+    if wants(cfg, "chemistry"):
         readings = rows("readings.csv")
         lab_rows, les_rows = rows("lab.csv"), rows("leslies.csv")
         latest = newest(readings)
@@ -904,72 +1023,111 @@ def _run(cfg, now, quiet, force):
                      (newest(les_rows)).get("sanitizer", ""))
         alarms = {a[0]: a for a in chemistry_alarms(latest, LAB, TG)}
         chem_state = st.setdefault("chemistry", {})
+        # Forgotten, not recovered: the RED alarm no longer exists, and
+        # "WaterGuru status is no longer in alarm" would be one more email
+        # about the thing this change stopped emailing about.
+        chem_state.pop("status", None)
 
+        # ONE MESSAGE PER RUN, NOT ONE PER ALARM. A RED reading with low salt
+        # was two emails about the same reading, each with its own headline
+        # and the same three numbers. Each alarm still keeps its own state, so
+        # what is due and what has recovered is decided exactly as before;
+        # only the delivery is shared.
+        due = []
         for key, (_, sev, title, why) in alarms.items():
             rec = chem_state.setdefault(key, {"active": False, "last_notified": None})
-            due = not rec["active"]
-            if rec["active"] and rec.get("last_notified") and not force:
+            # An active alarm with no last_notified is one whose send FAILED,
+            # and it is due. This read `due = not rec["active"]` and only
+            # reconsidered when last_notified was set, so an undelivered alarm
+            # was never offered again.
+            is_due = force or not rec["active"] or not rec.get("last_notified")
+            if not is_due:
                 try:
-                    due = (now - dt.datetime.fromisoformat(rec["last_notified"])) > REMIND_EVERY
+                    is_due = (now - dt.datetime.fromisoformat(rec["last_notified"])) > REMIND_EVERY
                 except ValueError:
-                    due = True
+                    is_due = True
             rec["active"] = True
-            if due:
-                # The reading itself travels with the alarm: an email is read
-                # away from the pool, where "pH is high" without the number is
-                # not something anyone can act on.
-                # The readings travel as DATA, not as a sentence. They were
-                # formatted into "Now: FC 0.4 ppm, pH 7.9, status RED." and
-                # glued onto the message, which reads acceptably in plain text
-                # and cannot be laid out as anything else -- so the HTML part
-                # would have had to re-parse a string this code had just built.
-                # NOT `now`: that is _run's clock, and shadowing it here made
-                # the next statement call .isoformat() on a list of tuples.
-                readings = [("Free chlorine", f"{latest.get('free_cl','?')} ppm"),
-                            ("pH", f"{latest.get('ph','?')}"),
-                            ("Pod status", f"{latest.get('status','?')}")]
-                ok = notify(title=title, subtitle=sev.capitalize(),
-                            message=why, facts=readings,
-                            url=site_url(cfg, "#home"),
-                            urgent=(sev == "critical"),
-                            cfg=cfg, severity=sev)
-                raised += 1
-                # ONLY A SEND THAT HAPPENED SUPPRESSES THE NEXT ONE. This set
-                # last_notified unconditionally, so a failed delivery silenced
-                # the alarm for REMIND_EVERY -- 24 hours -- and a pool sitting
-                # at 0.0 ppm free chlorine told nobody, twice an hour, while
-                # printing "all clear" and exiting 0. The collector branch
-                # above already had this exact fix and this one did not.
-                if ok:
-                    rec["last_notified"] = now.isoformat()
-                    sent += 1
-                else:
-                    undelivered += 1
-                if not quiet:
-                    print(f"  {'NOTIFIED ' if ok else 'COULD NOT NOTIFY'} "
-                          f"[{sev}] {title}"
-                          + ("" if ok else "  (no notifier available — will retry)"))
+            if is_due:
+                due.append(key)
             elif not quiet:
                 print(f"  {title} — still true, already notified")
+        # Back inside safe limits. Worth saying, for the same reason a
+        # collector recovery is: otherwise someone keeps chasing it.
+        recovered = [k for k, rec in chem_state.items()
+                     if k not in alarms and rec.get("active")]
 
-        for key, rec in list(chem_state.items()):
-            if key not in alarms and rec.get("active"):
-                # Back inside safe limits. Worth saying, for the same reason a
-                # collector recovery is: otherwise someone keeps chasing it.
-                ok = notify(title="Back within safe limits",
-                            message=f"{key.replace('_',' ')} is no longer in alarm.",
-                            url=site_url(cfg, "#home"),
-                            cfg=cfg, severity="info")
-                raised += 1
-                sent += 1 if ok else 0
-                undelivered += 0 if ok else 1
-                # Clearing `active` on an undelivered recovery would mean the
-                # next alarm reads as the first one, and nobody was ever told
-                # this one ended.
-                if ok:
-                    rec.update({"active": False, "last_notified": None})
-                if not quiet:
-                    print(f"  {'RECOVERED' if ok else 'COULD NOT SAY RECOVERED'} {key}")
+        if due or recovered:
+            from .render import MEASURE_NAMES
+            names = dict(MEASURE_NAMES, status="WaterGuru status")
+            # Every alarm still open goes in, not only the due ones: the
+            # message describes the reading, and an alarm told about this
+            # morning is still part of what is wrong with it.
+            ordered = sorted(alarms.values(), key=lambda a: -SEVERITY[a[1]])
+            # The reading travels with the alarm as DATA: every measure, its
+            # band and its verdict, so a RED that is about calcium does not
+            # arrive above three numbers that are all fine.
+            measures, off = chemistry_measures(latest, LAB, TG)
+            paras = []
+            if len(ordered) == 1:
+                paras.append(ordered[0][3])
+            else:
+                paras += [f"{t}. {w}" for _, _, t, w in ordered]
+            if off:
+                paras.append("Outside its range: " + ", ".join(off) + ".")
+            if recovered:
+                paras.append("No longer in alarm: "
+                             + ", ".join(names.get(k, k) for k in recovered) + ".")
+            if ordered:
+                sev = ordered[0][1]
+                title = ordered[0][2] + (f", and {len(ordered) - 1} more"
+                                         if len(ordered) > 1 else "")
+            else:
+                sev, title = "info", "Back within safe limits"
+            ok = notify(title=title, subtitle=sev.capitalize() if ordered else "",
+                        message="\n\n".join(paras), measures=measures,
+                        url=site_url(cfg, "#home"),
+                        urgent=(sev == "critical"), cfg=cfg, severity=sev)
+            raised += 1
+            # ONLY A SEND THAT HAPPENED SUPPRESSES THE NEXT ONE. This set
+            # last_notified unconditionally, so a failed delivery silenced
+            # the alarm for REMIND_EVERY -- 24 hours -- and a pool sitting
+            # at 0.0 ppm free chlorine told nobody, twice an hour, while
+            # printing "all clear" and exiting 0. And clearing `active` on an
+            # undelivered recovery would mean the next alarm reads as the
+            # first one, and nobody was ever told this one ended.
+            if ok:
+                sent += 1
+                for k in alarms:
+                    chem_state[k]["last_notified"] = now.isoformat()
+                for k in recovered:
+                    chem_state[k].update({"active": False, "last_notified": None})
+            else:
+                undelivered += 1
+            if not quiet:
+                print(f"  {'NOTIFIED ' if ok else 'COULD NOT NOTIFY'} [{sev}] {title}"
+                      + (f" (recovered: {', '.join(recovered)})" if recovered else "")
+                      + ("" if ok else "  (no notifier available — will retry)"))
+
+    # ---------------------------------------------------------- held summary
+    # BEFORE the daily status, so the first mail after a pause says what was
+    # held and the current state follows it rather than the other way round.
+    if cfg.get("notify", {}).get("email") and not notifications_disabled():
+        from . import mailpause
+        a = lambda alert: send_email(cfg, _with_url(alert, cfg))
+        held_n, ok, err = mailpause.flush(cfg, a, now)
+        if held_n:
+            raised += 1
+            sent += 1 if ok else 0
+            undelivered += 0 if ok else 1
+            if not quiet:
+                print(f"  {'SENT ' if ok else 'COULD NOT SEND'} summary of "
+                      f"{held_n} held alert(s)" + (f": {err}" if err else ""))
+
+    # ---------------------------------------------------------- daily status
+    r1, s1, u1 = _daily_status(cfg, now, st, quiet)
+    raised += r1
+    sent += s1
+    undelivered += u1
 
     # ---------------------------------------------------------- schedules
     r2, s2, u2 = _watch_schedule(cfg, now, st, quiet, force)
@@ -989,11 +1147,11 @@ def _run(cfg, now, quiet, force):
     # "info", so email holds it to its own bar -- the default "serious" bar
     # keeps it off the phone unless somebody lowered it on purpose.
     #
-    # OFF UNLESS ASKED FOR. On the server there is no desktop, so an info
-    # notice below the email bar reaches nobody, and an alert nobody could be
+    # OFF UNLESS ASKED FOR. An info notice below the email bar reaches
+    # nobody, and an alert nobody could be
     # sent is counted undelivered -- which turns this run red over a shopping
     # list. Somebody who sets notify.stock = true has said where it should go.
-    if notify_cfg.get("stock", False):
+    if wants(cfg, "stock"):
         from . import stock as _stock
         from .render import stock_now
         shelf_state = st.setdefault("stock", {})
@@ -1032,8 +1190,8 @@ def _run(cfg, now, quiet, force):
     # This was gated on `sent == 0`, and `sent` counts notifications that got
     # OUT — so a run that raised two alerts and failed to deliver either printed
     # "all clear" as its last line and exited 0. A first-run install is exactly
-    # that state: email is off in config.example.toml and desktop notification
-    # does not exist on the server, so the very first run of the watchdog on the
+    # that state: email is off in config.example.toml and email is the only
+    # channel, so the very first run of the watchdog on the
     # deployed host says everything is fine while telling nobody that both
     # collectors have never returned anything.
     #
@@ -1066,6 +1224,65 @@ def _run(cfg, now, quiet, force):
     tally["detail"] = (f"{raised} alert(s) raised, all delivered" if raised
                        else "all clear")
     return 0, tally
+
+def _with_url(alert, cfg):
+    alert.url = alert.url or site_url(cfg, "#home")
+    return alert
+
+
+def _daily_status(cfg, now, st, quiet):
+    """Two emails per WaterGuru reading: the water today, and the lab results.
+
+    Keyed to the reading's date, so a day's pair goes out once, on the first
+    run after the pod reports, and a day the pod does not report sends nothing
+    -- the collector alarm already says that. Recorded per email and only on a
+    send that happened, so a failed one is offered again next run.
+
+    EMAIL ONLY, AND PAST THE SEVERITY BAR. A status report asked for daily is
+    not an alert competing for attention: holding it to "serious" would send
+    it only on the days it was bad, which is the alarm this replaces.
+
+    Returns (raised, sent, undelivered).
+    """
+    n = cfg.get("notify", {})
+    if not (n.get("email") and wants(cfg, "daily")) or notifications_disabled():
+        return 0, 0, 0
+    # SKIPPED WHILE PAUSED, not held. A status report is about now: a week of
+    # "today's water" in the held summary is noise, and nothing is recorded as
+    # told, so the first run after the pause sends the current pair.
+    from . import mailpause
+    if mailpause.paused(cfg, now):
+        return 0, 0, 0
+    latest = newest(rows("readings.csv"))
+    t = when(latest.get("measured"))
+    if not t:
+        return 0, 0, 0
+    day = t.date().isoformat()
+    lab_rows, les_rows = rows("lab.csv"), rows("leslies.csv")
+    wg_lab = newest(lab_rows)
+    LAB = best_lab((wg_lab, "WaterGuru"), (newest(les_rows), "Leslie's"))
+    TG = targets(LAB, cfg.get("pool", {}).get("sanitiser"),
+                 newest(les_rows).get("sanitizer", ""))
+    told = st.setdefault("daily", {})
+    raised = sent = undelivered = 0
+    for key, build in (("water", lambda: water_status(latest, TG, now)),
+                       ("lab", lambda: lab_status(latest, LAB, wg_lab, TG, now))):
+        if told.get(key) == day:
+            continue
+        alert = build()
+        alert.url = site_url(cfg, "#home")
+        ok, err = send_email(cfg, alert)
+        raised += 1
+        if ok:
+            told[key] = day
+            sent += 1
+        else:
+            undelivered += 1
+        if not quiet:
+            print(f"  {'SENT ' if ok else 'COULD NOT SEND'} daily {key} status "
+                  f"for {day}" + (f": {err}" if err else ""))
+    return raised, sent, undelivered
+
 
 def _watch_schedule(cfg, now, st, quiet, force):
     """The scheduler, from OUTSIDE the process that runs it.
@@ -1103,7 +1320,7 @@ def _watch_schedule(cfg, now, st, quiet, force):
                                 "will happen until it is running again. The server "
                                 "log says why; restarting poolhound starts it.",
                         url=site_url(cfg, "#control"), urgent=True,
-                        cfg=cfg, severity="serious")
+                        cfg=cfg, severity="serious", group="schedules")
             raised += 1
             if ok:
                 rec["last_notified"] = now.isoformat()
@@ -1144,7 +1361,7 @@ def anomaly_inputs(cfg, samples=None, now=None):
     except Exception:                                # noqa: BLE001
         net = None          # no schedules file is "the net did nothing"
     return {"salt_low": (TG.get("salt") or (None,))[0],
-            "cleans": _eq.done(rows(_eq.FILE), "filter", when), "net": net}
+            "cleans": _eq.restarts(rows(_eq.FILE), "filter", when), "net": net}
 
 
 def _watch_anomalies(cfg, now, st, quiet, force, samples=None, notify_fn=None,
@@ -1177,7 +1394,7 @@ def _watch_anomalies(cfg, now, st, quiet, force, samples=None, notify_fn=None,
         if kind == "recover":
             title, msg = A.recovery_text(o)
             ok = send(title=title, message=msg, url=site_url(cfg, "#home"),
-                      cfg=cfg, severity=sev)
+                      cfg=cfg, severity=sev, group="anomalies")
         else:
             spec = A.RULES[o["rule"]]
             ok = send(title=o["title"],
@@ -1185,7 +1402,11 @@ def _watch_anomalies(cfg, now, st, quiet, force, samples=None, notify_fn=None,
                                + f"{o['start']:%-d %b %H:%M}",
                       message=f"{o['detail']}\n\n{spec['why']}",
                       facts=o.get("facts") or (), url=site_url(cfg, "#home"),
-                      urgent=bool(o.get("urgent")), cfg=cfg, severity=sev)
+                      urgent=bool(o.get("urgent")), cfg=cfg, severity=sev,
+                      group="anomalies",
+                      # Heater with no flow, spa too hot, freeze risk: these
+                      # cost equipment or safety by morning, pause or not.
+                      through_pause=bool(o.get("urgent")) or sev == "critical")
         raised += 1
         key = o.get("key") or next((k for k, r in state.items() if r is o), None)
         if ok:

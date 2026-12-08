@@ -21,7 +21,7 @@ WHY THE FORM PREVIEWS THE EFFECT
   chemicals.py, which exports them to the browser rather than letting a second
   implementation drift.
 """
-import csv, datetime as dt, html, json, os, re
+import csv, datetime as dt, html, os, re
 
 from . import chemicals as CH
 from . import config
@@ -41,6 +41,7 @@ from .render import (rows, num, when, ago, best_lab, targets, newest,
                      household_prices,
                      data_table, DAILY_MEASURES, MEASURE_NAMES, MATTERS)
 from .icons import icon
+from .markup import esc, script_json   # the one owner of both
 
 CFG  = config.load()
 POOL = CFG.get("pool", {})
@@ -63,8 +64,6 @@ def reload():
     GAL_SET = config.volume(CFG) is not None
     GAL  = config.volume(CFG) or 15000.0
 
-def esc(v):
-    return html.escape(str(v if v is not None else ""))
 
 # ---------------------------------------------------------------- chemicals tab
 # How many dose rows the log renders at once. Named so the number in the markup
@@ -254,7 +253,7 @@ def _ledger_section(log):
     from . import upkeep
     L = upkeep.ledger(log, household_prices(CFG), when, num)
     # Inside a script element "</" ends it, whatever the type says.
-    data = json.dumps(L, separators=(",", ":")).replace("</", "<\\/")
+    data = script_json(L, separators=(",", ":"))
     return f'''
 <section id="dose-months">
   <h2>What has been added, by month</h2>
@@ -445,17 +444,13 @@ def _cred_status(service, legacy_path=None):
     if user and secret:
         where = {"keyvault": "Azure Key Vault, read with this host's managed identity — "
                              "no copy on disk",
-                 "vault":    "the encrypted vault, key held in the system keychain",
+                 "vault":    "the encrypted vault in this host's /vault volume",
                  "file":     f"a plain file at {legacy_path} — move it into the vault below"}
         return ("ok" if src != "file" else "warn"), where.get(src, src), src
     p = os.path.expanduser(legacy_path or "")
     if p and os.path.exists(p) and os.stat(p).st_mode & 0o077:
         return "warn", f"{legacy_path} is readable by others; the collector will refuse it", "file"
     return "missing", "no credentials — add them below and this source cannot run", ""
-
-def _last(rowset, field="measured"):
-    ds = [r.get(field) for r in rowset if r.get(field)]
-    return ago(max(ds)) if ds else "never"
 
 def targets_panel():
     """Show every opinion on what this pool should be, side by side.
@@ -579,11 +574,10 @@ def shape_panel(public=False):
     # viewed source.
     saved = None if public else pool_shape.load()
     have = bool(saved and saved.get("points"))
-    summary, saved_json = "", "null"
+    summary = ""
     if have:
         v, err = pool_shape.compute(saved)
         if v:
-            saved_json = json.dumps(saved)
             summary = (f'<div class="saved-shape">'
                        f'<div class="ss-h"><b>{v["gallons"]:,.0f} gal</b>'
                        f'<span>saved {esc((saved.get("saved") or "")[:10])}</span>'
@@ -904,7 +898,22 @@ def control_panel():
         # could never be confirmed -- the panel reports all of them; nothing
         # asked. Still empty when the sample carries nothing, which is the
         # honest state for a spa heater the panel answers -999 for.
-        cur = last.get(spec.get("value_column") or "", "")
+        cur = CMD.setpoint_value(dev, last)
+        unrep = spec.get("unreported") or "setpoint not reported"
+        # "now 2500.0" said where you are changing FROM without saying in what;
+        # the page script writes the same "now 2500 RPM" when it repaints.
+        unit = spec.get("unit", "°F")
+        try:
+            shown = f"{float(cur):g}{unit}" if cur != "" else ""
+        except ValueError:
+            shown = cur
+        shown_val = shown[:-len(unit)] if unit and shown.endswith(unit) else shown
+        # READ-ONLY: the reading stays, the box and the button go, and the card
+        # says why -- a Set that the panel ignores while AqualinkD answers 200 is
+        # worse than no Set at all. commands.validate() refuses it regardless.
+        ro = spec.get("read_only")
+        ro_block = (f'<p class="ctl-why"><b>Shown, not set.</b> {esc(ro)}.</p>'
+                    if ro else "")
         # Pre-filling with the MINIMUM when the panel does not report a setpoint
         # was a lie in the shape of a number: the box read as "the heater is at
         # 65" when the truth is "nobody here knows". Left empty, with the range
@@ -931,11 +940,12 @@ def control_panel():
         lbl = esc(spec["label"])
         rng = f'{spec["min"]}–{spec["max"]}'
         return f'''<div class="ctl set" data-device="{key_esc(dev)}"
-           data-state="{sp_st}" data-current="{esc(cur)}"
+           data-state="{sp_st}" data-current="{esc(cur)}" data-unreported="{esc(unrep)}"
+           data-unit="{esc(unit)}"
            role="group" aria-labelledby="{nid}">
-        <div class="ctl-h">{icon("thermo",15)}<b id="{nid}">{lbl}</b>
+        <div class="ctl-h">{icon(spec.get("icon") or "thermo",15)}<b id="{nid}">{lbl}</b>
           {f'<span class="st st-{sp_st}">{"on" if on else "off"}</span>' if col else ''}
-          {f'<span class="c-note">now {esc(cur)}</span>' if cur != "" else '<span class="c-note dim">setpoint not reported</span>'}
+          {f'<span class="c-note">now {esc(shown)}</span>' if cur != "" else f'<span class="c-note dim">{esc(unrep)}</span>'}
           <!-- Setpoint progress gets its OWN badge. It used to overwrite the
                on/off one, so while a setpoint was confirming the card stopped
                answering whether the heater was running -- for up to twenty
@@ -948,17 +958,17 @@ def control_panel():
           <button type="button" class="btn ctl-heat-off" data-v="0"
                   aria-label="Switch the {lbl} off">Off</button>
         </div>""" if dev in CMD.HEATERS else ""}
-        <div class="ctl-b">
+        {ro_block if ro else f"""<div class="ctl-b">
           <input type="number" class="ctl-val" min="{spec["min"]}" max="{spec["max"]}"
-                 value="{esc(cur) if cur != "" else ""}"
+                 value="{esc(shown_val)}"
                  aria-label="{lbl} — new setpoint, {rng}"
                  placeholder="{spec["min"]}–{spec["max"]}" step="1">
           <button type="button" class="btn ctl-setpoint"
                   aria-label="Set the {lbl}">Set</button>
         </div>
-        {_SUI.after_select(dev, idn=f'ctl-a-{_slug(dev)}')}
-        {f'<p class="ctl-why">{esc(spec.get("why"))}</p>' if spec.get("why") else ''}
-        <p class="ctl-cool">{spec["cooldown_s"]}s cooldown &middot; {spec["min"]}–{spec["max"]}</p>
+        {_SUI.after_select(dev, idn=f'ctl-a-{_slug(dev)}')}"""}
+        {f'<p class="ctl-why">{esc(spec.get("why"))}</p>' if spec.get("why") and not ro else ''}
+        {'' if ro else f'<p class="ctl-cool">{spec["cooldown_s"]}s cooldown &middot; {spec["min"]}–{spec["max"]}</p>'}
       </div>'''
 
     # Boost is in the agent's vocabulary and the agent WILL accept it -- it is
@@ -1027,6 +1037,13 @@ def control_panel():
               f'<b>No agent is connected</b>, so nothing here can reach the panel. '
               f'The pool carries on running its own schedule — the controls are the '
               f'thing that is unavailable, not the pool.</div>'
+              # A third: the session ended, so whether the Pi is there cannot
+              # be read at all. Said as itself rather than as the Pi being gone.
+              f'<div class="v-warn" id="ctl-signedout" hidden '
+              f'style="margin-bottom:14px">{icon("alert",15)} '
+              f'<b>Your sign-in has expired</b>, so this page cannot reach the '
+              f'server. Reload to sign in again; nothing here says the pool agent '
+              f'is offline.</div>'
               f'<div class="sub ctl-checking" id="ctl-checking" '
               f'style="margin-bottom:14px">Checking whether the pool agent is '
               f'connected&hellip;</div>')
@@ -1073,11 +1090,13 @@ def control_panel():
 
 <section id="ctl-actions">
   <h2>Everything off</h2>
-  <p class="sub">Shuts the circuits in order and leaves the filter pump until last —
-  killing the pump first strands anything still running on it.</p>
+  <p class="sub">Switches the heaters off first, then every circuit, and the filter
+  pump last — killing the pump first strands anything still running on it.
+  Temperatures and other settings are left as they are.</p>
   <div class="card">
     <div class="factions">
-      <button type="button" class="btn" id="ctl-alloff">{icon("check",14)} Turn everything off</button>
+      <button type="button" class="btn" id="ctl-alloff"
+        data-confirm="{esc(CMD.all_off_summary())}">{icon("check",14)} Turn everything off</button>
       <button type="button" class="btn" id="ctl-resync">{icon("refresh",14)} Resync the panel</button>
       <span class="fmsg" id="ctl-msg"></span>
     </div>
@@ -1135,8 +1154,7 @@ def control_panel():
   <p class="sub" style="margin-top:8px" id="ctl-hist-note">{hcount}</p>
 </section>'''
 
-def key_esc(v):
-    return html.escape(str(v), quote=True)
+key_esc = esc     # a key is escaped exactly as any other text is
 
 def _slug(v):
     """A device id as an HTML id fragment.
@@ -1226,14 +1244,12 @@ def credentials_panel():
     </div>''')
 
     keyline = {
-        "keychain": ('<b>The key is in your macOS keychain</b>, protected by your login '
-                     'password. The encrypted file can go into a backup or a synced '
-                     'folder without carrying its key with it.'),
-        "file": ('<b>The key is in a 0600 file next to the vault</b>, because no keychain '
-                 'was available. That is only marginally better than plaintext — anything '
-                 'that can read one can read the other — so treat this as a stopgap.'),
+        "file": ('<b>The key is in a 0600 file next to the vault</b>, in this host\'s '
+                 '/vault volume and not on the share. A copy of the encrypted file '
+                 'without the key is safe; anything that can read the directory can '
+                 'read both.'),
         "none": ('No key exists yet. One is generated the first time you save a '
-                 'credential, and goes into the macOS keychain.'),
+                 'credential, as a 0600 file beside the vault.'),
         "keyvault": ('<b>The passwords are in Azure Key Vault</b> and this host holds no '
                      'key at all — it authenticates as itself through its managed '
                      'identity, and the platform vouches for it. Nothing here has to be '
@@ -1261,12 +1277,10 @@ def credentials_panel():
   than as plaintext on disk. Enter them here instead of creating files by hand.</p>
   <div class="card">
     {err}
-    <p class="sub" style="margin:0 0 14px">{keyline} Encrypting a file and leaving
-    its key beside it protects against nothing, so what matters is not the cipher —
-    it is that the key lives somewhere the operating system defends. This does not
-    protect against anything running as you while that keychain is unlocked, which
-    includes poolhound itself: a collector that logs in at two in the morning needs
-    the password without anyone present.</p>
+    <p class="sub" style="margin:0 0 14px">{keyline} Key Vault is the store that
+    holds a password with nothing on this host to steal. None of these protects
+    against anything running as poolhound itself: a collector that logs in at two
+    in the morning needs the password without anyone present.</p>
     {"".join(rows_)}
     {imp}
   </div>
@@ -1311,6 +1325,17 @@ def notify_panel():
                       'public internet will refuse it. Gmail needs an <b>app password</b> '
                       'rather than your account password.')
 
+    # The one limit anomaly.left_on measures every circuit against, and the
+    # circuits config.toml has given a limit of their own, which this does not move.
+    from . import anomaly
+    left = anomaly.settings(CFG)[0]["left_on"]
+    run_h = float(left.get("hours") or 0)
+    own = [CMD.label_for(CMD.COLUMN_DEVICE[c], CFG)
+           for c in anomaly.run_limits(left, "left_on")
+           if c != "pump" and left.get(c) is not None]
+    run_note = (f' Set apart in <code>config.toml</code>: {esc(", ".join(own))}.'
+                if own else "")
+
     sevopts = "".join(
         f'<option value="{v}"{" selected" if v == sev else ""}>{esc(l)}</option>'
         for v, l in [("serious", "Only things that will not wait"),
@@ -1322,14 +1347,60 @@ def notify_panel():
   <p class="sub">Silence is the failure mode that costs the most, because it does not
   look like one — a collector that died three weeks ago presents as a calm, healthy
   pool. These decide what interrupts you and where.</p>
+  <div class="card" id="notify-pause">
+    <h3 class="fh">Pause email</h3>
+    <p class="sub" id="notify-pause-line">Checking whether email is paused…</p>
+    <div class="factions" id="notify-pause-go">
+      <button type="button" class="btn" data-hours="1">1 hour</button>
+      <button type="button" class="btn" data-hours="8">8 hours</button>
+      <button type="button" class="btn" data-hours="24">24 hours</button>
+      <button type="button" class="btn" data-hours="168">7 days</button>
+      <button type="button" class="btn" data-forever="1">Until I resume</button>
+    </div>
+    <div class="factions" id="notify-pause-stop" hidden>
+      <button type="button" class="btn primary" id="notify-resume">Resume email now</button>
+    </div>
+    <p class="sub" style="margin:12px 0 0">Alerts are held, not lost: when the pause ends, one
+    email lists everything that was held. Critical alarms still send &mdash; free chlorine
+    near zero, a heater firing with no flow, the spa too hot, freezing air with the pump
+    stopped, a schedule that did not switch something off. The daily status emails stop
+    and start again with the next reading.</p>
+    <span class="fmsg" id="notify-pause-msg"></span>
+  </div>
   <div class="card">
     <form id="notify-form" class="form">
       <h3 class="fh">What is worth telling you about</h3>
       {chk("collectors", "A source stops reporting",
            "The Pi going quiet for two hours, or WaterGuru for thirty-six.")}
       {chk("chemistry", "Chemistry that will not wait",
-           "Not merely off target — chlorine near zero, pH at 8.0 or 7.0, salt below "
-           "the cell floor, or WaterGuru reporting red.")}
+           "Not merely off target — chlorine near zero, pH at 8.0 or 7.0, or salt "
+           "below the cell floor.")}
+      {chk("daily", "Daily status emails",
+           "Two emails each day the pod reports: free chlorine and pH against their "
+           "ranges, and every lab result with its range and the date it was tested. "
+           "Email only, whatever the bar below says.")}
+      {chk("anomalies", "Equipment problems",
+           "A heater firing with no flow or not warming the water, the spa too hot, "
+           "freezing air with the pump stopped, pump power or the salt cell out of "
+           "line, the air sensor stuck.")}
+      <div class="n-row n-hours">
+        <label class="f"><span>Hours</span>
+          <input type="number" name="n_running_hours" step="0.5" min="0" max="72"
+                 value="{run_h:g}" aria-describedby="n-running-why"></label>
+        <span id="n-running-why"><b>Anything running too long</b><i>A scene, a light,
+        the sheer, the spa or a heater the panel reports on for this many hours
+        without a break, however it was turned on &mdash; once per run, and again
+        each day it stays on. 0 stops it. The filter pump is left out: its own
+        program runs most of a day.{run_note}</i></span>
+      </div>
+      {chk("schedules", "Schedules",
+           "A scheduled command that was missed or withdrawn, something not switched "
+           "off when it should have been — by a schedule or by a press that did not "
+           "take — and the scheduler itself stopping.")}
+      {chk("filter", "The filter is due a clean",
+           "Once per cleaning, when the pump draws noticeably less at its usual speed.")}
+      {chk("stock", "A chemical running low",
+           "Once each time something on the shelf runs low.", False)}
       {chk("pool_heat", "The pool heater comes on",
            "Gas heating is the most expensive thing this pool does, and a heater "
            "nobody asked for shows up on a bill rather than a dashboard.")}
@@ -1339,12 +1410,11 @@ def notify_panel():
       {chk("spa", "The spa comes on", "Spa mode aerates hard and drives the cell higher.", False)}
       {chk("freeze", "Freeze protection starts",
            "The panel starts the pump on its own when the air gets cold enough to risk "
-           "ice in the plumbing \u2014 at whatever hour that is. It is the one thing here "
+           "ice in the plumbing — at whatever hour that is. It is the one thing here "
            "nobody scheduled, it runs until the air warms up, and in daylight in summer "
            "it means the sensor or the setpoint is wrong.")}
 
       <h3 class="fh">Where they go</h3>
-      {chk("desktop", "Desktop notifications", "Only reach you at this Mac.")}
       {chk("email", "Email", "Reaches you anywhere, which is the point — and also why "
                              "it is worth being stricter about what gets sent.", False)}
       <div class="frow">
@@ -1377,7 +1447,6 @@ def notify_panel():
       <div class="factions">
         <button type="submit" class="btn primary">Save notification settings</button>
         <button type="button" class="btn" id="notify-test-email">Send a test email</button>
-        <button type="button" class="btn" id="notify-test-desktop">Test desktop</button>
         <span class="fmsg" id="notify-msg"></span>
       </div>
       <div class="offline-note"><p>Saving needs the write API. Start it with
@@ -1581,13 +1650,18 @@ def settings_panel():
     # disabled so the setting would not be a mystery -- which was the right
     # call while the poller still existed and somebody might have been using
     # it. A disabled box for a program that is gone is just a question.
+    # AND IT SAYS WHERE IT IS SET UP INSTEAD. "Nothing is configured here"
+    # was true and left the reader where they started.
     AQ_NOTE = ('<div class="v-note" style="margin:0 0 10px">'
-               'Nothing is configured here. The Pi samples the panel over its '
-               'own loopback and pushes the readings out to this server, which '
-               'has no route back to the controller by design \u2014 the panel has '
-               'no password of its own, so nothing may reach toward it. How '
-               'often it arrives, and whether it has, is on the Collection '
-               'tab.</div>')
+               'The controller is set up on the Pi, not here: on the Pi, '
+               '<code>sudo ./deploy/install-pi.sh</code> asks for this '
+               'server\u2019s address and its agent token. The Pi samples the '
+               'panel and pushes the readings out to this server, which has no '
+               'route back to the controller by design \u2014 the panel has no '
+               'password of its own, so nothing may reach toward it. Whether '
+               'readings are arriving is on '
+               '<a href="#collection" data-tab-link="collection">Collection</a>.'
+               '</div>')
 
     # Reported, not editable here. A form that can grant admin is a form that
     # can be used to grant admin, and the one identity that must never depend on
@@ -1629,14 +1703,13 @@ def settings_panel():
     return (f'''
 <p class="sub helpto"><a href="#help" data-tab-link="help">What each of these feeds →</a></p>
 <p class="lede">Everything the collectors and the chemistry need to know about this
-pool. Saving writes <code>config/config.toml</code>, which is gitignored — it is the
-file that keeps one household's addresses and volumes out of a repository meant to
-be published.</p>
+pool. Saving writes this install's <code>config.toml</code>, which stays on the server:
+the addresses and volumes in it are never part of the code.</p>
 
 <section>
   <h2>The pool</h2>
   <p class="sub">Volume is the input every dose calculation multiplies through, so an
-  error here scales every recommendation on the Chemicals and Pool chemistry tabs by
+  error here scales every recommendation on the Chemicals and Chemistry tabs by
   the same factor.</p>
   <div class="card">
     <form id="settings-form" class="form" data-settings>
@@ -2059,7 +2132,7 @@ def volume_panel(public=False):
       'what almost every residential pool is. Steps, benches and a spa are handled '
       'separately, because each is a volume that a single average depth gets wrong '
       'in a predictable direction.</p>'
-      '<p>Why it matters: every dose on the Pool chemistry tab is parts per million, '
+      '<p>Why it matters: every dose on the Chemistry tab is parts per million, '
       'and parts per million of the wrong volume is the wrong dose. A pool assumed '
       'to be 15,000 gallons that actually holds 12,000 gets twenty-five per cent '
       'more acid than it asked for, every time.</p>'
@@ -2134,18 +2207,26 @@ def volume_panel(public=False):
             + total
             + why)
 
-def catalogue_json():
+def catalogue_json(public=False):
     # The measured alkalinity, not the 90 default: this block is what the
     # browser multiplies for every dose preview, and acid scales with TA.
     # as_json has taken a ta argument all along and no caller passed one, so
     # the page shipped "alkalinity": 90.0 while the tile above read 73.
+    #
+    # AND NOT ON THE PUBLIC BUILD, where it published this household's volume
+    # and its latest alkalinity in a block anybody could read. The public page
+    # gets the reference pool the Pool chemistry tab describes there.
+    if public:
+        from .chemistry import REFERENCE_GALLONS, REFERENCE_POOL
+        return script_json(CH.as_json(REFERENCE_GALLONS, REFERENCE_POOL["ta"],
+                                      gallons_known=False))
     from .render import current_ta
-    return json.dumps(CH.as_json(GAL, current_ta(), gallons_known=GAL_SET))
+    return script_json(CH.as_json(GAL, current_ta(), gallons_known=GAL_SET))
 
 def templates_json():
     """Unit outlines for the browser, so the thumbnail it draws, the preview it
     computes and the volume the server records all come from one definition."""
-    return json.dumps(TPL.as_json())
+    return script_json(TPL.as_json())
 
 
 def refill_units_json():
@@ -2153,7 +2234,7 @@ def refill_units_json():
     number the Python would. A CCF written as 748 in a page script is the
     second copy of a conversion that already has an owner."""
     from . import pool_shape as _ps
-    return json.dumps([{"key": k, "label": lbl, "gallons": g}
+    return script_json([{"key": k, "label": lbl, "gallons": g}
                        for k, lbl, g in _ps.REFILL_RATE_UNITS])
 
 def spa_templates_json():
@@ -2161,12 +2242,23 @@ def spa_templates_json():
     into the pool list — the two pickers must not be able to offer each other's
     shapes, and one combined object would make that a filtering bug waiting to
     happen."""
-    return json.dumps(TPL.spa_as_json())
+    return script_json(TPL.spa_as_json())
 
-def saved_shape_json():
+def saved_shape_json(public=False):
     """The stored outline, so it can be reloaded and adjusted rather than
     re-traced. The photograph itself is not kept — it would be megabytes in a
     JSON file — so a reload draws the outline on a plain ground and says to
-    re-choose the picture if you want to re-trace against it."""
+    re-choose the picture if you want to re-trace against it.
+
+    `null` ON THE PUBLIC BUILD, without reading the file. This block is in the
+    template both builds share, so it carried the owner's outline -- and any
+    other key that happened to be saved with it -- to every anonymous visitor,
+    while shape_panel() was careful not to read it in public mode at all.
+
+    And through script_json(): a stored string holding `</script>` ended the
+    element early, the JSON check refused the page, and neither build could
+    be rendered."""
+    if public:
+        return "null"
     s = pool_shape.load()
-    return json.dumps(s) if s and s.get("points") else "null"
+    return script_json(s) if s and s.get("points") else "null"

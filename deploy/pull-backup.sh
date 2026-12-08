@@ -58,7 +58,10 @@ done
 RG="${RG:-CHANGE-ME-resource-group}"
 VM="${VM:-CHANGE-ME-vm}"
 HOST_IP="${SERVER_IP:-CHANGE-ME-ip}"
-SSHCFG="${SERVER_SSH_CONFIG:-/tmp/poolhound-ssh.config}"
+# Under $HOME, never a fixed /tmp name: az ssh config writes the certificate
+# and its private key beside this file. The same directory bootstrap uses.
+SSHCFG="${SERVER_SSH_CONFIG:-$HOME/.ssh/poolhound/ssh.config}"
+mkdir -p "$(dirname "$SSHCFG")" && chmod 700 "$(dirname "$SSHCFG")"
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
 # WHERE THE COPIES LAND, and deliberately NOT inside the repository.
@@ -71,7 +74,12 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 # whatever anybody sets.
 DEST="${POOLHOUND_PULL_DIR:-$HOME/Backups/poolhound}"
 REMOTE_DIR="/var/lib/poolhound/backups"
-KEEP_DAYS="${POOLHOUND_PULL_KEEP_DAYS:-30}"
+# BY COUNT, NEVER BY AGE ALONE. Pruning on mtime deleted copies whenever the
+# clock said so -- a laptop asleep for five weeks would wake, pull nothing new
+# (or fail to), and delete every copy it held. Now: the newest KEEP_N are kept
+# whatever their age, plus the newest of each of the last KEEP_MONTHS months.
+KEEP_N="${POOLHOUND_PULL_KEEP:-30}"
+KEEP_MONTHS="${POOLHOUND_PULL_KEEP_MONTHS:-12}"
 # Two nights of slack, the same figure bootstrap-server.sh --check grades the
 # server's own copy against. A nightly job that missed once is not an alarm.
 STALE_H="${POOLHOUND_PULL_STALE_H:-48}"
@@ -86,6 +94,79 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 # you the gzip stream is intact, not that the thing inside is a pool. The names
 # come from config.HISTORY_FILES; samples.csv is the one every deployment has.
 WANT_INSIDE="samples.csv"
+
+# THE NAMES IN THE SERVER'S BACKUP DIRECTORY ARE THE CONTAINER'S TO CHOOSE.
+#
+# It is bind-mounted read-write into poolhound, so a compromised container can
+# create poolhound-29991231-000000.tgz. Anything here that ordered by the
+# stamp in a name would then prune the real copies in its favour, and a shrink
+# baseline chosen by name would refuse every later pull. So: a remote name
+# whose stamp is in the future is refused; local copies are ordered by their
+# LOCAL ARRIVAL (the mtime set when this script accepted them) and never by
+# name; and the listing is a find -print0, never parsed ls output.
+mtime_of() { stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1"; }
+month_of() { date -d "@$1" +%Y%m 2>/dev/null || date -r "$1" +%Y%m; }
+
+stamp_epoch() {   # poolhound-YYYYMMDD-HHMMSS.tgz -> its stamp, READ AS UTC
+  # bin/backup stamps in the container's local zone, which is behind UTC, so
+  # reading it as UTC places it EARLIER than the real instant: a genuine name
+  # is never "in the future" here, and an age computed from it errs long.
+  local s=${1#poolhound-}
+  s=${s%.tgz}
+  TZ=UTC date -d "${s:0:8} ${s:9:2}:${s:11:2}:${s:13:2}" +%s 2>/dev/null \
+    || TZ=UTC date -j -f '%Y%m%d-%H%M%S' "$s" +%s 2>/dev/null
+}
+
+choose_newest() {  # names on stdin -> the newest believable one on stdout
+  # Returns 3 when a future-stamped name was seen (and ignored), so the caller
+  # can fail the run loudly while still pulling the real newest copy.
+  local cand st now_s best=0 name="" planted=0
+  now_s=$(date '+%s')
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    case "$cand" in
+      poolhound-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].tgz) ;;
+      *) warn "ignoring a name bin/backup does not write: $(printf '%q' "$cand")" >&2; continue ;;
+    esac
+    st=$(stamp_epoch "$cand") || { warn "ignoring an unreadable stamp: $cand" >&2; continue; }
+    # A STAMP IN THE FUTURE is a name somebody chose, not one bin/backup wrote.
+    if [ "$st" -gt $(( now_s + 3600 )) ]; then
+      warn "REFUSING $cand: its stamp is in the future — planted, not written by bin/backup" >&2
+      planted=1
+      continue
+    fi
+    if [ "$st" -gt "$best" ]; then best=$st; name=$cand; fi
+  done
+  printf '%s\n' "$name"
+  [ "$planted" -eq 0 ] || return 3
+}
+
+local_copies() {  # "arrival-epoch<TAB>path", newest arrival first
+  local f
+  find "$1" -maxdepth 1 -type f -name 'poolhound-*.tgz' -print0 2>/dev/null \
+    | while IFS= read -r -d '' f; do
+        printf '%s\t%s\n' "$(mtime_of "$f")" "$f"
+      done | sort -rn
+}
+
+prune_copies() {   # prune_copies DIR -- prints how many it removed
+  local gone=0 kept=0 months=" " m f mo
+  while IFS=$'\t' read -r m f; do
+    [ -n "$f" ] || continue
+    mo=$(month_of "$m")
+    if [ "$kept" -lt "$KEEP_N" ]; then
+      kept=$((kept+1))
+    elif [ "${months#* $mo }" = "$months" ] && [ "$(printf '%s' "$months" | wc -w)" -lt "$KEEP_MONTHS" ]; then
+      :                                 # the newest arrival of an older month
+    else
+      rm -f -- "$f" && gone=$((gone+1))
+      continue
+    fi
+    case "$months" in *" $mo "*) ;; *) months="$months$mo " ;; esac
+  done <<< "$(local_copies "$1")"
+  echo "$gone"
+}
+
 
 MODE="${1:-pull}"
 case "$MODE" in
@@ -128,15 +209,15 @@ esac
 # ---------------------------------------------------------------- --check only
 if [ "$MODE" = "--check" ]; then
   c "what is already on this machine"
-  newest=$(ls -t "$DEST"/poolhound-*.tgz 2>/dev/null | head -1 || true)
+  newest=$(local_copies "$DEST" | head -1 | cut -f2-)
   if [ -z "$newest" ]; then
     warn "NO LOCAL COPY EXISTS in $DEST"
     warn "  the VM is the only thing holding this pool's history"
     warn "  run it once by hand:  ./deploy/pull-backup.sh"
     exit 1
   fi
-  age_h=$(( ( $(date '+%s') - $(stat -f %m "$newest") ) / 3600 ))
-  n=$(ls -1 "$DEST"/poolhound-*.tgz 2>/dev/null | wc -l | tr -d ' ')
+  age_h=$(( ( $(date '+%s') - $(mtime_of "$newest") ) / 3600 ))
+  n=$(local_copies "$DEST" | grep -c . || true)
   size=$(du -h "$newest" | cut -f1 | tr -d ' ')
   if [ "$age_h" -le "$STALE_H" ]; then
     ok "$n copy(ies) here; the newest is ${age_h}h old, $size"
@@ -189,17 +270,21 @@ cert_good() {
 }
 
 c "Entra SSH certificate"
-AZLOG="${TMPDIR:-/tmp}/poolhound-az-ssh-pull.log"
+AZLOG="$(mktemp "${TMPDIR:-/tmp}/poolhound-az-ssh-pull.XXXXXX")"
+trap 'rm -f "$AZLOG"' EXIT
 if cert_good "$SSHCFG"; then
   ok "reusing $SSHCFG — valid until $(cert_until "$SSHCFG")"
 else
   bounded 120 az ssh config --file "$SSHCFG" --resource-group "$RG" --name "$VM" \
           --overwrite >"$AZLOG" 2>&1 \
     || { [ -s "$AZLOG" ] && sed 's/^/    /' "$AZLOG" >&2
-         die "az ssh config did not finish within 120s (or failed); see $AZLOG"; }
+         die "az ssh config did not finish within 120s (or failed); its output is printed above"; }
   ok "minted a certificate — valid until $(cert_until "$SSHCFG")"
 fi
-SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20)
+# ServerAlive, because a link that goes quiet mid-copy otherwise holds this
+# job -- and the laptop awake -- until TCP gives up, which can be hours.
+SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20
+     -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 "${SSH[@]}" "$HOST_IP" true 2>/dev/null || die "cannot reach the server at $HOST_IP"
 
 # ---------------------------------------------------------------- what to fetch
@@ -219,29 +304,25 @@ SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20)
 # allowed to appear in a command, where it is additionally quoted and guarded
 # with `--`.
 c "the newest tarball on the server"
-name=$("${SSH[@]}" "$HOST_IP" \
-  'sudo sh -c '"'"'ls -t /var/lib/poolhound/backups/poolhound-*.tgz 2>/dev/null | head -1'"'"'' \
-  2>/dev/null | tr -d '\r' | tail -1 | sed 's|.*/||')
+# Every name, as a glob loop on the far side (no ls), links skipped there.
+names=$("${SSH[@]}" "$HOST_IP" \
+  'sudo sh -c '"'"'for f in /var/lib/poolhound/backups/poolhound-*.tgz; do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "${f##*/}"; done'"'"'' \
+  2>/dev/null | tr -d '\r' || true)
 
-[ -n "$name" ] || die "NO BACKUP EXISTS on the server in $REMOTE_DIR
+planted=""
+name=$(choose_newest <<< "$names") || planted=1
+now_s=$(date '+%s')
+best=0
+[ -z "$name" ] || best=$(stamp_epoch "$name")
+
+[ -n "$name" ] || die "NO USABLE BACKUP on the server in $REMOTE_DIR
   Nothing to pull, and nothing protecting this pool's history.
   Run it there:  sudo \$STACK/poolhound/collect.sh backup"
 
-case "$name" in
-  poolhound-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].tgz) ;;
-  *) die "the server offered a filename this will not use: $(printf '%q' "$name")
-  bin/backup writes poolhound-YYYYMMDD-HHMMSS.tgz. Anything else is either a
-  change nobody told this script about or a name somebody chose." ;;
-esac
-
-# The age of the file ON THE SERVER. Graded below, after the copy, because a
-# perfect copy of a stale tarball is still a stale backup — and reporting the
-# copy as the success would be the "a skip is not a success" defect again.
-# Only an integer comes back, and it is matched as one.
-remote_h=$("${SSH[@]}" "$HOST_IP" \
-  'sudo sh -c '"'"'f=$(ls -t /var/lib/poolhound/backups/poolhound-*.tgz 2>/dev/null | head -1); [ -n "$f" ] || exit 0; echo $(( ( $(date +%s) - $(stat -c %Y -- "$f") ) / 3600 ))'"'"'' \
-  2>/dev/null | tr -d '\r' | tail -1)
-case "$remote_h" in ''|*[!0-9]*) remote_h="" ;; esac
+# The age of the newest tarball ON THE SERVER, from its stamp (read as UTC, so
+# it errs long by the zone offset). Graded below, after the copy, because a
+# perfect copy of a stale tarball is still a stale backup.
+remote_h=$(( (now_s - best) / 3600 ))
 
 ok "$name${remote_h:+, ${remote_h}h old on the server}"
 
@@ -260,7 +341,9 @@ else
   c "copying"
   rm -f "$part"
   # `cat --` with the validated basename. Nothing on the far side re-parses it.
-  "${SSH[@]}" "$HOST_IP" "sudo cat -- '$REMOTE_DIR/$name'" > "$part" \
+  # And never through a link: the directory is the container's to write, and a
+  # root `cat` of a planted symlink would hand this machine a host file.
+  "${SSH[@]}" "$HOST_IP" "sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && exec cat -- \"\$1\"' _ '$REMOTE_DIR/$name'" > "$part" \
     || { rm -f "$part"; die "the copy failed; nothing was left behind"; }
 
   [ -s "$part" ] || { rm -f "$part"; die "the copy produced an empty file"; }
@@ -277,7 +360,30 @@ else
          die "the tarball opens but has no $WANT_INSIDE in it — that is not this pool.
   What it holds: $(printf '%s' "$inside" | tr '\n' ' ')"; }
 
+  # AND THE HISTORY HAS NOT SHRUNK. samples.csv is append-only, so fewer rows
+  # than the copy before this one means a truncated or replaced file on the
+  # server -- and keeping that while pruning the good copies away is how a
+  # backup loses the thing it protects. Compared with the last ACCEPTED copy
+  # by arrival, never by name. A shrunken copy is kept in quarantine/ for a
+  # person to look at, nothing is pruned, the run fails -- and the next pull
+  # still compares against the last accepted copy, so it is not blocked.
+  prev=$(local_copies "$DEST" | head -1 | cut -f2-)
+  if [ -n "$prev" ]; then
+    now_n=$(tar -xzOf "$part" "$WANT_INSIDE" 2>/dev/null | wc -l | tr -d ' ')
+    then_n=$(tar -xzOf "$prev" "$WANT_INSIDE" 2>/dev/null | wc -l | tr -d ' ')
+    if [ "${then_n:-0}" -gt 0 ] && [ "${now_n:-0}" -lt "$then_n" ]; then
+      mkdir -p "$DEST/quarantine" && chmod 700 "$DEST/quarantine"
+      mv -f "$part" "$DEST/quarantine/$name"
+      chmod 600 "$DEST/quarantine/$name" 2>/dev/null || true
+      die "the new tarball's $WANT_INSIDE has $now_n line(s) and $(basename "$prev") had $then_n.
+  It is append-only, so the history on the server has SHRUNK. The new copy is
+  in $DEST/quarantine/, nothing was pruned, and the last accepted copy stays
+  the baseline. Look at the server's samples.csv before anything else runs."
+    fi
+  fi
+
   mv -f "$part" "$target"
+  touch -- "$target"                     # its arrival: what ordering reads
   chmod 600 "$target" 2>/dev/null || true
   ok "$(du -h "$target" | cut -f1 | tr -d ' ') verified, $(printf '%s' "$inside" | wc -l | tr -d ' ') file(s) inside"
 fi
@@ -285,15 +391,11 @@ fi
 # ---------------------------------------------------------------- prune
 #
 # A disk that fills is an outage, which is the reason bin/backup prunes its own
-# directory on the far side. Same window here. Only this script's own naming
-# is ever considered, so nothing else in the directory can be deleted by it.
-gone=0
-while IFS= read -r old; do
-  [ -n "$old" ] || continue
-  rm -f -- "$old" && gone=$((gone+1))
-done <<< "$(find "$DEST" -maxdepth 1 -name 'poolhound-*.tgz' -type f \
-            -mtime +"$KEEP_DAYS" 2>/dev/null)"
-[ "$gone" -eq 0 ] || ok "pruned $gone older than $KEEP_DAYS days"
+# directory on the far side. BY COUNT here: the newest KEEP_N by local ARRIVAL,
+# plus the newest arrival of each of the last KEEP_MONTHS months. Only this
+# script's own naming is ever considered, so nothing else can be deleted.
+gone=$(prune_copies "$DEST")
+[ "$gone" -eq 0 ] || ok "pruned $gone beyond the newest $KEEP_N and one a month for $KEEP_MONTHS months"
 
 # ---------------------------------------------------------------- the verdict
 #
@@ -301,7 +403,12 @@ done <<< "$(find "$DEST" -maxdepth 1 -name 'poolhound-*.tgz' -type f \
 # there is a current copy of this household's history on this machine. It does
 # NOT mean the download worked, because the download working over a stale
 # tarball is a thing that can happen every night for a month.
-n=$(ls -1 "$DEST"/poolhound-*.tgz 2>/dev/null | wc -l | tr -d ' ')
+n=$(local_copies "$DEST" | grep -c . || true)
+if [ -n "${planted:-}" ]; then
+  warn "the server's backup directory holds a future-stamped name — see above"
+  warn "  something other than bin/backup wrote there; treat the container as suspect"
+  exit 1
+fi
 if [ -n "$remote_h" ] && [ "$remote_h" -gt "$STALE_H" ]; then
   warn "the server's newest tarball is ${remote_h}h old — its nightly job is not running"
   warn "  this copy is current with the SERVER and neither is current with the pool"

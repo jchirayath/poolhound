@@ -59,15 +59,10 @@ _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
 
 
 class _Node:
-    __slots__ = ("tag", "attrs", "kids")
+    __slots__ = ("tag", "attrs", "kids", "_pos")
 
     def __init__(self, tag, attrs):
         self.tag, self.attrs, self.kids = tag, attrs, []
-
-    def walk(self):
-        for k in self.kids:
-            yield k
-            yield from k.walk()
 
 
 class _Tree(HTMLParser):
@@ -135,34 +130,94 @@ def _hits(node, comp):
     return True
 
 
+class _Index:
+    """One parse of a page, flattened: every element in document order with
+    the extent of its subtree, and buckets by id, class and tag.
+
+    count_matches() used to parse the whole of admin.html again for every
+    selector -- 135 parses, nine seconds of the suite -- and then walked the
+    tree recursively once per compound. A descendant test is an interval test
+    once each element knows where its subtree ends, so it is answered here
+    without any recursion at all.
+    """
+
+    def __init__(self, html):
+        t = _Tree()
+        t.feed(html)
+        self.nodes, self.end = [], []
+        self.by_id, self.by_class, self.by_tag = {}, {}, {}
+        stack = [(t.root, False)]
+        while stack:
+            n, done = stack.pop()
+            if done:
+                self.end[n._pos] = len(self.nodes) - 1
+                continue
+            if n is not t.root:
+                n._pos = len(self.nodes)
+                self.nodes.append(n)
+                self.end.append(None)
+                self.by_tag.setdefault(n.tag, []).append(n)
+                if n.attrs.get("id"):
+                    self.by_id.setdefault(n.attrs["id"], []).append(n)
+                for c in set((n.attrs.get("class") or "").split()):
+                    self.by_class.setdefault(c, []).append(n)
+                stack.append((n, True))
+            for k in reversed(n.kids):
+                stack.append((k, False))
+
+    def candidates(self, comp):
+        tag, ids, classes, attrs = comp
+        if ids:
+            pool = [n for i in ids for n in self.by_id.get(i, ())]
+        elif classes:
+            pool = self.by_class.get(classes[0], [])
+        elif tag:
+            pool = self.by_tag.get(tag, [])
+        else:
+            pool = self.nodes
+        return sorted({n._pos: n for n in pool if _hits(n, comp)}.values(),
+                      key=lambda n: n._pos)
+
+
+_INDEX = [None, None]          # (html, _Index) for the page asked about last
+
+
 def count_matches(html, selector):
     """How many elements in `html` this selector selects.
 
     Descendant combinators only, which is all ROLE_UI uses; anything else
-    raises rather than quietly answering zero.
+    raises rather than quietly answering zero. The page is parsed once and
+    indexed (_Index); asking about the same page again reuses it.
     """
+    import bisect
     if not selector.strip():
         return 0
     if re.search(r"[>+~:()]", selector):
         raise ValueError(f"selector uses syntax this matcher does not "
                          f"implement: {selector!r}")
     parts = [_compound(p) for p in selector.split()]
-    t = _Tree()
-    t.feed(html)
-    here = [t.root]
-    for i, comp in enumerate(parts):
-        nxt = []
-        for n in here:
-            nxt += [d for d in n.walk() if _hits(d, comp)]
-        # Dedup by identity; a node reachable from two ancestors is one element.
-        seen, uniq = set(), []
-        for n in nxt:
-            if id(n) not in seen:
-                seen.add(id(n))
-                uniq.append(n)
-        here = uniq
+    if _INDEX[0] is not html and _INDEX[0] != html:
+        _INDEX[0], _INDEX[1] = html, _Index(html)
+    ix = _INDEX[1]
+    here = ix.candidates(parts[0])
+    for comp in parts[1:]:
         if not here:
             return 0
+        # The subtrees of `here`, merged into disjoint (start, end] intervals.
+        spans = []
+        for n in here:
+            a, b = n._pos, ix.end[n._pos]
+            if spans and a <= spans[-1][1]:
+                spans[-1][1] = max(spans[-1][1], b)
+            else:
+                spans.append([a, b])
+        starts = [sp[0] for sp in spans]
+        nxt = []
+        for c in ix.candidates(comp):
+            i = bisect.bisect_left(starts, c._pos) - 1
+            if i >= 0 and spans[i][0] < c._pos <= spans[i][1]:
+                nxt.append(c)
+        here = nxt
     return len(here)
 
 
@@ -832,13 +887,18 @@ def t_the_deployment_pins_the_pools_timezone():
         zones = re.findall(re.escape(key) + r'\s*"?([A-Za-z]+/[A-Za-z_]+)"?', text)
         check(f"{rel} pins a timezone", bool(zones), True)
         check(f"{rel} pins the one config.py names",
-              sorted(set(zones)), [config.DEPLOY_TZ] if zones else [])
+              sorted(set(zones)), [config.DEFAULT_TZ] if zones else [])
     if seen:
         check("and the zone has exactly one owner in the package",
-              sum(config.DEPLOY_TZ in open(
+              sum(config.DEFAULT_TZ in open(
                   os.path.join(root, "poolhound", f), encoding="utf-8").read()
                   for f in sorted(os.listdir(os.path.join(root, "poolhound")))
-                  if f.endswith(".py")), 1)
+                  if f.endswith(".py"))
+              # and the page template, which is not a .py file and is where a
+              # zone typed into the page script would be.
+              + sum(config.DEFAULT_TZ in open(os.path.join(dp, f), encoding="utf-8").read()
+                    for dp in [os.path.join(root, "poolhound", "page")]
+                    if os.path.isdir(dp) for f in sorted(os.listdir(dp))), 1)
 
 
 # ------------------------------------------- is what is deployed CURRENT, as
@@ -856,6 +916,41 @@ def _scratch_git(repo, *args):
                GIT_TERMINAL_PROMPT="0")
     return subprocess.run(["git", "-C", repo, *args], env=env, check=True,
                           capture_output=True, text=True).stdout.strip()
+
+
+_FRESHNESS_FIXTURE = []
+
+
+def _freshness_fixture():
+    """(repo, shas, branch_tip): a scratch history, built once per process.
+
+    Fourteen commits on main, origin/main at the last of them -- as a ref, not
+    a fetch -- and a branch off the sixth with one commit main never merged.
+    Callers COPY the directory before changing anything in it.
+    """
+    import tempfile
+    if _FRESHNESS_FIXTURE and os.path.isdir(_FRESHNESS_FIXTURE[0][0]):
+        return _FRESHNESS_FIXTURE[0]
+    import atexit, shutil
+    top = tempfile.mkdtemp(prefix="ph-freshness-fixture-")
+    atexit.register(shutil.rmtree, top, True)
+    repo = os.path.join(top, "repo")
+    os.makedirs(repo)
+    G = lambda *a: _scratch_git(repo, *a)               # noqa: E731
+    G("init", "-q")
+    G("symbolic-ref", "HEAD", "refs/heads/main")
+    shas = []
+    for i in range(14):
+        G("commit", "-q", "--allow-empty", "-m", f"change {i}")
+        shas.append(G("rev-parse", "HEAD"))
+    G("update-ref", "refs/remotes/origin/main", shas[-1])
+    G("branch", "unmerged", shas[5])
+    G("checkout", "-q", "unmerged")
+    G("commit", "-q", "--allow-empty", "-m", "never merged")
+    branch_tip = G("rev-parse", "HEAD")
+    G("checkout", "-q", "main")
+    _FRESHNESS_FIXTURE[:] = [(repo, shas, branch_tip)]
+    return _FRESHNESS_FIXTURE[0]
 
 
 def t_a_deployed_revision_is_graded_against_main():
@@ -890,22 +985,14 @@ def t_a_deployed_revision_is_graded_against_main():
     tmp = tempfile.mkdtemp(prefix="ph-freshness-")
     try:
         repo = os.path.join(tmp, "repo")
-        os.makedirs(repo)
+        # A COPY of one fixture repository built once per process. The case
+        # runs three times -- once, and once under each of its breakers -- and
+        # building the fixture was forty git subprocesses each time. Copying
+        # keeps every object, so the hashes are the fixture's.
+        template, shas, branch_tip = _freshness_fixture()
+        shutil.copytree(template, repo, symlinks=True)
         G = lambda *a: _scratch_git(repo, *a)           # noqa: E731
-        G("init", "-q")
-        G("symbolic-ref", "HEAD", "refs/heads/main")
-        shas = []
-        for i in range(14):
-            G("commit", "-q", "--allow-empty", "-m", f"change {i}")
-            shas.append(G("rev-parse", "HEAD"))
         short = lambda s: s[:9]                         # noqa: E731
-        # origin/main WITHOUT a remote: the fixture is the ref, not a fetch.
-        G("update-ref", "refs/remotes/origin/main", shas[-1])
-        G("branch", "unmerged", shas[5])
-        G("checkout", "-q", "unmerged")
-        G("commit", "-q", "--allow-empty", "-m", "never merged")
-        branch_tip = G("rev-parse", "HEAD")
-        G("checkout", "-q", "main")
 
         def grade(rev, *flags):
             r = subprocess.run(["bash", script, *flags, "-C", repo, rev],

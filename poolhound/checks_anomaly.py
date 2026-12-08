@@ -81,7 +81,11 @@ def t_a_spa_left_on_is_serious_whatever_is_usual():
     got = [o for o in _detect(rows) if o["rule"] == "long_on"]
     check("every five-hour spa in the window is an occurrence",
           (len(got), {o["severity"] for o in got}), (7, {"serious"}))
-    check("and it says nothing will switch the spa off",
+    check("and it names the household limit that switches spa mode off",
+          "household limit" in got[0]["detail"], True)
+    got = [o for o in _detect(rows, cfg={"schedule": {"max_on": {"Spa": 0}}})
+           if o["rule"] == "long_on"]
+    check("and with that limit removed, says nothing will",
           "the only safeguard" in got[0]["detail"], True)
 
     # Still on at the newest sample: open.
@@ -331,12 +335,23 @@ def t_an_info_rule_is_shown_and_not_sent_unless_asked():
     def stuck(t, r):
         if t >= T0 + dt.timedelta(days=1):
             r["air_temp"] = "71"
-    occs = _detect(_pool(3, edit=stuck))
+    quiet = {"air_serious": 0}
+    occs = _detect(_pool(3, edit=stuck), cfg={"anomaly": {"sensor_stuck": quiet}})
     check("an info anomaly is not notified by default", A.plan(occs, {}, T0), [])
     occs = _detect(_pool(3, edit=stuck),
-                   cfg={"anomaly": {"sensor_stuck": {"notify": True}}})
+                   cfg={"anomaly": {"sensor_stuck": {**quiet, "notify": True}}})
     check("unless the household asked", [k for k, _ in A.plan(occs, {}, T0)],
           ["alert"])
+    # THE AIR SENSOR IS THE EXCEPTION. The freeze alarm reads it, so stuck at
+    # 71 it silences that alarm on the night it matters -- and "info" was
+    # shown on Home, where nobody looks at 2 a.m.
+    occs = _detect(_pool(3, edit=stuck))
+    check("a stuck air sensor is serious and sent by default",
+          ([(o["subject"], o["severity"]) for o in occs if o["rule"] == "sensor_stuck"],
+           [k for k, _ in A.plan(occs, {}, T0)]),
+          ([("air_temp", "serious")], ["alert"]))
+    check("and says the freeze alarm is blind",
+          "freeze alarm reads this sensor" in occs[0]["detail"], True)
 
 
 def t_an_open_serious_anomaly_leads_home():
@@ -345,6 +360,73 @@ def t_an_open_serious_anomaly_leads_home():
     check("an open serious anomaly is a Fix item", [a["pri"] for a in acts], ["fix"])
     html_ = A.section(occs)
     check("the section carries its severity as a word", "Serious" in html_, True)
+
+
+def t_anything_still_running_past_the_set_hours_is_an_alert():
+    """A scene, a light, the sheer: one limit, set on Settings, for every
+    circuit the panel reports -- emailed, not only shown on Home. It was "info"
+    and covered three circuits, so a scene left running all night told nobody."""
+    def lights_and_sheer(hours):
+        def e(t, r):
+            if T0 + dt.timedelta(days=1, hours=18) <= t < (
+                    T0 + dt.timedelta(days=1, hours=18 + hours)):
+                r.update(pool_light="1", sheer="1")
+        return e
+    rows = _pool(3, edit=lights_and_sheer(9))
+    got = [o for o in _detect(rows) if o["rule"] == "left_on"]
+    check("nine hours of a scene's light and sheer: two alerts, serious, sent",
+          sorted((o["subject"], o["severity"], o["notify"]) for o in got),
+          [("pool_light", "serious", True), ("sheer", "serious", True)])
+    check("and it is sent", sorted(k for k, _ in A.plan(got, {}, T0)),
+          ["alert", "alert"])
+    check("seven hours is not past the default eight",
+          [o for o in _detect(_pool(3, edit=lights_and_sheer(7)))
+           if o["rule"] == "left_on"], [])
+
+    def cfg(**kw):
+        return {"anomaly": {"left_on": kw}}
+    check("the hours are the household's",
+          [o for o in _detect(rows, cfg=cfg(hours=10)) if o["rule"] == "left_on"], [])
+    check("lowered, a shorter run counts",
+          len([o for o in _detect(_pool(3, edit=lights_and_sheer(5)), cfg=cfg(hours=4))
+               if o["rule"] == "left_on"]), 2)
+    check("a circuit of its own overrides the one limit",
+          [o["subject"] for o in _detect(rows, cfg=cfg(sheer=0))
+           if o["rule"] == "left_on"], ["pool_light"])
+    check("and 0 stops it", [o for o in _detect(rows, cfg=cfg(hours=0))
+                             if o["rule"] == "left_on"], [])
+
+    def pump_all_day(t, r):
+        if t >= T0 + dt.timedelta(days=1):
+            r.update(pump="1", pump_rpm="2000", pump_watts="600")
+    check("the filter pump's long day is not one, unless asked",
+          ([o for o in _detect(_pool(3, edit=pump_all_day)) if o["rule"] == "left_on"],
+           sorted({o["subject"] for o in _detect(_pool(3, edit=pump_all_day),
+                                                 cfg=cfg(pump=8))
+                   if o["rule"] == "left_on"})),
+          ([], ["pump"]))
+
+    # SETTINGS WRITES IT -- a nested table, which the stray-key guard read as
+    # ("left_on", "hours") against a save that asked for ("anomaly.left_on",
+    # "hours") and refused.
+    import os, tempfile, tomllib
+    from . import server
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "config.toml")
+    with open(path, "w") as f:
+        f.write('[notify]\nemail = true\n\n[access]\nowner = "admin"\n')
+    sec, key, coerce = server.SETTABLE["n_running_hours"]
+    server.edit_toml(path, {(sec, key): coerce("6")})
+    on_disk = tomllib.loads(open(path).read())
+    check("Settings saves the hours", on_disk["anomaly"]["left_on"]["hours"], 6)
+    check("and touches nothing else", on_disk["access"], {"owner": "admin"})
+    check("and the detector reads them",
+          A.settings(on_disk)[0]["left_on"]["hours"], 6.0)
+    check("half an hour is refused, not rounded; 0 is off",
+          (coerce("0.5"), coerce("0"), coerce("73")), (None, 0.0, None))
+    server.edit_toml(path, {(sec, key): coerce("")})
+    check("blank goes back to the default",
+          A.settings(tomllib.loads(open(path).read()))[0]["left_on"]["hours"], 8.0)
 
 
 def t_the_example_config_names_every_rule_and_threshold():
@@ -395,6 +477,16 @@ def _watch_live(needle, replacement):
 def _register():
     from .checks_structure import PROVES
     PROVES.extend([
+        (t_anything_still_running_past_the_set_hours_is_an_alert,
+         _an('    return {c: float(every if p.get(c) is None else p.get(c) or 0) for c in cols}',
+             '    return {c: float(p.get(c) or 0) for c in cols}'),
+         "a scene's light left on all night told nobody: one limit not applied"),
+        (t_anything_still_running_past_the_set_hours_is_an_alert,
+         lambda: __import__("poolhound.checks_structure", fromlist=["x"])._break_live_code(
+             "poolhound/server.py", "poolhound.server",
+             '            changed.add((".".join(k[:-1]), k[-1]) if len(k) >= 2 else k)',
+             '            changed.add(k[-2:] if len(k) >= 2 else k)'),
+         "Settings refused to save the hours: a nested table read as a stray key"),
         (t_an_ordinary_pool_has_no_anomalies,
          _an('            if b - a < dt.timedelta(hours=hours) or b < ctx["since"]:',
              '            if b < ctx["since"]:'),
@@ -461,6 +553,10 @@ def _register():
          _an('        p = {"enabled": True, "notify": spec["severity"] != "info",\n             **spec["params"]}',
              '        p = {"enabled": True, "notify": True,\n             **spec["params"]}'),
          "a stuck air sensor counted undelivered on a server with no desktop"),
+        (t_an_info_rule_is_shown_and_not_sent_unless_asked,
+         _an('            o["notify"] = bool(p.get("notify")) or bool(o.pop("notify_always", False))',
+             '            o["notify"] = bool(p.get("notify"))'),
+         "a stuck air sensor, blinding the freeze alarm, shown on Home and sent nowhere"),
         (t_an_open_serious_anomaly_leads_home,
          _an('            pri="fix" if serious else "watch", title=o["title"],',
              '            pri="watch", title=o["title"],'),

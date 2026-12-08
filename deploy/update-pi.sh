@@ -12,11 +12,14 @@
 # The Pi is NOT reachable from the server and must not be. This runs from a machine
 # on the house LAN, which is the only place that can see both.
 #
-#   ./deploy/update-pi.sh            deploy and restart
-#   ./deploy/update-pi.sh --check    report what is running, change nothing
+#   PI_HOST=<address> ./deploy/update-pi.sh            deploy and restart
+#   PI_HOST=<address> ./deploy/update-pi.sh --check    report, change nothing
+#   sudo PI_HOST=local ./deploy/update-pi.sh           the same, ON the Pi
 #
-# PI_HOST overrides the address; by default it is read from config.toml's
-# [aqualink] host, which is the Pi by definition -- AqualinkD runs on it.
+# PI_HOST is required. PI_USER and PI_KEY default to you and your default
+# ed25519 key; that user needs passwordless sudo on the Pi, which Raspberry Pi
+# OS gives the first user it creates. A Pi that has never been set up is
+# refused: deploy/install-pi.sh does the first install, on the Pi.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,27 +36,26 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 CHECK=0
 [[ "${1:-}" == "--check" ]] && CHECK=1
 
-# The address comes from config.toml rather than this file, for the same reason
-# the server's script takes CHANGE-ME defaults: this repository is meant to be opened,
-# and one household's internal addresses are not part of it.
-if [[ -z "${PI_HOST:-}" ]]; then
-  PI_HOST="$("$SRC/.venv/bin/python" - <<'PY' 2>/dev/null || true
-import sys; sys.path.insert(0, ".")
-from poolhound import config
-site = config.load().get("site") or {}
-# site.pi_host, NOT the old [aqualink] host. That section configured the
-# workstation poller and is deleted; this script had been borrowing it as the
-# Pi's address, which is the exact conflation site.pi_host exists to end --
-# one key meaning "the machine on the pool's LAN" to two readers that wanted
-# different machines. pi_host falls back to host, as it does everywhere else.
-print(site.get("pi_host") or site.get("host") or "")
-PY
-)"
-fi
-[[ -n "$PI_HOST" ]] || die "no Pi address: set PI_HOST, or [site] pi_host in config.toml"
+# The address comes from the environment rather than this file, for the same
+# reason the server's script takes CHANGE-ME defaults: this repository is meant
+# to be opened, and one household's internal addresses are not part of it. It
+# used to fall back to config.toml in the checkout, read with the checkout's
+# venv -- a workstation's copy of the pool's config; the machine that runs this
+# script holds no poolhound state now.
+[[ -n "${PI_HOST:-}" ]] || die "no Pi address: set PI_HOST to the Pi's address on the pool's LAN,
+  or PI_HOST=local to run this on the Pi itself (deploy/install-pi.sh does)"
 
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i "$PI_KEY")
-"${SSH[@]}" "$PI_USER@$PI_HOST" true 2>/dev/null \
+# ON THE PI ITSELF, OR OVER SSH. PI_HOST=local runs every step below in this
+# shell instead of through ssh -- that is how deploy/install-pi.sh, run on
+# the Pi, installs and updates without a second machine or an ssh key. Every
+# step goes through remote(), so the two ways are one script.
+LOCAL=0
+[[ "$PI_HOST" == local ]] && LOCAL=1
+remote() {
+  if (( LOCAL )); then bash -c "$1"; else "${SSH[@]}" "$PI_USER@$PI_HOST" "$1"; fi
+}
+(( LOCAL )) || "${SSH[@]}" "$PI_USER@$PI_HOST" true 2>/dev/null \
   || die "cannot ssh to the Pi as $PI_USER with $PI_KEY at $PI_HOST.
   Set PI_USER / PI_KEY, and note that ssh on macOS does NOT resolve mDNS
   .local names even when ping and dscacheutil do — if $PI_HOST ends in
@@ -65,19 +67,51 @@ c "What is running now"
 # not which commit is deployed. The exact blind spot this script's own header
 # says it exists to close: "the agent sat three weeks behind without anything
 # saying so", and --check could not detect that state.
-state=$("${SSH[@]}" "$PI_USER@$PI_HOST" "systemctl is-active $SVC 2>/dev/null" || echo unknown)
-pi_rev=$("${SSH[@]}" "$PI_USER@$PI_HOST" "cat $DEST/REVISION 2>/dev/null" | tr -d '\r' | tail -1)
+# `|| true` INSIDE the command: systemctl answers "inactive" with exit 3, and
+# a Pi that has never been installed has no REVISION for cat to read -- under
+# pipefail either failure ended the whole script before it said anything.
+state=$(remote "systemctl is-active $SVC 2>/dev/null || true" | tr -d '\r' | tail -1)
+state="${state:-unknown}"
+pi_rev=$(remote "cat $DEST/REVISION 2>/dev/null || true" | tr -d '\r' | tail -1)
 want_rev="$(git -C "$SRC" describe --always --dirty --tags 2>/dev/null || echo unknown)"
 printf '  service  : %s/%s\n' "$state" \
-  "$("${SSH[@]}" "$PI_USER@$PI_HOST" "systemctl is-enabled $SVC 2>/dev/null" || echo unknown)"
+  "$(remote "systemctl is-enabled $SVC 2>/dev/null || true" | tr -d '\r' | tail -1)"
 printf '  deployed : %s\n' "${pi_rev:-(no REVISION — deploy again to stamp it)}"
 printf '  here     : %s\n' "$want_rev"
+
+# THE PI'S PYTHON IS DEBIAN'S, not the image's and not a venv: the unit runs
+# /usr/bin/python3, which is 3.13 on trixie and whatever the next release makes
+# it after that. The gates run on the image's 3.12 and hold the source to
+# config.MIN_PYTHON, so the Pi is the one interpreter nothing here had ever
+# named. Asked of the same path the unit's ExecStart names, and refused below
+# the floor -- in a deploy as well as --check, because shipping code to an
+# interpreter that cannot parse it stops the agent at the restart below.
+pi_py=$(remote \
+  "/usr/bin/python3 -c 'import sys; print(\"%d.%d\" % sys.version_info[:2])'" 2>/dev/null \
+  | tr -d '\r' | tail -1)
+min_py=$(sed -nE 's/^MIN_PYTHON = \(([0-9]+), ([0-9]+)\)$/\1.\2/p' "$SRC/poolhound/config.py")
+printf '  python   : %s (the floor is %s)\n' "${pi_py:-unknown}" "${min_py:-unknown}"
+py_ok=0
+if [[ "$pi_py" =~ ^([0-9]+)\.([0-9]+)$ ]] && [[ "$min_py" =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+  read -r pma pmi <<<"${pi_py/./ }"
+  read -r fma fmi <<<"${min_py/./ }"
+  (( pma > fma || (pma == fma && pmi >= fmi) )) && py_ok=1
+fi
+if (( ! py_ok )); then
+  msg="the Pi's /usr/bin/python3 is '${pi_py:-unknown}', below poolhound's floor of ${min_py:-unknown} (config.MIN_PYTHON)"
+  (( CHECK )) || die "$msg — refusing to ship code it cannot run"
+fi
 
 if (( CHECK )); then
   # And --check now ASSERTS. It exited 0 whether the service was active, failed
   # or absent, having printed facts and judged none of them.
   fails=0
   [[ "$state" == "active" ]] || { warn "the agent is '$state', not running"; fails=$((fails+1)); }
+  if (( py_ok )); then
+    ok "the Pi's python $pi_py is at or above the floor ($min_py)"
+  else
+    warn "$msg"; fails=$((fails+1))
+  fi
   if [[ -z "$pi_rev" ]]; then
     warn "the Pi carries no REVISION — cannot tell which code is running there"
     fails=$((fails+1))
@@ -105,7 +139,7 @@ if (( CHECK )); then
   # one question neither script asked was whether the Pi and the server agree about
   # the token — which is the difference between "the agent is down" and "the
   # agent is being refused".
-  pi_fp=$("${SSH[@]}" "$PI_USER@$PI_HOST" \
+  pi_fp=$(remote \
     "cd $DEST 2>/dev/null && python3 -c \"from poolhound import vault; print(vault.agent_token_fingerprint() or '')\"" \
     2>/dev/null | tr -d '\r' | tail -1)
   if [[ -z "$pi_fp" ]]; then
@@ -128,7 +162,7 @@ if (( CHECK )); then
   #
   # The remote end emits one parseable line so the judging happens here, where
   # the other checks are, rather than being buried in a nested quoting level.
-  telem=$("${SSH[@]}" "$PI_USER@$PI_HOST" "
+  telem=$(remote "
     curl -fsS --max-time 8 http://127.0.0.1:8000/api/devices 2>/dev/null \
       | python3 -c \"
 import json,sys
@@ -165,10 +199,38 @@ print('TELEM|' + '|'.join(str(p.get(k, '')) for k in ('Pump_RPM','Pump_Watts','P
   exit $(( fails > 0 ))
 fi
 
+# A FIRST INSTALL IS NOT AN UPDATE. The agent's unit reads
+# /etc/poolhound/agent.env and runs as the poolhound user, and neither is
+# something this script makes up: the server's address and the agent token
+# are the owner's to give. install-pi.sh asks for them, on the Pi.
+if ! remote "test -f /etc/poolhound/agent.env && id -u poolhound >/dev/null 2>&1"; then
+  die "this Pi has never been set up for poolhound (no /etc/poolhound/agent.env or no
+  poolhound user). On the Pi, in a clone of this repository:
+    sudo ./deploy/install-pi.sh"
+fi
+
 c "Backing up the current install"
-"${SSH[@]}" "$PI_USER@$PI_HOST" \
-  "sudo tar czf /tmp/poolhound-pre-\$(date +%Y%m%d-%H%M%S).tgz -C \$(dirname $DEST) \$(basename $DEST)"
-ok "backup written to /tmp on the Pi"
+# IN A ROOT-OWNED 0700 DIRECTORY, NOT /tmp. /tmp is world-writable, and the
+# pruning below runs as root: any local account could plant a name there and
+# have root act on it. Here only root can create anything. It is on the SD
+# card -- one small tarball per deploy, three kept -- which is a cost worth
+# paying for a step back from a bad deploy. To restore:
+#   sudo tar xzf /var/backups/poolhound/poolhound-pre-<stamp>.tgz -C /opt
+BKDIR="${PI_BACKUP_DIR:-/var/backups/poolhound}"
+# NOTHING TO BACK UP ON A FIRST INSTALL, and tar of a missing directory fails
+# the whole run.
+if remote "test -d $DEST"; then
+remote \
+  "sudo install -d -m 0700 -o root -g root '$BKDIR' && sudo tar czf '$BKDIR'/poolhound-pre-\$(date +%Y%m%d-%H%M%S).tgz -C \$(dirname $DEST) \$(basename $DEST)"
+# AND ONLY THE NEWEST THREE ARE KEPT, chosen with NUL-separated names from
+# find -- never by parsing ls -- and only among root-owned regular files with
+# our own name, so nothing in the directory can steer what root deletes.
+remote \
+  "sudo find '$BKDIR' -maxdepth 1 -type f -user root -name 'poolhound-pre-*.tgz' -printf '%T@ %p\\0' | sort -zrn | tail -zn +4 | cut -zd' ' -f2- | xargs -0r sudo rm -f --"
+ok "backup written to $BKDIR on the Pi (the newest three are kept)"
+else
+  ok "first install: nothing to back up yet"
+fi
 
 c "Stamping the revision"
 # So the agent can say what it is running and --check can compare it. Written
@@ -184,12 +246,32 @@ ok "$REV"
 c "Shipping the source"
 # Same exclusions as the server's deploy, plus the screenshots: the Pi runs the agent
 # and never renders a page, so the images are dead weight on an SD card.
-rsync -az --delete --rsync-path="sudo rsync" \
-  -e "ssh -o BatchMode=yes -i $PI_KEY" \
-  --exclude '.git' --exclude '.venv' --exclude 'data' --exclude 'site' \
-  --exclude '__pycache__' --exclude '*.pyc' --exclude 'config/config.toml' \
-  --exclude 'docs/screenshots' \
-  "$SRC/" "$PI_USER@$PI_HOST:$DEST/"
+#
+# AND WHAT A WORKSTATION HOLDS THAT THE PI MUST NOT. .claude/ is this
+# machine's session state and worktrees -- whole copies of the repository;
+# deploy/server.env is the deployment's own facts, gitignored on purpose; and
+# a stray REVISION.* is a stamp from some other deploy. REVISION itself, the
+# file written just above, is the one that ships.
+#
+# --no-owner --no-group: -a carries the WORKSTATION's uid and gid (501:20 on
+# a Mac) onto the Pi, where they name some other account or none. As root
+# (--rsync-path sudo) the receiver then chowns every file to them. Without
+# the two flags the files belong to root, who runs the copy.
+EXCLUDES=(--exclude '.git' --exclude '.venv' --exclude 'data' --exclude 'site'
+          --exclude '__pycache__' --exclude '*.pyc' --exclude 'config/config.toml'
+          --exclude 'docs/screenshots' --exclude '.claude' --exclude 'deploy/server.env'
+          --exclude 'deploy/.env' --exclude 'deploy/agent.token' --exclude 'REVISION?*')
+if (( LOCAL )); then
+  # A clone made AT the install directory would be synced onto itself, and
+  # --delete would then remove what the excludes protect.
+  [[ "$(cd "$SRC" && pwd -P)" != "$(mkdir -p "$DEST" && cd "$DEST" && pwd -P)" ]] \
+    || die "this checkout is $DEST itself; clone it anywhere else and run it from there"
+  rsync -a --no-owner --no-group --delete "${EXCLUDES[@]}" "$SRC/" "$DEST/"
+else
+  rsync -az --no-owner --no-group --delete --rsync-path="sudo rsync" \
+    -e "ssh -o BatchMode=yes -i $PI_KEY" "${EXCLUDES[@]}" \
+    "$SRC/" "$PI_USER@$PI_HOST:$DEST/"
+fi
 ok "source on the Pi"
 
 c "Installing the systemd units"
@@ -207,19 +289,22 @@ c "Installing the systemd units"
 # install(1) wants to set the mode itself.
 for unit in poolhound-agent.service poolhound-agent-ensure.service \
             poolhound-agent-ensure.timer; do
-  "${SSH[@]}" "$PI_USER@$PI_HOST" \
+  remote \
     "sudo install -m 0644 -o root -g root '$DEST/deploy/$unit' \
        '/etc/systemd/system/$unit'"
   ok "$unit"
 done
-"${SSH[@]}" "$PI_USER@$PI_HOST" "sudo systemctl daemon-reload"
+remote "sudo systemctl daemon-reload"
 
 # THE HEALER IS ENABLED HERE, not assumed. A timer that is shipped and never
 # enabled is the same class of defect as a unit that is in the tree and never
 # installed.
-"${SSH[@]}" "$PI_USER@$PI_HOST" \
+remote \
   "sudo systemctl enable --now poolhound-agent-ensure.timer" >/dev/null 2>&1
-tstate=$("${SSH[@]}" "$PI_USER@$PI_HOST" \
+# And the agent itself, so a boot starts it at once rather than at the timer's
+# first tick. A Pi set up by hand had this done by hand; a fresh one did not.
+remote "sudo systemctl enable $SVC" >/dev/null 2>&1 || true
+tstate=$(remote \
   "systemctl is-active poolhound-agent-ensure.timer" 2>/dev/null || echo unknown)
 [[ "$tstate" == "active" ]] \
   && ok "the ensure timer is $tstate — a stopped agent is started within 5 min" \
@@ -229,13 +314,13 @@ tstate=$("${SSH[@]}" "$PI_USER@$PI_HOST" \
 # of the file. systemd only reports it at boot, so this reads the current
 # boot's journal: a deleted job leaves `inactive (dead)` with Result=success,
 # which is indistinguishable from "nobody asked for it" at a glance.
-if "${SSH[@]}" "$PI_USER@$PI_HOST" \
+if remote \
      "journalctl -b --no-pager 2>/dev/null | grep -q 'ordering cycle.*$SVC'"; then
   # A CYCLE IS REPORTED ONCE, AT BOOT, AND NEVER WITHDRAWN. So this says
   # nothing about whether the unit just installed still has the problem --
   # and reporting it the same way either way would mean every deploy between
   # the fix and the next reboot looked like the fix had failed.
-  if "${SSH[@]}" "$PI_USER@$PI_HOST" \
+  if remote \
        "grep -qE '^After=.*aqualinkd' /etc/systemd/system/$SVC.service"; then
     warn "ORDERING CYCLE on $SVC this boot — its start job was DELETED, and the"
     warn "  unit just installed still orders behind aqualinkd.service, which is"
@@ -252,12 +337,12 @@ else
 fi
 
 c "Restarting the agent"
-"${SSH[@]}" "$PI_USER@$PI_HOST" "sudo systemctl restart $SVC"
+remote "sudo systemctl restart $SVC"
 sleep 5
-state=$("${SSH[@]}" "$PI_USER@$PI_HOST" "systemctl is-active $SVC" 2>/dev/null || echo unknown)
+state=$(remote "systemctl is-active $SVC" 2>/dev/null || echo unknown)
 [[ "$state" == "active" ]] && ok "agent is $state" || die "agent is $state — check journalctl -u $SVC"
 
 c "Verifying"
-"${SSH[@]}" "$PI_USER@$PI_HOST" "sudo journalctl -u $SVC --since '-30 seconds' --no-pager | tail -4 | sed 's/^/    /'"
+remote "sudo journalctl -u $SVC --since '-30 seconds' --no-pager | tail -4 | sed 's/^/    /'"
 warn "the next sample is the proof: check pump_rpm and pump_watts are populated"
 c "Done."

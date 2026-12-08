@@ -12,17 +12,18 @@ referenced by path, so config.toml stays safe to read and diff.
 """
 import os, shutil, sys
 
-# tomllib arrived in Python 3.11. The system python on macOS is 3.9, and a
-# launchd job that resolves `env python3` gets whatever PATH it inherited at
-# bootstrap — which is not necessarily the python that was used to install
-# anything. Failing here with the reason beats failing later with an import
-# traceback in a log nobody is reading.
+# tomllib arrived in Python 3.11. The Pi runs /usr/bin/python3 (3.13 on trixie)
+# and the server's image 3.12; a host whose python is older fails here with the
+# reason rather than later with an import traceback in a log nobody is reading.
+#
+# MIN_PYTHON IS THE PROMISE, and checks_parity holds every source file to it:
+# a 3.12 or newer interpreter compiles syntax 3.11 refuses without a word.
+MIN_PYTHON = (3, 11)
 try:
     import tomllib
 except ModuleNotFoundError:
-    sys.exit(f"poolhound needs Python 3.11 or newer for tomllib; this is "
-             f"{sys.version.split()[0]} at {sys.executable}. Point the launchd "
-             f"job at the project's .venv/bin/python.")
+    sys.exit(f"poolhound needs Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} or newer for tomllib; this is "
+             f"{sys.version.split()[0]} at {sys.executable}.")
 
 DEFAULTS = {
     "waterguru": {"credentials": "~/.waterguru"},
@@ -51,14 +52,43 @@ DEFAULTS = {
 #
 # It is NOT read from config.toml. A zone that could differ per install would
 # be a zone that silently differs from the one the container runs in, and the
-# failure mode is a wrong lab quoted with no error anywhere. An install
-# elsewhere changes this constant and the two deploy files together, and the
-# check holds them to each other.
+# failure mode is a wrong lab quoted with no error anywhere.
+#
+# IT IS READ FROM THE PROCESS'S OWN TZ, which is the one thing guaranteed to be
+# the zone the process runs in -- the property everything above depends on. It
+# was a constant, and an install anywhere but the Pacific had to edit the
+# source and two deploy files to get its own days; now deploy/install.sh sets
+# TZ in the stack's .env (both containers read it) and install-pi.sh sets
+# POOLHOUND_TZ in the agent's environment (see _deploy_tz for why not TZ). A TZ that is not a zone name this Python knows
+# -- unset, a POSIX rule string, a typo -- falls back to the default, which is
+# what the Dockerfile and compose.poolhound.yml pin and what
+# checks_gates.t_the_deployment_pins_the_pools_timezone() holds them to.
 #
 # MEASURED: the first CI run — on a UTC runner — failed four cases that pass on
 # a Pacific workstation. The product was right both times; the suite was
 # assuming the host's zone was the pool's.
-DEPLOY_TZ = "America/Los_Angeles"
+DEFAULT_TZ = "America/Los_Angeles"
+
+
+def _deploy_tz(env=None):
+    import re
+    from zoneinfo import ZoneInfo
+    env = os.environ if env is None else env
+    # POOLHOUND_TZ FIRST, for the Pi. Setting TZ in the agent's environment
+    # would move the agent's own clock into the pool's zone, and
+    # agent.tz_mismatch(), which exists to notice the PI's system zone
+    # differing from the pool's, would then compare the zone with itself.
+    z = (env.get("POOLHOUND_TZ") or env.get("TZ") or "").strip().lstrip(":")
+    if z and re.fullmatch(r"UTC|[A-Za-z]+(/[A-Za-z0-9_+-]+)+", z):
+        try:
+            ZoneInfo(z)
+            return z
+        except (ValueError, OSError, KeyError):
+            pass
+    return DEFAULT_TZ
+
+
+DEPLOY_TZ = _deploy_tz()
 
 def _deep_merge(base, over):
     out = dict(base)
@@ -128,24 +158,6 @@ def missing_runtime_assets(root_dir=None):
     base = root_dir or root()
     return sorted(rel for rel in RUNTIME_ASSETS
                   if not os.path.exists(os.path.join(base, *rel.split("/"))))
-
-
-def on_deployment():
-    """Is this the host the collectors actually run on?
-
-    THE SAME MARKER refuse_off_deployment() turns on, and for the same reason:
-    POOLHOUND_DATA is set by the image and not by a checkout, so it is already
-    what distinguishes a durable deployment from a scratch directory
-    everywhere else in this product.
-
-    It is asked here because "is this job installed" is only a question the
-    host running the job can answer. Settings used to branch on
-    vault.keyvault_name() instead and then check the filesystem regardless, so
-    a workstation -- where no collector may run at all, by design -- was told
-    in a red warning that "nothing is collecting on that schedule". True, and
-    not a fault: the server is collecting, and this host cannot see it.
-    """
-    return bool(os.environ.get("POOLHOUND_DATA"))
 
 
 def refuse_off_deployment(tool):
@@ -389,6 +401,52 @@ HISTORY_FILES = ("samples.csv", "readings.csv", "leslies.csv", "lab.csv",
                  # doses, and nothing re-measures it -- so it is history, and
                  # bin/backup takes it because it reads this list.
                  "stock.csv")
+
+# EVERYTHING bin/backup TAKES, and the one place that list lives.
+#
+# The history above, plus what is a record of what we DID or CHOSE rather than
+# what we measured -- and nothing re-creates any of it. bin/backup had its own
+# EXTRA tuple beside this module, and schedules.json and scenes.json -- a
+# person's schedules and scenes, saved through the page -- were in neither.
+#
+# weather.csv is here although Open-Meteo would serve most of it again: the UV
+# index on an archive day is CARRIED from the forecast model, which only
+# answers for the last 92 days, so that column is not re-fetchable once it ages
+# out. It is deliberately NOT in HISTORY_FILES; weather.py says why.
+# HOW LONG bin/backup KEEPS ITS TARBALLS: every one from the last KEEP_DAYS
+# days, then the newest of each of the last KEEP_WEEKS ISO weeks and
+# KEEP_MONTHS months. Here rather than in bin/backup because the Safety &
+# privacy tab states it, and a page cannot import a script: it said "thirty
+# days" while the job kept a year.
+BACKUP_KEEP_DAYS = 30
+BACKUP_KEEP_WEEKS = 8
+BACKUP_KEEP_MONTHS = 12
+
+DURABLE_FILES = HISTORY_FILES + (
+    "corrections.csv", "audit.csv", "runs.csv", "wg_targets.csv",
+    "pool_shape.json", "config.toml", "weather.csv", "maintenance.csv",
+    "schedules.json", "scenes.json",
+)
+
+# EVERY OTHER FILE A WRITER NAMES, AND WHY A BACKUP LEAVES IT OUT. Decided one
+# by one: checks_review_deploy compares the file names in the source with these
+# two lists, so a new file arrives with a decision rather than a gap.
+NOT_BACKED_UP = {
+    "panel_schedules.json": "a snapshot of the panel's own programs; the Pi "
+                            "sends it again on every change and reconnect",
+    "ask-budget.json": "an hour's spending window; unreadable state fails open",
+    "sync_state.json": "a runtime fingerprint the next sync recomputes",
+    ".watch-state.json": "what has been alerted; a restored copy would replay "
+                         "or suppress alerts, and losing it re-alerts once",
+    ".mail-held.json": "mail held during a pause; transient by design",
+    "pi_settings.json": "on the Pi, not in this data directory",
+    "pi_on_since.json": "on the Pi, not in this data directory",
+    "guard.json": "the Pi agent's interlocks, on tmpfs by design",
+    "activity.json": "the Pi agent's activity list, on tmpfs by design",
+    "config.example.toml": "the shipped template, in the image",
+    "pda-program-screens.json": "a fixture in the package, not data",
+}
+
 
 def has_history(data):
     """True when `data` holds any file that only a running pool produces."""

@@ -23,6 +23,7 @@ WHAT IS DELIBERATELY NOT HERE
 import datetime as dt, html, math, os
 from . import chemicals as CH
 from . import config, style
+from .markup import esc        # the one owner; see markup.py
 
 CFG  = config.load()
 SITE = config.site_dir(CFG)
@@ -108,11 +109,14 @@ def ch_clause(ch, band):
         return (", which is a bonus on a pool low in calcium and a cost on one "
                 "that is already high — no calcium reading is on file, so this "
                 "one cannot say which")
+    # On the public build the calcium is the reference pool's, and saying
+    # "this pool's measured" about it would be a claim about nobody's water.
+    whose = "the reference pool's" if PUBLIC else "this pool's measured"
     if band and ch < band[0]:
-        return f", which at this pool's measured {ch:.0f} ppm is a bonus rather than a cost"
+        return f", which at {whose} {ch:.0f} ppm is a bonus rather than a cost"
     if band and ch > band[2]:
-        return f", which at this pool's measured {ch:.0f} ppm is a cost, not a bonus"
-    return f", which at this pool's measured {ch:.0f} ppm is neither much help nor much harm"
+        return f", which at {whose} {ch:.0f} ppm is a cost, not a bonus"
+    return f", which at {whose} {ch:.0f} ppm is neither much help nor much harm"
 
 
 def spillover_clause():
@@ -654,7 +658,11 @@ def card(f):
     from .render import verdict
     state, arrow = verdict(v, band)
     shown = fmt.format(v) if v is not None else "—"
-    return f'''<article class="fac" id="{f["key"]}">
+    # On the public build the figure is the reference pool's, so its verdict
+    # is an example of how a reading is judged, not an alarm: data-example
+    # keeps the tab strip from putting a red dot on a pool nobody owns.
+    example = " data-example" if PUBLIC else ""
+    return f'''<article class="fac" id="{f["key"]}"{example}>
   <div class="fhead">
     <h3>{html.escape(f["name"])}</h3>
     <div class="fnow">
@@ -723,8 +731,6 @@ def matrix():
     return (f'<div class="scroll"><table class="mx"><thead><tr><th></th>{head}</tr></thead>'
             f'<tbody>{"".join(body)}</tbody></table></div>')
 
-def esc(v):
-    return html.escape(str(v if v is not None else ""))
 
 def dose_gap_reading(ratio, gal, ta):
     """The two other explanations for a dose that missed its prediction.
@@ -777,6 +783,13 @@ def dose_response_block(latest):
     textbook figures applied to an estimated volume — plausible, unverified, and
     quietly wrong in whichever direction this particular pool happens to differ.
     """
+    if PUBLIC:
+        # This household's doses and the readings after them. Not read at all
+        # on the public build, for the reason panel() gives.
+        return ('<div class="card"><p class="empty">Each dose logged on this '
+                'pool\u2019s private dashboard is paired here with the reading '
+                'that followed it. That record is this household\u2019s, so it '
+                'is shown only once signed in.</p></div>')
     chems = rows("chemicals.csv")
     readings = rows("readings.csv")
     if not chems or not readings:
@@ -927,7 +940,7 @@ def cell_ph_block(latest, TG):
                     f'will stop.</p>')
 
     obs = ""
-    if ceiling and ph is not None:
+    if ceiling and ph is not None and not PUBLIC:
         near = ph >= ceiling - 0.25
         obs = (f'<p class="v-why"><b>Where this pool is.</b> pH {ph:.2f} against a ceiling '
                f'near {ceiling:.1f}. ' + (
@@ -937,7 +950,7 @@ def cell_ph_block(latest, TG):
                "cell is not the only driver.") + "</p>")
 
     caveat = ""
-    if fc is not None and fc > 4:
+    if fc is not None and fc > 4 and not PUBLIC:
         caveat = (f'<p class="v-warn"><b>One caution before reading anything into a pH '
                   f'change.</b> Free chlorine is {fc:.1f} ppm, and a high chlorine level '
                   f'biases a phenol-red pH reading <em>upward</em> — the dye is bleached and '
@@ -975,6 +988,10 @@ def _lsi_cell(res):
 # as not being anybody's pool.
 REFERENCE_POOL = {"ph": 7.5, "ch": 300.0, "ta": 100.0, "cya": None, "tds": 1000.0}
 REFERENCE_TEMPS = (55.0, 84.0, 104.0)
+# The reference pool's size, for the public build's dose figures and the
+# browser catalogue. The same notional 15,000 gal pool_ref() names, so the
+# sentences between the figures describe the pool the figures are for.
+REFERENCE_GALLONS = 15000.0
 
 def saturation_reference():
     """What the index is, how it is computed here, and what temperature does.
@@ -1108,7 +1125,11 @@ def record_note():
     """What the stored readings actually support, as opposed to what would be
     satisfying to conclude. Written from the files rather than as prose, so it
     stops being wrong the moment more data arrives.
+
+    Nothing on the public build: the files are this household's readings.
     """
+    if PUBLIC:
+        return ""
     rs = rows("readings.csv")
     seen, uniq = set(), []
     for r in rs:
@@ -1198,31 +1219,65 @@ def _ask(private, public_alt):
     return public_alt if PUBLIC else private
 
 def panel(public=False):
-    global PUBLIC
+    """The Pool chemistry tab. On the public build, about the reference pool.
+
+    THE REFERENCE MATERIAL IS PUBLIC AND THIS HOUSEHOLD'S NUMBERS ARE NOT --
+    the reasoning that moved Home behind the sign-in. This tab used to read the
+    labs on both builds, so every anonymous visitor got the latest alkalinity,
+    calcium and lab date ("Leslie's 2026-11-07", "this pool's measured 300"),
+    the configured volume, the logged doses and the pod's free-chlorine trend.
+    The saturation section already worked from REFERENCE_POOL in public; the
+    rest of the tab now does too, and reads no CSV at all to do it.
+    """
+    global PUBLIC, GAL, GAL_SET, EST, V, TA, TA_SET
     PUBLIC = public
+    if not public:
+        return _panel(False)
+    # The dose helpers read these module globals, so the reference pool is put
+    # in their place for the length of this render and then restored.
+    held = (GAL, GAL_SET, EST, V, TA, TA_SET)
+    GAL, GAL_SET, EST = REFERENCE_GALLONS, False, False
+    V, TA, TA_SET = GAL / 10000.0, REFERENCE_POOL["ta"], True
+    try:
+        return _panel(True)
+    finally:
+        GAL, GAL_SET, EST, V, TA, TA_SET = held
+        PUBLIC = False
+
+
+def _panel(public):
     # newest MEASURED, not last appended, and all three sources — the same
     # reconciliation render.build() does. This page and Home read the same CSVs
     # and must not be able to disagree about what the current alkalinity is;
     # keeping a second, shorter version of the selection here is exactly how
     # they would.
     from .render import newest
-    readings = rows("readings.csv")
-    lab      = rows("lab.csv")        # WaterGuru — mailed-in sample, their lab
-    leslies  = rows("leslies.csv")    # Leslie's — bench photometer, in store
-    manual   = rows("manual.csv")     # a kit, strips, another store
-    wg_lab   = newest(lab)
-    photo    = newest(leslies)
-    byhand   = newest(manual)
-    LAB      = best_lab((wg_lab, "WaterGuru"), (photo, "Leslie's"),
-                        (byhand, "By hand"))
-
-    latest = dict(newest(readings))
-    latest.update({k: v["value"] for k, v in LAB.items()})
+    if public:
+        LAB, photo = {}, {}
+        latest = {k: REFERENCE_POOL[k] for k in ("ph", "ch", "ta")}
+    else:
+        readings = rows("readings.csv")
+        lab      = rows("lab.csv")        # WaterGuru — mailed-in sample, their lab
+        leslies  = rows("leslies.csv")    # Leslie's — bench photometer, in store
+        manual   = rows("manual.csv")     # a kit, strips, another store
+        wg_lab   = newest(lab)
+        photo    = newest(leslies)
+        byhand   = newest(manual)
+        LAB      = best_lab((wg_lab, "WaterGuru"), (photo, "Leslie's"),
+                            (byhand, "By hand"))
+        latest = dict(newest(readings))
+        latest.update({k: v["value"] for k, v in LAB.items()})
     TG = targets(LAB, POOL.get("sanitiser"), photo.get("sanitizer", ""))
     F = factors(latest, TG)
 
     src_line = ""
-    if LAB:
+    if public:
+        rp = REFERENCE_POOL
+        src_line = (f"a handbook reference pool (pH {rp['ph']:.1f}, calcium "
+                    f"{rp['ch']:.0f}, alkalinity {rp['ta']:.0f}, "
+                    f"{REFERENCE_GALLONS:,.0f} gal), not this household's water, "
+                    f"whose readings are on the signed-in page")
+    elif LAB:
         by = {}
         for k, v in LAB.items(): by.setdefault(v["source"], []).append(v["measured"][:10])
         src_line = " · ".join(f"{s} {sorted(d)[-1]}" for s, d in by.items())
@@ -1267,7 +1322,9 @@ def panel(public=False):
         # measured {fc} ppm" with fc defaulted to 0, so a pool with no free
         # chlorine reading was told it had none — the most alarming number this
         # product can print, manufactured from a blank cell.
-        if fc is None:
+        if fc is None and public:
+            fc_clause = ""
+        elif fc is None:
             fc_clause = (" There is no free-chlorine reading on file, so how much "
                          "of it is actually working cannot be said.")
         else:
@@ -1321,6 +1378,9 @@ def panel(public=False):
                             "grout rather than deposit it." if proj < CH.LSI_BALANCED[0]
                             else ", which the plaster can live with.")
                          + " See the saturation section for the cold and the spa.")
+        elif public:
+            si_clause = (" The saturation section below shows what temperature "
+                         "alone does to this same reference water.")
         elif si_now is None:
             si_clause = (" No saturation index has been reported, so where pH 7.4 "
                          "would leave the water cannot be projected.")
@@ -1385,6 +1445,9 @@ def panel(public=False):
         # been told nothing — the single most prominent fabricated number on the
         # page, directly above prose calling it "this pool".
         vol_badge=(f'<div class="vol"><b>{GAL:,.0f} gal</b>'
+                   f'<span>a reference pool, not this one</span></div>'
+                   if public else
+                   f'<div class="vol"><b>{GAL:,.0f} gal</b>'
                    f'<span>{" (estimated)" if EST else ""}</span></div>'
                    if GAL_SET else
                    '<div class="vol"><b>volume not set</b>'
@@ -1393,7 +1456,10 @@ def panel(public=False):
         # how big this pool is. On an install that has not, the table below IS a
         # generic chart for a notional 15,000 gallon pool — asserting otherwise
         # is the one claim on this page that would be flatly false.
-        dose_basis=(f"Computed from {GAL:,.0f} gallons"
+        dose_basis=(f"Computed for a reference {GAL:,.0f} gallon pool at "
+                    f"alkalinity {TA:.0f}, not this household's water."
+                    if public else
+                    f"Computed from {GAL:,.0f} gallons"
                     f"{' (estimated)' if EST else ''}, not copied from a generic "
                     f"chart." if GAL_SET else
                     "No pool volume has been set, so the amounts below are for a "
@@ -1403,7 +1469,11 @@ def panel(public=False):
         # "somebody estimated it" are different facts, and branching on EST
         # alone printed the second one directly under a badge reading "volume
         # not set" — the page asserting both at once, in adjacent elements.
-        est_note=(("No volume has been set at all, so there is nothing below to "
+        est_note=(("Every figure on this tab is for the reference pool named "
+                   "below. Signed in, the same tab is computed from this "
+                   "pool's own volume and lab results.")
+                  if public else
+                  ("No volume has been set at all, so there is nothing below to "
                    "be uncertain about in the usual way: the amounts are for a "
                    "notional 15,000 gallon pool. Set the volume in Settings and "
                    "they start describing this water."
@@ -1471,6 +1541,9 @@ EXTRA_CSS = """
 .dn { font-size:13px; font-weight:600; }
 .str { font-size:10.5px; color:var(--ink3); text-transform:uppercase;
   letter-spacing:.05em; display:inline-flex; align-items:center; gap:5px; }
+/* The phone's small-print floor, as style.py sets it for the rest of the
+   page: 12px for uppercase labels. */
+@media (max-width:640px) { .ud h4, .str { font-size:12px; } }
 .bars { display:inline-flex; gap:2px; }
 .bars i { width:4px; height:9px; border-radius:1px; background:var(--line);
   display:inline-block; }
@@ -1535,7 +1608,10 @@ moving.</p>
   <a href="#saturation">Saturation index</a>
 </div>
 
-<section>@@cards@@</section>
+<section>
+  <h2>The six measures</h2>
+  @@cards@@
+</section>
 
 <section id="dose-response">
   <h2>What your doses actually did</h2>

@@ -37,6 +37,7 @@ class CommandQueue:
         self._acks = collections.OrderedDict()
         self._log = collections.deque(maxlen=HISTORY)
         self._recent = []              # command timestamps, for the rate limit
+        self._recent_off = []          # the same for OFFs, a bucket of their own
         self._evicted = 0              # subscribers dropped at the cap
 
     # ----------------------------------------------------------- subscribers
@@ -136,14 +137,22 @@ class CommandQueue:
             # down the SSE stream to the house, where every command is dropped
             # but every command still had to be carried. The internet-facing
             # side should not rely on the far end to stop a flood.
+            #
+            # An OFF counts in a bucket of its own, with three times the room:
+            # a flood of ONs must never be able to hold back the press that
+            # stops something, and an OFF flood is still bounded for the link.
             now = time.time()
-            self._recent = [t for t in self._recent if now - t < C.RATE_WINDOW_S]
-            if len(self._recent) >= C.RATE_LIMIT:
+            off = C.is_off(cmd)
+            attr = "_recent_off" if off else "_recent"
+            limit = C.RATE_LIMIT * (3 if off else 1)
+            recent = [t for t in getattr(self, attr) if now - t < C.RATE_WINDOW_S]
+            if len(recent) >= limit:
                 raise C.Refused(
-                    f"more than {C.RATE_LIMIT} commands in {C.RATE_WINDOW_S} seconds. "
+                    f"more than {limit} commands in {C.RATE_WINDOW_S} seconds. "
                     f"Something is pressing buttons faster than a person would, so "
                     f"the rest are being held back.")
-            self._recent.append(now)
+            recent.append(now)
+            setattr(self, attr, recent)
 
             for q in list(self._subs):
                 try:

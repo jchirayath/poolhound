@@ -34,6 +34,7 @@ import threading
 import time
 
 from . import commands as C, scenes as SC, schedule as S, sync as SY, syncdefs as SD
+from .httpread import JSON_CAP, read_capped
 
 SETTINGS = "pi_settings.json"
 ON_SINCE = "pi_on_since.json"
@@ -104,6 +105,16 @@ class Runner:
         self.lock = threading.Lock()           # one command at a time, from anywhere
         self.wake = threading.Event()          # something changed: sync
         self.stop = threading.Event()
+        # EVERYTHING OFF CANCELS WHAT IS UNDER WAY. Bumped the moment an
+        # all_off arrives, before it waits for the lock; a scene or a tick that
+        # began under an older epoch sends no further ON. Without it a scene
+        # half-way through -- pump, then the spa, then the heater -- carried on
+        # after "everything off" and lit the spa again.
+        self.epoch = 0
+        self._epoch_lock = threading.Lock()
+        self._tick_epoch = None
+        self._failing = False
+        self._cfg = (None, {})
         self.health = {"started": None, "last_tick": None, "ticks": 0, "errors": 0,
                        "last_error": None, "last_sync": None, "sync_error": None}
         os.makedirs(_data(), exist_ok=True)
@@ -112,8 +123,25 @@ class Runner:
     # ------------------------------------------------------------ settings
     def cfg(self):
         """The settings the server last sent (circuit names, auto-off and
-        max-on hours), or {} -- the built-in defaults -- on a Pi without one."""
-        return _read_json(SETTINGS, {})
+        max-on hours), or {} -- the built-in defaults -- on a Pi without one.
+
+        READ AGAIN ONLY WHEN THE FILE CHANGED. One command asked for it four or
+        five times, each an open and a parse on the SD card's filesystem. Keyed
+        on inode, size and mtime: the file is only ever replaced atomically, so
+        a new copy is a new inode. A deep copy each time, so no caller can edit
+        what the next one reads.
+        """
+        import copy
+        try:
+            st = os.stat(os.path.join(_data(), SETTINGS))
+            key = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            key = None
+        if key is None:
+            return {}
+        if self._cfg[0] != key:
+            self._cfg = (key, _read_json(SETTINGS, {}))
+        return copy.deepcopy(self._cfg[1])
 
     # ------------------------------------------------------------ commands
     def _took(self, cmd):
@@ -125,42 +153,77 @@ class Runner:
             return False
         return S.panel_agrees(cmd, [(S.utcnow(), row)])
 
-    def run_command(self, cmd, by=None, verify=False):
+    def everything_off(self):
+        """Mark that an all_off is on its way: whatever began before it sends
+        no further ON. Returns the new epoch."""
+        with self._epoch_lock:
+            self.epoch += 1
+            return self.epoch
+
+    def _cancelled(self, cmd, epoch):
+        """True when `cmd` would switch something ON after an all_off that
+        arrived since `epoch` was taken. An OFF is never cancelled."""
+        return (epoch is not None and self.epoch != epoch
+                and cmd.get("action") != "all_off" and not C.is_off(cmd))
+
+    def run_command(self, cmd, by=None, verify=False, epoch=None):
         """One validated command, here and now. The path every press takes on
         the Pi: from the server's stream, from a scene, from a schedule.
         `verify` -- for what the Pi runs by itself -- wakes the panel first and
-        judges by the panel's own report afterwards (WAKE_S)."""
-        with self.lock:
-            if verify:
-                try:
-                    self.read_sample()                    # wake the panel
-                except Exception:                         # noqa: BLE001
-                    pass
-                self.sleep(WAKE_S)
-            sent = False
+        judges by the panel's own report afterwards (WAKE_S). `epoch` -- from
+        a scene or a tick -- is refused if "everything off" came since.
+
+        THE LOCK IS HELD FOR THE PRESS AND NOTHING ELSE. It used to be held
+        through the wake and the settle as well -- up to a minute a step -- so
+        a ten-step scene blocked the server's command stream past
+        agent.LINK_STALE_S and the systemd watchdog killed the agent
+        mid-scene, and an "everything off" from the app waited behind the very
+        scene it was meant to stop. The sleeps are outside it now.
+        """
+        if cmd.get("action") == "all_off":
+            self.everything_off()
+        if verify and not self._cancelled(cmd, epoch):
             try:
+                self.read_sample()                        # wake the panel
+            except Exception:                             # noqa: BLE001
+                pass
+            self.sleep(WAKE_S)
+        sent = False
+        with self.lock:
+            try:
+                if self._cancelled(cmd, epoch):
+                    raise C.Refused("everything was switched off while this was "
+                                    "waiting, so it was not sent")
                 result = self.execute(cmd, self.guard)
                 sent = bool(result.get("ok"))
-                if verify and result.get("ok") and cmd.get("action") in ("set", "heat", "setpoint"):
-                    self.sleep(SETPOINT_SETTLE_S if cmd["action"] == "setpoint" else
-                               SETTLE_SLOW_S if cmd.get("device") in SLOW else SETTLE_S)
-                    took = self._took(cmd)
-                    if took is False:
-                        result = {"ok": False, "detail": result.get("detail"),
-                                  "error": "AqualinkD accepted it but the panel did not "
-                                           "change; the panel may have been asleep"}
             except C.Refused as e:
                 result = {"ok": False, "refused": str(e)}
             except Exception as e:                            # noqa: BLE001
                 result = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            # Before anything slow: the watcher must find this row when the
-            # panel moves, or it credits the change to the panel.
-            if self.record:
-                self.record(cmd, result, _source(by or cmd.get("by")))
+        if verify and sent and cmd.get("action") in ("set", "heat", "setpoint"):
+            self.sleep(SETPOINT_SETTLE_S if cmd["action"] == "setpoint" else
+                       SETTLE_SLOW_S if cmd.get("device") in SLOW else SETTLE_S)
+            if self._took(cmd) is False:
+                result = {"ok": False, "detail": result.get("detail"),
+                          "error": "AqualinkD accepted it but the panel did not "
+                                   "change; the panel may have been asleep"}
+        if self.record:
+            self.record(cmd, result, _source(by or cmd.get("by")))
         self.log(f"ran {C.describe(cmd)} for {_door(by or cmd.get('by')) or 'nobody'}: "
                  f"{'ok' if result.get('ok') else result.get('refused') or result.get('error')}")
         if result.get("ok") and self.after_ok:
             self.after_ok(cmd)
+        # AN OFF THAT DID NOT TAKE IS SAID, AND TRIED AGAIN. Not a refusal
+        # (the Pi chose not to send it, and says why at once), and not the
+        # scheduler's own, which tick() reports and retries itself.
+        if not result.get("ok") and not result.get("refused"):
+            try:
+                if S.failed_off(cmd, by or cmd.get("by") or "",
+                                result.get("error") or str(result.get("detail") or "no answer"),
+                                failed=result.get("failed")):
+                    self.wake.set()               # the server sends the alert
+            except Exception as e:                            # noqa: BLE001
+                self.log(f"  failed off not recorded: {type(e).__name__}: {e}")
         # THE AUTOMATIC OFF IS RECORDED FOR WHAT WAS SENT, not only for what the
         # read-back confirmed. A heater slower than the settle time, reported
         # "did not change", may still light a minute later -- and then nothing
@@ -176,7 +239,7 @@ class Runner:
                 result["schedule_error"] = f"the automatic off could not be recorded: {e}"
         return result
 
-    def run_scene(self, sid, by):
+    def run_scene(self, sid, by, epoch=None):
         """A scene's steps in the safe order, stopping at the first that does
         not take. "Then off after" rides on each ON step but the pump."""
         scene = SC.get(self.cfg(), str(sid or "")[:16])
@@ -185,10 +248,13 @@ class Runner:
         off = scene.get("off_after_h")
         offs = SC.off_steps(scene["steps"]) if off else []
         ran = []
+        # Taken once, at the start (or by the tick that runs it): an
+        # "everything off" from anywhere after this stops the scene.
+        epoch = self.epoch if epoch is None else epoch
         for st in sorted(scene["steps"], key=SC.order_key):
             extra = off if st["device"] in offs and st["action"] != "setpoint" else None
             cmd = C.new_command(st["action"], st["device"], st["value"], by, extra)
-            r = self.run_command(cmd, by, verify=True)
+            r = self.run_command(cmd, by, verify=True, epoch=epoch)
             if not r.get("ok"):
                 why = r.get("refused") or r.get("error") or "refused"
                 return {"ok": False, "ran": ran, "scene": scene["name"],
@@ -196,13 +262,35 @@ class Runner:
             ran.append(C.describe(st, self.cfg()))
         return {"ok": True, "ran": ran, "scene": scene["name"], "off_after_h": off}
 
+    def stop_scene(self, sid, by):
+        """Undo a scene: the off for each thing it switched on, heaters first
+        and the pump last, never the pump while a heater is still on
+        (scenes.run_stop). An off is never cancelled by an epoch, so none is
+        passed."""
+        scene = SC.get(self.cfg(), str(sid or "")[:16])
+        if scene is None:
+            return {"ok": False, "error": "no such scene — it may have been deleted"}
+
+        def press(off):
+            cmd = C.new_command(off["action"], off["device"], off["value"], by)
+            r = self.run_command(cmd, by, verify=True)
+            return bool(r.get("ok")), r.get("refused") or r.get("error")
+        done, failed = SC.run_stop(scene, press)
+        out = {"ok": not failed, "scene": scene["name"],
+               "ran": [C.describe(o, self.cfg()) for o in done]}
+        if failed:
+            out["error"] = "not stopped: " + "; ".join(
+                f"{C.describe(o, self.cfg())}: {w}" for o, w in failed)
+        return out
+
     def issue(self, cmd, by, cfg, off_after_h=None):
         """schedule.tick()'s issue(): the shape server.command() answers in."""
         if cmd.get("action") == "scene":
-            r = self.run_scene(cmd.get("device"), by)
+            r = self.run_scene(cmd.get("device"), by, epoch=self._tick_epoch)
         else:
             r = self.run_command(C.new_command(cmd["action"], cmd["device"], cmd["value"],
-                                               by, off_after_h), by, verify=True)
+                                               by, off_after_h), by, verify=True,
+                                 epoch=self._tick_epoch)
         return {"what": S._what(cmd), "result": r, "pending": False}, None
 
     # ------------------------------------------------------------ the panel
@@ -239,9 +327,13 @@ class Runner:
         cfg = self.cfg()
         S._CFG["cfg"] = cfg
         before = S.runtime_fp(S.export()[1])
-        did = S.tick(cfg=cfg, now=now, issue=self.issue, samples=self.samples(now),
-                     authority=lambda who: (True, "operate", "operate"),
-                     keep_alive=False, notify=lambda **k: False)
+        self._tick_epoch = self.epoch
+        try:
+            did = S.tick(cfg=cfg, now=now, issue=self.issue, samples=self.samples(now),
+                         authority=lambda who: (True, "operate", "operate"),
+                         keep_alive=False, notify=lambda **k: False)
+        finally:
+            self._tick_epoch = None
         if did or S.runtime_fp(S.export()[1]) != before:
             self.wake.set()
         return did
@@ -252,10 +344,19 @@ class Runner:
             try:
                 for d in self.tick():
                     self.log(f"schedule: {d[0]} {d[1]}")
+                if self._failing:
+                    self._failing = False
+                    self.log("schedule tick recovered")
             except Exception as e:                            # noqa: BLE001
                 self.health["errors"] += 1
                 self.health["last_error"] = f"{type(e).__name__}: {e}"[:300]
-                self.log(f"schedule tick failed: {self.health['last_error']}")
+                # ONCE PER EPISODE. With AqualinkD down every tick fails, every
+                # twenty seconds, into a journal on the SD card. The count and
+                # the last error stay in `health` for the page.
+                if not self._failing:
+                    self._failing = True
+                    self.log(f"schedule tick failed: {self.health['last_error']} "
+                             f"(said once; the next line is when it recovers)")
             finally:
                 self.health["last_tick"] = S._iso(S.utcnow())
                 self.health["ticks"] += 1
@@ -273,12 +374,12 @@ class Runner:
         _, runtime = S.export()
         ask = {"defs_fp": SY.defs_fp(defs), "runtime_fp": S.runtime_fp(runtime)}
         with self.server._req("/api/agent/sync", ask, "POST", 20) as r:
-            ans = json.loads(r.read() or b"{}")
+            ans = json.loads(read_capped(r, JSON_CAP, "the server's sync reply") or b"{}")
         if ans.get("same"):
             return True
         with self.server._req("/api/agent/sync", {"defs": defs, "runtime": runtime},
                               "POST", 30) as r:
-            ans = json.loads(r.read() or b"{}")
+            ans = json.loads(read_capped(r, JSON_CAP, "the server's sync reply") or b"{}")
         merged, _ = SY.clean_incoming(ans.get("defs"), self.cfg())
         merged = SD.merge(self.defs(), merged)
         settings = ans.get("settings") if isinstance(ans.get("settings"), dict) else None
@@ -335,7 +436,15 @@ class Runner:
         cfg = self.cfg()
         S._CFG["cfg"] = cfg
         sch = S.listing(cfg)
-        sc = SC.listing(cfg)
+        # Which scenes are on, from the panel as it reads now. Unreadable, the
+        # page offers both Run and Stop rather than guess.
+        try:
+            now = S.utcnow()
+            panel = [(now, {k: ("" if v is None else str(v))
+                            for k, v in self.read_sample().items()})]
+        except Exception:                                     # noqa: BLE001
+            panel = []
+        sc = SC.listing(cfg, panel)
         for row in sch["schedules"] + sch["autooffs"] + sch["history"] + sc["scenes"]:
             if "by" in row:
                 row["by"] = _door(row.get("by"))
@@ -344,6 +453,74 @@ class Runner:
         sch.pop("scheduler", None)             # the server thread's; not running here
         return {"scenes": sc, "schedules": sch, "devices": C.catalogue(cfg),
                 "health": dict(self.health), "connected": self.server is not None}
+
+    def local_setpoint(self, body):
+        """poolhound local's Set: the command the app would send. (cmd, None)
+        or (None, why).
+
+        Checked HERE, before anything is pressed, so a value out of range or a
+        cooldown still running is said at once rather than discovered in the
+        activity list a minute later. The press itself is run_command(), with
+        verify, on a thread the agent starts: the same validation, cooldowns,
+        read-back and activity record as a press from the app. The house
+        network can already PUT to AqualinkD with none of those, so this adds
+        no reach; it gives the page the app's rules.
+        """
+        try:
+            cmd = C.validate(C.new_command("setpoint", body.get("device"),
+                                           body.get("value"), LOCAL_DOOR))
+            if self.guard is not None:
+                self.guard.check(cmd)
+        except C.Refused as e:
+            return None, str(e)
+        return cmd, None
+
+    def local_press(self, body):
+        """poolhound local's On or Off for one circuit, as the app's press:
+        (cmd, None), (None, why), or (None, None) for a circuit the app does
+        not switch (the solar valve is the panel's), which the page then
+        presses at AqualinkD itself, as it always did.
+
+        THE PAGE USED TO PUT EVERY PRESS STRAIGHT TO AQUALINKD, so a heater
+        switched there skipped the Guard -- the cooldown that stops a gas
+        heater short-cycling -- and the "then off after" the app sets on every
+        heater. Through here it gets both: an ON carries the app's own default
+        off after for that device ([schedule.auto_off]), shown on the page's
+        Switch off later list, where it can be cancelled like any other.
+        """
+        dev = body.get("device")
+        if not isinstance(dev, str) or (dev not in C.SWITCHES and dev not in C.HEATERS):
+            return None, None
+        try:
+            value = int(body.get("value"))
+        except (TypeError, ValueError):
+            return None, "a circuit is switched with 0 or 1"
+        off_after = None
+        if value == 1:
+            h = S.auto_off_hours(self.cfg()).get(dev)
+            off_after = h if h in C.OFF_AFTER_CHOICES else None
+        try:
+            cmd = C.validate(C.new_command("heat" if dev in C.HEATERS else "set",
+                                           dev, value, LOCAL_DOOR, off_after))
+            if self.guard is not None:
+                self.guard.check(cmd)
+        except C.Refused as e:
+            return None, str(e)
+        return cmd, None
+
+    def local_all_off(self):
+        """poolhound local's Everything off: the app's all_off, by the page's
+        door. Returns the command for the agent to run on a thread.
+
+        "Everything off" is marked HERE, before the agent's thread starts and
+        before any lock is waited on, so a scene under way sends no further
+        ON from this moment -- the same epoch an all_off from the app bumps.
+        The presses are execute()'s all_off: heaters first, the pump last,
+        every circuit attempted and each failure reported, never "done" over
+        a pump still running."""
+        cmd = C.validate(C.new_command("all_off", None, None, LOCAL_DOOR))
+        self.everything_off()
+        return cmd
 
     def edit(self, what, body):
         """A change from poolhound local. (answer, None) or (None, why)."""
@@ -360,6 +537,8 @@ class Runner:
         elif what == "scene/run":
             r = self.run_scene(body.get("id"), LOCAL_DOOR)
             return r, None
+        elif what == "scene/stop":
+            return self.stop_scene(body.get("id"), LOCAL_DOOR), None
         else:
             return None, "no such action"
         if not err:

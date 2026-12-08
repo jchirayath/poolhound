@@ -41,11 +41,13 @@ WHAT LEAVES THE HOUSE
 import datetime as dt
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
 
 from . import config, vault
+from .httpread import ERROR_CAP, read_capped
 
 # Where to send the question, and as what. base_url is everything up to the
 # path, so a provider is a one-line change and a local model is the same line.
@@ -143,6 +145,161 @@ def _spend():
         _save()
 
 
+def reserve():
+    """Take one question from the budget, or say there is none. Atomic.
+
+    ask() used to check budget_left() and then _spend() several lines later,
+    each under the lock but not under the SAME hold of it -- so N requests
+    arriving together all saw "1 left", all passed, and all spent. The check
+    and the spend are one critical section now. A question that then fails at
+    the provider stays spent: it may have been billed, and a ceiling that
+    refunds on error is one a failing endpoint can be made to drain.
+    """
+    with _LOCK:
+        if not _LOADED:
+            _load()
+        now = dt.datetime.now().timestamp()
+        while _asked and now - _asked[0] > ASK_WINDOW_S:
+            _asked.pop(0)
+        if len(_asked) >= ASK_LIMIT:
+            return False
+        _asked.append(now)
+        _save()
+        return True
+
+
+# WHERE A CREDENTIAL MAY BE SENT.
+#
+# `ai.base_url` is a setting, and the key goes with every request as a Bearer
+# token -- so it is also the answer to "which host receives the household's
+# API key". Plain http to any host was accepted, and urllib follows redirects
+# KEEPING the Authorization header, so one edit (or one redirect from a host
+# that was fine yesterday) could hand the key to a stranger in clear text.
+# https anywhere; http only to a host that is loopback or on a private network
+# (RFC 1918, ULA), which is the Ollama-on-the-LAN case the setting exists for.
+# Link-local is refused: that range holds the cloud metadata endpoint.
+#
+# Named networks rather than ipaddress's is_private, which also says yes to
+# link-local AND to the three documentation ranges.
+def _nets():
+    import ipaddress
+    return tuple(ipaddress.ip_network(n) for n in
+                 ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+_LOCAL_NETS = _nets()
+
+# What an unbracketed host may be made of: a DNS name or a dotted IPv4.
+_HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
+
+
+def endpoint_problem(url, resolve=True):
+    """Why `url` may not carry the key, or None.
+
+    One owner: server.py's Settings validator calls this, and so does ask()
+    on every call, because config.toml can be edited by hand on the share.
+    `resolve=False` skips DNS for a name, which then has to be https.
+    """
+    import ipaddress
+    import socket
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return "that is not a URL"
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return "the endpoint must be an http(s) URL with a host"
+    if u.username or u.password:
+        return "the endpoint must not carry a login; the key is stored separately"
+    # THE HOST IS JUDGED AS THE CONNECTOR WILL USE IT, WHOLE. This took
+    # ip_address(host.split("%")[0]), so `http://10.0.0.1%.evil.example.com/`
+    # was judged by its prefix -- a private address -- while urllib connected
+    # to the name: a parser differential that sent the key to whoever owns
+    # the suffix. A zone id is stripped only inside a bracketed IPv6 literal;
+    # anywhere else a '%', a percent-encoding, or any character a DNS name
+    # does not have refuses the URL outright.
+    host = u.hostname
+    bracketed = u.netloc.rpartition("@")[2].startswith("[")
+    if bracketed:
+        addr = host.split("%", 1)[0]
+        try:
+            if ipaddress.ip_address(addr).version != 6:
+                raise ValueError
+        except ValueError:
+            return "a bracketed host must be an IPv6 address"
+    else:
+        if urllib.parse.unquote(host) != host or not _HOSTNAME.fullmatch(host):
+            return ("the endpoint's host must be a plain name or address "
+                    "(letters, digits, dots and hyphens)")
+        addr = host
+    if u.scheme == "https":
+        return None
+
+    def _inside(a):
+        ip = ipaddress.ip_address(a)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return ip.is_loopback or any(ip in n for n in _LOCAL_NETS
+                                     if n.version == ip.version)
+    try:
+        if _inside(addr):
+            return None
+        literal = True
+    except ValueError:
+        literal = False
+    if not literal and resolve:
+        try:
+            # The resolver's own answers, so a scope id on one is its own
+            # and not the caller's; a link-local answer fails _inside anyway.
+            addrs = {i[4][0].split("%", 1)[0]
+                     for i in socket.getaddrinfo(host, u.port or 80)}
+            if addrs and all(_inside(a) for a in addrs):
+                return None
+        except (OSError, ValueError, UnicodeError):
+            pass
+    return (f"plain http is allowed only to this machine or the local network, "
+            f"and {host} is neither. Use https, so the API key is not sent in "
+            f"clear text to the internet.")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow a redirect: it would carry the Bearer header along."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code,
+                                     "redirect refused: the API key is not "
+                                     "followed to another address", headers, fp)
+
+
+# The most a provider's reply may be. A chat completion of max_tokens 700 is a
+# few KB; a megabyte is an endpoint that is not answering the question.
+REPLY_MAX = 1 << 20
+
+
+def _post(req, deadline_s):
+    """Send `req` with no redirects, read at most REPLY_MAX, by a deadline.
+
+    The socket timeout bounds each recv; the deadline bounds the whole call,
+    so a provider dripping a byte at a time cannot hold a server thread for
+    much longer than the timeout the setting names.
+    """
+    import time
+    end = time.monotonic() + deadline_s
+    opener = urllib.request.build_opener(_NoRedirect)
+    with opener.open(req, timeout=deadline_s) as r:
+        buf = bytearray()
+        rd = getattr(r, "read1", r.read)
+        while True:
+            if time.monotonic() > end:
+                raise TimeoutError("the provider took longer than the deadline")
+            chunk = rd(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if len(buf) > REPLY_MAX:
+                raise ValueError("reply too large")
+        return bytes(buf)
+
+
 def settings(cfg=None):
     """The configured endpoint, with the defaults filled in."""
     ai = dict(DEFAULTS)
@@ -207,7 +364,7 @@ def context(build=None):
     a = out.append
 
     gal = config.volume(cfg) if hasattr(config, "volume") else None
-    a(f"POOL: {_fmt(gal, 0) if gal else 'volume not set'} gallons"
+    a(f"POOL: {_fmt(gal, 0) + ' gallons' if gal else 'volume not set'}"
       f"{'' if gal else ' — every dose figure depends on this and it is unset'}"
       f", salt cell, plaster.")
 
@@ -485,7 +642,7 @@ _CODE_MAX = 48
 def _provider_code(e):
     """The provider's short error identifier, or None. Never its message."""
     try:
-        err = (json.loads(e.read().decode("utf-8", "replace")).get("error") or {})
+        err = (json.loads(read_capped(e, ERROR_CAP).decode("utf-8", "replace")).get("error") or {})
     except Exception:                                        # noqa: BLE001
         return None
     for k in ("code", "type"):
@@ -533,22 +690,38 @@ def ask(question, cfg=None, timeout=None):
     }).encode()
 
     url = str(ai.get("base_url") or DEFAULTS["base_url"]).rstrip("/") + "/chat/completions"
+    why = endpoint_problem(url)
+    if why:
+        return None, f"not sending the key: {why}"
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
         # Bearer is what every OpenAI-compatible endpoint takes, including the
         # local ones, which ignore it.
         "Authorization": "Bearer " + key,
     })
-    _spend()
+    if not reserve():
+        return None, (f"that is {ASK_LIMIT} questions in an hour, which is the "
+                      f"ceiling this install sets on what it will spend. "
+                      f"It clears as the hour rolls forward.")
     try:
-        with urllib.request.urlopen(req, timeout=timeout or ai.get("timeout_s")) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
+        deadline = float(timeout or ai.get("timeout_s") or DEFAULTS["timeout_s"])
+    except (TypeError, ValueError):
+        deadline = float(DEFAULTS["timeout_s"])
+    try:
+        data = json.loads(_post(req, deadline).decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            return None, (f"the provider answered {e.code}, a redirect, and the "
+                          f"key is not followed to another address. Set "
+                          f"`base_url` to the address it redirects to.")
         # _provider_code CONSUMES the body, so it is read once and here.
         return None, http_error(e.code, _provider_code(e))
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         return None, f"could not reach {url.split('/v1')[0]} ({type(e).__name__})."
-    except ValueError:
+    except ValueError as e:
+        if str(e) == "reply too large":
+            return None, (f"the provider's reply was over {REPLY_MAX // 1024} KB, "
+                          f"which is not an answer to one question.")
         return None, "the provider sent something that was not JSON."
 
     try:
@@ -588,7 +761,10 @@ def panel(public=False):
                 f'login and no equipment state goes with it. '
                 f'{budget_left()} question(s) left this hour.</div>')
     else:
-        head = (f'<div class="v-warn">{icon("alert", 15)} <b>Not configured.</b> '
+        # A NOTE, NOT A WARNING. An optional feature nobody has turned on is
+        # not something wrong: as v-warn it put an alarm dot on the Ask AI
+        # tab of every install that has not chosen to send questions out.
+        head = (f'<div class="v-note">{icon("key", 15)} <b>Not set up.</b> '
                 f'Add an API key under Logins on Settings, and set the endpoint '
                 f'beside it. Until then this asks nothing and sends nothing.</div>')
     form = f'''<form id="ask-form" class="form" autocomplete="off">

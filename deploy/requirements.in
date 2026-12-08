@@ -1,0 +1,46 @@
+# What the image installs ON PURPOSE. deploy/requirements.txt is the LOCK,
+# generated from this file -- every package, transitive ones included, pinned
+# exactly and carrying the sha256 of every distribution PyPI publishes for that
+# version, so the Dockerfile's `pip install --require-hashes` refuses anything
+# else. Bumped for CVEs rather than for features (SEC-15). To change a version:
+# edit it here, then regenerate the lock with the command at the top of
+# requirements.txt, and run osv-scanner over the result.
+#
+# The WaterGuru collector needs the first four; the server, the renderer, the
+# agent and the Leslie's scraper are stdlib.
+boto3==1.44.14
+pycognito==2024.5.1
+requests==2.34.2
+requests-aws4auth==1.4.0
+
+# The public volume calculator's photo tracer. Everything it needed was a host
+# binary -- sips, magick, convert, exiftool -- and this image had none of them,
+# so resizing, EXIF and HEIC decoding had never run on the server at all.
+# Wheels rather than an apt tree, which keeps the image close to the size the
+# Dockerfile argues for.
+#
+# BOTH ARE REACHED BY AN ANONYMOUS CALLER. /api/photo is a deliberate public
+# POST, so these two decode bytes from the internet and are the most exposed
+# packages in the image. pillow-heif 0.22.0 carried a 9.1 and Pillow 11.3.0
+# carried seventeen advisories while nothing in the repo scanned dependencies.
+Pillow==13.0.0
+pillow-heif==1.9.0
+
+# TRANSITIVE, AND HELD AT A FLOOR HERE ON PURPOSE -- each one for a reason the
+# resolver does not know about. The lock pins every other transitive too; these
+# are named here so a regeneration cannot quietly walk them back.
+#
+# pyjwt arrives under pycognito and carried a 9.1 (PYSEC-2026-4145) at the
+# version pip happened to pick; idna arrives under requests.
+#
+# cryptography is the one that matters most and was the least visible: it is
+# what encrypts the credential vault (vault.py AES-GCM), and it was a
+# transitive of a transitive, re-resolved on every build.
+#
+# certifi arrives under requests and carried a 9.1 (GHSA-6q48-6c7w-9gw2,
+# PYSEC-2026-4320) at 2026.7.22; it is the CA bundle every outbound HTTPS call
+# trusts.
+certifi==2026.11.20
+cryptography==50.0.2
+idna==3.20
+PyJWT==2.15.1

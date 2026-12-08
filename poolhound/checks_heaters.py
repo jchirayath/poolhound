@@ -80,9 +80,17 @@ def t_a_heaters_temperature_and_switch_keep_separate_cooldowns():
                 return True
         check("switching the heater on right after setting it is allowed", refused(on), False)
         g.record(on)
+        # AN OFF IS NEVER HELD BY A COOLDOWN (agent.Guard.check): a heater lit
+        # by mistake that cannot be switched off for five minutes is the
+        # hazard. Switching it straight back ON is the short cycle, and that
+        # is what stays refused.
         off = C.validate(C.new_command("heat", "Spa_Heater", 0, "someone"))
-        check("but switching it straight off again is short-cycling, and refused",
-              refused(off), True)
+        check("switching it straight off again is allowed: an off is never held",
+              refused(off), False)
+        g.record(off)
+        on2 = C.validate(C.new_command("heat", "Spa_Heater", 1, "someone"))
+        check("but lighting it again at once is short-cycling, and refused",
+              refused(on2), True)
         again = C.validate(C.new_command("setpoint", "Spa_Heater", 100, "someone"))
         check("and the temperature keeps its own cooldown", refused(again), True)
     finally:

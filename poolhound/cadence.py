@@ -263,7 +263,10 @@ def _last_success(tool, cfg=None):
     return None
 
 
-# HOW EARLY A TICK MAY COUNT. Cron fires on the hour; a pull that succeeded at
+# HOW EARLY A TICK MAY COUNT -- for a source with NO hour set. With an hour,
+# due() asks "has this window had its pull" instead, because the elapsed test
+# below, combined with the hour gate, let a late manual pull cancel a whole day.
+# Cron fires on the hour; a pull that succeeded at
 # 23:04 would put the next 24-hour boundary at 23:04 tomorrow, which the 23:00
 # tick misses by four minutes — so it would run at 00:00 and again an hour later
 # the day after, walking the daily pull right around the clock. Half an hour of
@@ -303,17 +306,42 @@ def due(tool, cfg=None, now=None, cron=None):
     now_local = (now.astimezone().replace(tzinfo=None) if now.tzinfo else now)
     last = _last_success(tool, cfg)
     n = every_hours(tool, cfg)
+    h = hour_utc(tool, cfg, cron)
     if last is None:
+        # NEVER COLLECTED, AND STILL NOT EVERY HOUR. A wrong password on a
+        # fresh install used to be tried on every tick, for ever, against a
+        # vendor that asks for two calls a day.
+        since = now_local - dt.timedelta(hours=n)
+        if h is not None:
+            since = _window_start(now, h, n).astimezone().replace(tzinfo=None)
+        held = _backoff(tool, since, cfg)
+        if held:
+            return False, held
         return True, "nothing has been collected yet"
     # NAIVE-LOCAL ON BOTH SIDES. render.when() returns naive local by design, so
     # every timestamp on the page sits on the pool's clock; now() is the same,
     # and an elapsed time is the one comparison that does not care which zone
     # they share as long as they share one.
-    if (now_local - last) < dt.timedelta(hours=n) - TICK_SLACK:
+    if h is not None:
+        # ONE PULL PER WINDOW, NOT "n HOURS SINCE THE LAST ONE". With an hour
+        # set, the elapsed test let a manual pull late in the day cost the next
+        # day entirely: a Refresh at 23:39 UTC was 23h21m old at the next 23:00
+        # tick (not due), and by midnight the hour gate below said "not before
+        # 23:00" -- so the pull slid a whole day, and a WaterGuru test taken at
+        # 19:44 UTC on 2026-11-11 was never fetched while an email reported the
+        # one before it. The window is the most recent h:00 UTC (+ k*n hours) at
+        # or before now; it is due if the last success came before it. A person's
+        # Refresh plus the scheduled pull is still at most two a day.
+        start = _window_start(now, h, n)
+        not_yet = last.astimezone(dt.timezone.utc) >= start
+        since = start.astimezone().replace(tzinfo=None)
+    else:
+        not_yet = (now_local - last) < dt.timedelta(hours=n) - TICK_SLACK
+        since = last
+    if not_yet:
         from .render import ago
         return False, (f"last pull was {ago(last.isoformat())} and the cadence "
                        f"is {human(tool, cfg, cron)}")
-    h = hour_utc(tool, cfg, cron)
     # AND THE HOUR GATE IS EXPLICITLY UTC, which the elapsed check above is
     # deliberately not. `now.hour` would be the LOCAL hour, and comparing it to
     # a UTC hour is right only on a host whose zone is UTC — the server's is,
@@ -324,7 +352,57 @@ def due(tool, cfg=None, now=None, cron=None):
     if h is not None and _utc_hour(now) < h:
         return False, (f"due today, but not before {h:02d}:00 UTC — "
                        f"the cadence is {human(tool, cfg, cron)}")
+    held = _backoff(tool, since, cfg)
+    if held:
+        return False, held
     return True, f"due — the cadence is {human(tool, cfg, cron)}"
+
+
+def _window_start(now, h, n):
+    """The most recent h:00 UTC (+ k*n hours) at or before `now`, aware UTC."""
+    now_utc = now.astimezone(dt.timezone.utc)
+    start = now_utc.replace(hour=h, minute=0, second=0, microsecond=0)
+    while start > now_utc:
+        start -= dt.timedelta(hours=n)
+    while start + dt.timedelta(hours=n) <= now_utc:
+        start += dt.timedelta(hours=n)
+    return start
+
+
+# A FAILED PULL IS RETRIED, BUT NOT EVERY HOUR. Each source gets this many
+# failed attempts per window -- the hour-anchored window when one is set, else
+# the interval since the last success -- and then waits for the next window.
+# An AUTHENTICATION failure is not retried at all inside the window: a wrong
+# password does not come right on its own, and hammering a vendor's sign-in is
+# how an account gets locked. A person's Refresh is never gated (tick_gate).
+MAX_FAILED_PER_WINDOW = {"wg-collect": 2, "leslies": 3}
+_AUTH_FAILURE = re.compile(
+    r"NotAuthorized|login rejected|credentials|Unauthori[sz]ed|Forbidden"
+    r"|\bHTTP(?:Error)?:? ?40[13]\b|\b40[13] Client Error", re.I)
+
+
+def _backoff(tool, since, cfg=None):
+    """Why this window's retries are used up, or "" when another may go ahead."""
+    if tool not in MAX_FAILED_PER_WINDOW or since is None:
+        return ""
+    from . import render, runlog
+    failed = []
+    for r in runlog.rows(cfg):
+        if r.get("tool") != tool or (r.get("outcome") or "").strip() != "failed":
+            continue
+        d = render.when(r.get("at", ""))
+        if d is not None and d >= since and not render.is_future(r.get("at", "")):
+            failed.append(r)
+    if not failed:
+        return ""
+    if any(_AUTH_FAILURE.search(r.get("detail") or "") for r in failed):
+        return ("the last pull failed to sign in — not retried until the next "
+                "window; fix the login on Settings, or press Refresh")
+    cap = MAX_FAILED_PER_WINDOW[tool]
+    if len(failed) >= cap:
+        return (f"{len(failed)} failed pull(s) this window — waiting for the next "
+                f"one rather than retrying every hour")
+    return ""
 
 
 def _utc_hour(when):

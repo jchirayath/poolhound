@@ -150,6 +150,7 @@ def _break_live_code(rel, module_name, needle, replacement):
     once failed every build for four days.
     """
     import importlib
+    import importlib.util       # cache_from_source; `import importlib` alone does not load it
     path = os.path.join(config.root(), *rel.split("/"))
     if not os.path.exists(path):
         return None
@@ -333,8 +334,10 @@ def _register_headers():
             "poolhound/vault.py",
             "    if len(parts) < 2:",
             "    if len(parts) == 1:\n"
-            "        return (parts[0], _dt.datetime.max.replace(\n"
-            "            tzinfo=_dt.timezone.utc)), None\n"
+            # A day, not datetime.max: vault.PREVIOUS_MAX_DAYS now refuses
+            # a far deadline, which would hide this breaker behind that one.
+            "        return (parts[0], _dt.datetime.now(_dt.timezone.utc)\n"
+            "                + _dt.timedelta(days=1)), None\n"
             "    if len(parts) < 2:")
 
     def _call_a_second_directory_offbox():
@@ -586,9 +589,9 @@ def _stop_setting_the_date_header():
 
 def _stop_escaping_interpolations():
     from . import mail
-    real = mail._esc
-    mail._esc = lambda s: str(s)
-    return lambda: setattr(mail, "_esc", real)
+    real = mail.esc                  # markup.esc, as mail.py imports it
+    mail.esc = lambda s: str(s)
+    return lambda: setattr(mail, "esc", real)
 
 
 def _corrupt_the_committed_logo():
@@ -685,9 +688,14 @@ def _raise_the_pixel_ceiling():
     prepare_photo, so patching inspect.getsource breaks nothing.
     """
     from . import pool_shape
-    real = pool_shape.MAX_PIXELS
+    real, ceilings = pool_shape.MAX_PIXELS, dict(pool_shape.PIXEL_CEILINGS)
     pool_shape.MAX_PIXELS = 500_000_000
-    return lambda: setattr(pool_shape, "MAX_PIXELS", real)
+    pool_shape.PIXEL_CEILINGS.update({k: 500_000_000 for k in ceilings})
+
+    def undo():
+        pool_shape.MAX_PIXELS = real
+        pool_shape.PIXEL_CEILINGS.update(ceilings)
+    return undo
 
 
 def _register_photo_bomb():
@@ -807,6 +815,14 @@ def _register_backup():
 def _register_mail():
     """Breakers for the alert-email detectors."""
     from . import checks_mail as M
+    def _show_only_the_pod_readings():
+        """The email as it shipped: free chlorine and pH, and nothing from
+        the lab that a RED is usually about."""
+        from . import watch
+        real = watch.FACTS
+        watch.FACTS = real[:2]
+        return lambda: setattr(watch, "FACTS", real)
+
     def _hide_a_runtime_asset():
         """Point one declared asset at a file that is not there.
 
@@ -858,6 +874,67 @@ def _register_mail():
              'ok, err = send_email(cfg, "This is poolhound checking that it '
              'can reach you")'),
          "a second copy of the test message growing back in watch.py"),
+        (M.t_a_chemistry_alarm_names_the_reading_that_is_wrong,
+         _show_only_the_pod_readings,
+         "a chemistry email carrying only the pod's two numbers again"),
+        (M.t_one_reading_is_one_email,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "            ok = notify(title=title, subtitle=",
+             "            [notify(title=a[2], message=a[3], cfg=cfg) "
+             "for a in ordered[1:]]\n"
+             "            ok = notify(title=title, subtitle="),
+         "one email per alarm about the same reading"),
+        (M.t_waterguru_red_is_not_an_alarm,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "    # WATERGURU'S RED IS NOT AN ALARM HERE.",
+             "    if (latest.get('status') or '').upper() == 'RED':\n"
+             "        out.append(('status', 'serious', 'WaterGuru is reporting RED', ''))\n"
+             "    # WATERGURU'S RED IS NOT AN ALARM HERE."),
+         "WaterGuru's RED raising a SERIOUS alarm on its own again"),
+        (M.t_the_daily_status_is_two_emails,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             '    facts = []\n    t = when(latest.get("measured"))',
+             '    facts = [("WaterGuru status", latest.get("status", ""))]\n'
+             '    t = when(latest.get("measured"))'),
+         "the pod's daily email carrying the vendor's RED again"),
+        (M.t_the_daily_status_is_sent_once_per_reading,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "        if told.get(key) == day:",
+             "        if False:"),
+         "the daily status going out on every watchdog run"),
+        (M.t_a_pause_holds_alerts_and_sends_one_summary,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "            through_pause = severity == \"critical\"",
+             "            through_pause = False"),
+         "a pause holding the critical alarm too"),
+        (M.t_a_switched_off_group_is_a_choice_not_a_failure,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "    if not wants(cfg, group):",
+             "    if False:"),
+         "a switched-off group that is still mailed"),
+        (M.t_a_failed_summary_is_offered_again,
+         lambda: _break_live_code(
+             "poolhound/mailpause.py", "poolhound.mailpause",
+             "        if ok:\n            try:\n                os.remove",
+             "        if True:\n            try:\n                os.remove"),
+         "a held list cleared by a summary that never arrived"),
+        (M.t_a_pause_is_only_what_the_page_offers,
+         lambda: _break_live_code(
+             "poolhound/mailpause.py", "poolhound.mailpause",
+             "    elif hours in DURATIONS:", "    elif hours:"),
+         "a pause for a duration the page never offered"),
+        (M.t_a_reading_is_drawn_on_its_range,
+         lambda: _break_live_code(
+             "poolhound/mail.py", "poolhound.mail",
+             "    measures = _measures_html(a.measures)",
+             "    measures = \"\""),
+         "readings that reach the plain part and are not drawn in the HTML"),
     ])
 
 
@@ -1081,6 +1158,11 @@ def _register_collection():
          "a rate floor that discards a real change instead of holding it"),
         (C.t_a_tick_that_is_not_due_spends_nothing, _spend_the_budget_every_hour,
          "a cadence floor that would let an hourly tick spend the day's budget"),
+        (C.t_a_tick_that_is_not_due_spends_nothing,
+         lambda: _break_live_code("poolhound/cadence.py", "poolhound.cadence",
+                                  "not_yet = last.astimezone(dt.timezone.utc) >= start",
+                                  "not_yet = (now_local - last) < dt.timedelta(hours=n) - TICK_SLACK"),
+         "a late Refresh that silently cancels the next day's pull"),
         (C.t_no_page_restates_the_collectors_clock, _weaken_the_clock_pattern,
          "a clock-time detector that finds only seven of the eleven"),
         (C.t_every_attempt_is_recorded_whichever_way_it_ends, _stop_recording,
@@ -1519,22 +1601,15 @@ def _register_photo():
     def _read_metadata_off_the_conversion():
         """Make the upload itself unreadable, so only a derivative is left.
 
-        BOTH readers, not just one. The first version blanked the Pillow path
-        alone and the case still passed, because this machine has exiftool and
-        it answered for the original anyway — the breaker was breaking half a
-        fallback chain. Production has neither exiftool nor an original that
-        carries anything through the conversion, which is the state this
-        reproduces.
+        Pillow is the one reader, so blanking it for the upload leaves only
+        the converted copy, which carries nothing through the conversion.
         """
-        real_p, real_e = ps._exif_via_pillow, ps._exif_via_exiftool
+        real_p = ps._exif_via_pillow
         ps._exif_via_pillow = lambda path: ({} if path.endswith("in.bin")
                                             else real_p(path))
-        ps._exif_via_exiftool = lambda path: ({} if path.endswith("in.bin")
-                                              else real_e(path))
 
         def undo():
             ps._exif_via_pillow = real_p
-            ps._exif_via_exiftool = real_e
         return undo
 
     def _lose_the_size_again():
@@ -2288,10 +2363,10 @@ def t_the_seam_gate_can_see_the_page_script():
     got = seams._code_only(uni)
     check("a non-ASCII line does not shift the offsets", len(got), len(uni))
 
-    # AND THE REAL FILE, not just a fixture.
-    vis = seams._code_only(render.TEMPLATE_SOURCE
-                           if hasattr(render, "TEMPLATE_SOURCE") else
-                           open(render.__file__, encoding="utf-8").read())
+    # AND THE REAL FILE, not just a fixture. The page script is in
+    # poolhound/page/template.html now, which the gate reads as render.py.
+    vis = "".join(body for _, label, body in seams.texts(config.root())
+                  if label == "page/template.html")
     check("render.py's page script is visible to the gate",
           "getElementById" in vis, True)
 
@@ -2867,7 +2942,7 @@ def _register_saturation():
               "missing = []"),
          "a missing calcium reading passed over in silence"),
         (S.t_a_temperature_without_flow_is_not_the_waters,
-         rend("r = _c.drop_stale_flow_readings(dict(s))", "r = dict(s)"),
+         rend("t = num(_c.flow_reading(s, col))", "t = num(s.get(col))"),
          "the pipe's temperature read as the water's with the pump off"),
         (S.t_the_oldest_reading_bounds_the_index,
          rend("k, e = min(used, key=", "k, e = max(used, key="),
@@ -3133,6 +3208,75 @@ def _register_heaters():
 _register_heaters()
 
 
+def _register_pump_speed():
+    """Breakers for pump speed: each puts back a way the speed could be set on
+    a panel that ignores it while answering 200, or could read wrongly."""
+    from . import checks_pumpspeed as K, commands as C
+    PROVES.extend([
+        (K.t_pump_speed_is_shown_not_set_on_a_pda_panel,
+         lambda: _patch(C, "SETPOINTS", {
+             k: ({kk: vv for kk, vv in v.items() if kk != "read_only"} if k == "Filter_Pump/RPM" else v)
+             for k, v in C.SETPOINTS.items()}),
+         "the pump speed offered as settable again, on a panel that ignores it"),
+        (K.t_the_agent_refuses_pump_speed_before_aqualinkd_hears_it,
+         lambda: _break_live_code("poolhound/commands.py", "poolhound.commands",
+                                  'if spec.get("read_only"):', "if False:"),
+         "a read-only setpoint passed to AqualinkD, which answers 200 and does nothing"),
+        (K.t_a_stopped_pump_is_not_a_speed,
+         lambda: _break_live_code("poolhound/commands.py", "poolhound.commands",
+                                  "if float(raw) == 0:", "if float(raw) == -1:"),
+         "a stopped pump's 0 read as a speed"),
+        (K.t_pump_speed_is_measured_not_watched,
+         lambda: _break_live_code("poolhound/agent.py", "poolhound.agent",
+                                  'if not sp.get("measured"):', "if True:"),
+         "every speed step the panel makes recorded as an event"),
+        (K.t_pump_speed_is_not_offered_to_schedules_or_scenes,
+         lambda: _break_live_code("poolhound/schedule_ui.py", "poolhound.schedule_ui",
+                                  'if spec.get("read_only"):', "if False:"),
+         "a schedule form offering a speed the panel will not take"),
+        (K.t_poolhound_local_cannot_set_pump_speed_either,
+         lambda: _break_live_code("poolhound/commands.py", "poolhound.commands",
+                                  'if spec.get("read_only"):', "if False:"),
+         "poolhound local's Set reaching a panel that ignores it"),
+        (K.t_the_card_says_where_the_pump_is,
+         lambda: _break_live_code("poolhound/page/template.html", "poolhound.render",
+                                  "if (window.paintControls) window.paintControls(j);",
+                                  "/* repaint dropped */"),
+         "cards painted once at load, so the speed never follows the pump"),
+        (K.t_poolhound_local_shows_the_speed_and_offers_no_set,
+         lambda: (lambda real: _patch(K, "_local_page", lambda: (real() or None) and real().replace(
+             "f.hidden = !sp || !!sp.read_only;", "f.hidden = !sp;")))(K._local_page),
+         "poolhound local offering a Set the panel will ignore"),
+    ])
+
+
+_register_pump_speed()
+
+
+def _register_local_page():
+    """Breakers for poolhound local's salt cell Set and its reload."""
+    from . import checks_local_page as K, checks_pumpspeed as P
+
+    def page_with(needle, replacement):
+        real = P._local_page
+        return _patch(K, "_local_page",
+                      lambda: (real() or None) and real().replace(needle, replacement))
+    PROVES.extend([
+        (K.t_poolhound_local_sets_the_salt_cell_through_the_agent,
+         lambda: page_with("device: 'SWG/Percent'", "device: 'SWG/Percent_'"),
+         "poolhound local's salt cell Set sent under a device id the agent does not know"),
+        (K.t_poolhound_local_sets_the_salt_cell_through_the_agent,
+         lambda: page_with("want !== 0 || window.confirm(", "true || window.confirm("),
+         "the salt cell switched to 0% without asking"),
+        (K.t_poolhound_local_reloads_but_never_mid_task,
+         lambda: page_with("if (setting > 0) return false;", ""),
+         "the page reloading itself while a press waits on its read-back"),
+    ])
+
+
+_register_local_page()
+
+
 def _scene_live(needle, replacement):
     return lambda: _break_live_code("poolhound/scenes.py", "poolhound.scenes", needle, replacement)
 
@@ -3240,7 +3384,7 @@ def _register_sync():
          "a schedule fired by both the server and the Pi"),
         (K.t_a_press_the_panel_ignored_is_not_reported_as_done,
          live("poolhound/pirunner.py", "poolhound.pirunner",
-              "                    if took is False:\n", "                    if False:\n"),
+              "            if self._took(cmd) is False:\n", "            if False:\n"),
          "a scheduled press reported done on AqualinkD's word while the panel slept"),
         (K.t_a_page_rebound_to_the_pi_cannot_edit_its_schedules,
          live("poolhound/agent.py", "poolhound.agent",

@@ -304,8 +304,28 @@ def _display(t):
     return t[:10] + " " + t[11:16] if len(t) >= 16 else t
 
 
+# (key, events) for the newest events() asked for with a key. See events_for().
+_EVENTS = [None]
+
+def events_for(key, samples, audit_rows=(), cfg=None):
+    """events(), remembered against `key` -- the identities of everything it
+    was derived from.
+
+    /api/commands asks for the whole record on every request and the answer
+    only moves when a sample, an audit row or the config does. The caller
+    builds the key from those three files' identities, so a key that matches is
+    the same inputs. None means do not remember. The list is shared: read it.
+    """
+    hit = _EVENTS[0]
+    if key is not None and hit is not None and hit[0] == key:
+        return hit[1]
+    got = events(samples, audit_rows, cfg)
+    if key is not None:
+        _EVENTS[0] = (key, got)
+    return got
+
 def activity(samples, audit_rows=(), session=(), cfg=None, device="",
-             how="", days=None, page=1, per=PER_PAGE):
+             how="", days=None, page=1, per=PER_PAGE, events_key=None):
     """Everything that happened, merged, filtered, sorted and paginated.
 
     THE MERGE IS HERE AND NOT IN THE BROWSER, and the reason is the filters.
@@ -379,7 +399,7 @@ def activity(samples, audit_rows=(), session=(), cfg=None, device="",
                      "cls": "", "dim": True})
 
     # -- and what was switched without us, which is most of it
-    for e in events(samples, audit_rows, cfg):
+    for e in events_for(events_key, samples, audit_rows, cfg):
         if e["exact"]:
             # Already above, from audit.csv, with its acknowledgement. Drawing
             # both would report one person's one press twice.

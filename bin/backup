@@ -43,21 +43,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from poolhound import config, locking, runlog     # noqa: E402
 
-# Everything whose loss would be permanent. Derived from config.HISTORY_FILES
-# — the same list seed_config() uses to decide whether a directory holds a pool
-# — plus the records that are about what we DID rather than what we measured.
-#
-# weather.csv is here although Open-Meteo would serve most of it again: the UV
-# index on an archive day is CARRIED from the forecast model, which only
-# answers for the last 92 days, so that column is not re-fetchable once it ages
-# out — and a fitted coefficient should be reproducible from the exact inputs
-# it was fitted to, provenance column included. A year of it is ~40 KB. It is
-# deliberately NOT in config.HISTORY_FILES; weather.py says why.
-EXTRA = ("corrections.csv", "audit.csv", "runs.csv", "wg_targets.csv",
-         "pool_shape.json", "config.toml", "weather.csv",
-         "maintenance.csv")
+# Everything whose loss would be permanent: config.DURABLE_FILES, which owns
+# the list. It used to be HISTORY_FILES plus an EXTRA tuple typed here, and a
+# person's schedules and scenes were in neither.
 
-KEEP_DAYS = 30
+# RETENTION: every tarball from the last KEEP_DAYS days, then the newest one in
+# each of the last KEEP_WEEKS ISO weeks and KEEP_MONTHS months. Thirty days and
+# nothing older meant a corruption noticed on day 31 had no clean copy left.
+KEEP_DAYS = config.BACKUP_KEEP_DAYS
+KEEP_WEEKS = config.BACKUP_KEEP_WEEKS
+KEEP_MONTHS = config.BACKUP_KEEP_MONTHS
 
 
 def backup_dir(cfg):
@@ -154,24 +149,52 @@ def run(cfg=None, out=None):
             f"{data}. A copy that dies with the thing it is copying is not a backup —\n"
             f"that is the defect this tool exists for. Set POOLHOUND_BACKUP_DIR.")
 
-    names = list(config.HISTORY_FILES) + list(EXTRA)
+    names = list(config.DURABLE_FILES)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = os.path.join(dest, f"poolhound-{stamp}.tgz")
+    # WRITTEN UNDER A NAME NOTHING READS, THEN RENAMED. The tarball used to be
+    # opened at its final name, so a run killed half way -- the new cron
+    # timeout, a full disk -- left a truncated poolhound-*.tgz that --check
+    # graded as a fresh recovery point and pull-backup copied off the host.
+    # The dot prefix keeps it out of every poolhound-*.tgz glob.
+    part = os.path.join(dest, f".poolhound-{stamp}.tgz.part")
+    previous, _age = newest(dest)
 
     # Under the locks the writers take, so a tarball cannot catch a half-written
     # append. One lock per file rather than one global one, because the writers
     # are per-file and a global lock here would block collection for the whole
     # copy.
     copied, missing = [], []
-    with tarfile.open(path, "w:gz") as tar:
-        for n in names:
-            src = os.path.join(data, n)
-            if not os.path.exists(src):
-                missing.append(n)
-                continue
-            with locking.exclusive(data, os.path.splitext(n)[0], timeout=30.0):
-                tar.add(src, arcname=n)
-            copied.append(n)
+    try:
+        with tarfile.open(part, "w:gz") as tar:
+            for n in names:
+                src = os.path.join(data, n)
+                if not os.path.exists(src):
+                    missing.append(n)
+                    continue
+                with locking.exclusive(data, os.path.splitext(n)[0], timeout=30.0):
+                    tar.add(src, arcname=n)
+                copied.append(n)
+        with open(part, "rb") as fh:
+            os.fsync(fh.fileno())
+        try:
+            verify(part, copied, previous)
+        except Shrunk:
+            # KEPT, NOT DELETED, AND NOT ACCEPTED. The copy may be the only
+            # record of what the share holds now; it goes to quarantine/ for a
+            # person, nothing is pruned, and the next run still compares with
+            # the last ACCEPTED tarball rather than with this one.
+            q = os.path.join(dest, "quarantine")
+            os.makedirs(q, mode=0o700, exist_ok=True)
+            os.replace(part, os.path.join(q, os.path.basename(path)))
+            raise
+    except BaseException:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
+    os.replace(part, path)
 
     size = os.path.getsize(path)
     pruned = prune(dest, KEEP_DAYS)
@@ -186,34 +209,146 @@ def run(cfg=None, out=None):
             "offbox": off, "offbox_why": off_why}
 
 
-def prune(dest, days):
-    """Drop tarballs older than `days`. A disk that fills is an outage."""
-    cutoff = time.time() - days * 86400
+def _samples_rows(tar_path):
+    """Data rows in a tarball's samples.csv, or None when it holds none."""
+    try:
+        with tarfile.open(tar_path, "r:gz") as t:
+            try:
+                f = t.extractfile("samples.csv")
+            except KeyError:
+                return None
+            if f is None:
+                return None
+            return max(sum(1 for _ in f) - 1, 0)
+    except (OSError, tarfile.TarError):
+        return None
+
+
+class Shrunk(SystemExit):
+    """samples.csv has fewer rows than the last accepted tarball."""
+
+
+def verify(part, copied, previous=None):
+    """Reopen what was just written and refuse it unless it is a whole pool.
+
+    `tar` succeeding says the gzip stream closed. It does not say every file
+    made it in, and it cannot say the history did not SHRINK: samples.csv is
+    append-only, so fewer rows than the previous tarball held means a file was
+    truncated or replaced, and a nightly copy of that, pruning the good ones
+    away a month later, is how a backup scheme loses the thing it protects.
+    """
+    try:
+        with tarfile.open(part, "r:gz") as t:
+            inside = set(t.getnames())
+    except (OSError, tarfile.TarError) as e:
+        raise SystemExit(f"the tarball just written will not open ({type(e).__name__})")
+    lost = sorted(set(copied) - inside)
+    if lost:
+        raise SystemExit(f"the tarball just written is missing {', '.join(lost)}")
+    if "samples.csv" in copied and previous:
+        now_n, then_n = _samples_rows(part), _samples_rows(previous)
+        if now_n is not None and then_n is not None and now_n < then_n:
+            raise Shrunk(
+                f"REFUSING: samples.csv has {now_n} row(s) and the previous "
+                f"tarball, {os.path.basename(previous)}, held {then_n}. It is "
+                f"append-only, so the history has shrunk -- a truncated or "
+                f"replaced file. The new tarball is in quarantine/ and nothing "
+                f"was pruned. Restore samples.csv from "
+                f"that tarball, or, if the drop was deliberate, move the older "
+                f"tarballs aside and run this again.")
+
+
+def _stamp(name):
+    """The time a poolhound-YYYYMMDD-HHMMSS.tgz was taken, from its NAME."""
+    import datetime as _dt
+    try:
+        return _dt.datetime.strptime(name[len("poolhound-"):-len(".tgz")],
+                                     "%Y%m%d-%H%M%S")
+    except ValueError:
+        return None
+
+
+def prune(dest, days=KEEP_DAYS, weeks=KEEP_WEEKS, months=KEEP_MONTHS, now=None):
+    """Keep every tarball from the last `days`, the newest of each of the last
+    `weeks` ISO weeks and `months` months, and always the newest; drop the rest.
+
+    A disk that fills is an outage, so this prunes -- but thirty days and
+    nothing older meant a corruption noticed on day thirty-one had no clean
+    copy anywhere. By the NAME's stamp rather than mtime, which a copy tool
+    can reset, and never touching anything not shaped like our own output.
+    """
+    import datetime as _dt
+    now = now or _dt.datetime.now()
+    ours = []
+    for f in os.listdir(dest):
+        if f.startswith("poolhound-") and f.endswith(".tgz"):
+            ts = _stamp(f)
+            # A FUTURE STAMP IS NOT OURS. Ordered by name it would be "the
+            # newest", always kept, and would take a week's and a month's slot
+            # from the real copies; it is left alone and counted as nothing.
+            if ts is not None and not _future(ts, now):
+                ours.append((ts, f))
+    ours.sort(reverse=True)                       # newest first
+    keep = set(f for _, f in ours[:1])
+    weeks_seen, months_seen = [], []
+    for ts, f in ours:
+        if now - ts <= _dt.timedelta(days=days):
+            keep.add(f)
+        wk = ts.isocalendar()[:2]
+        if wk not in weeks_seen and len(weeks_seen) < weeks:
+            weeks_seen.append(wk)
+            keep.add(f)
+        mo = (ts.year, ts.month)
+        if mo not in months_seen and len(months_seen) < months:
+            months_seen.append(mo)
+            keep.add(f)
     gone = []
-    for f in sorted(os.listdir(dest)):
-        if not (f.startswith("poolhound-") and f.endswith(".tgz")):
+    for _, f in ours:
+        if f in keep:
             continue
-        p = os.path.join(dest, f)
         try:
-            if os.path.getmtime(p) < cutoff:
-                os.unlink(p)
-                gone.append(f)
+            os.unlink(os.path.join(dest, f))
+            gone.append(f)
         except OSError:
             pass
     return gone
 
 
-def newest(dest):
-    """(path, age_seconds) of the most recent tarball, or (None, None)."""
+def newest(dest, now=None):
+    """(path, age_seconds) of the most recent tarball, or (None, None).
+
+    By the stamp bin/backup writes into the name, IGNORING a stamp in the
+    future: this directory is bind-mounted read-write into the container, so
+    a name like poolhound-29991231-000000.tgz is one somebody chose. As the
+    "newest" it would become the shrink baseline and refuse every later
+    backup. mtime is no better a witness -- touch sets it -- so neither is
+    trusted beyond the one thing a future stamp proves.
+    """
+    import datetime as _dt
+    now = now or _dt.datetime.now()
     try:
-        files = [os.path.join(dest, f) for f in os.listdir(dest)
-                 if f.startswith("poolhound-") and f.endswith(".tgz")]
+        names = os.listdir(dest)
     except OSError:
         return None, None
-    if not files:
+    ours = [(ts, f) for f in names
+            if f.startswith("poolhound-") and f.endswith(".tgz")
+            for ts in [_stamp(f)] if ts is not None and not _future(ts, now)
+            and os.path.isfile(os.path.join(dest, f))
+            and not os.path.islink(os.path.join(dest, f))]
+    if not ours:
         return None, None
-    p = max(files, key=os.path.getmtime)
-    return p, time.time() - os.path.getmtime(p)
+    ts, f = max(ours)
+    return os.path.join(dest, f), max((now - ts).total_seconds(), 0.0)
+
+
+# How far ahead of this clock a stamp may be before it is a name somebody
+# chose rather than one this job wrote.
+FUTURE_SKEW_S = 3600
+
+
+def _future(ts, now):
+    import datetime as _dt
+    return ts - now > _dt.timedelta(seconds=FUTURE_SKEW_S)
 
 
 def main():
@@ -228,7 +363,8 @@ def main():
         if res["missing"]:
             print(f"  not present: {', '.join(res['missing'])}")
         if res["pruned"]:
-            print(f"  pruned {len(res['pruned'])} older than {KEEP_DAYS} days")
+            print(f"  pruned {len(res['pruned'])} outside the last {KEEP_DAYS} days, "
+                  f"{KEEP_WEEKS} weeks and {KEEP_MONTHS} months")
         # SAID EVERY TIME, in both directions. "not configured" is the honest
         # state of an install that has not chosen a second destination, and it
         # reads differently from a mount that has quietly stopped accepting

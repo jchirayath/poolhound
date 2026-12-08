@@ -1,0 +1,40 @@
+# The browser gate's image: bin/render and bin/drive, run ON THE SERVER.
+#
+# bin/drive drives both built pages in a real browser, and it used to run on
+# the workstation that launched the deploy, against pages rendered there from
+# its checkout. poolhound runs on the server and the Pi; the gate that decides
+# whether a build ships runs on the server too, from the source the image was
+# just built from, before the new container replaces the old one.
+#
+# THE SERVER IMAGE'S BASE AND FIRST LAYER, WORD FOR WORD. The same digest and
+# the same apt line as deploy/Dockerfile, so bin/render's `node --check` runs
+# under the Node the server renders with (a newer one accepts syntax the
+# server's refuses), and the server's build cache already holds both layers.
+# Keep the two in step.
+#
+# Then deploy/requirements-gate.txt -- the server's lock plus the Playwright
+# client, at their hashes -- and only Chromium's headless shell with the system
+# libraries it needs. Microsoft's Playwright image carries three browsers and
+# came to 3.8 GB, on a host with 8 GB of disk free; this is a fraction of that.
+FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+
+ARG NODE_MAJOR=20
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini ca-certificates tzdata nodejs \
+ && node -e "const m = process.versions.node.split('.')[0]; if (m !== process.env.NODE_MAJOR) { console.error('this base installs Node ' + m + ' and NODE_MAJOR says ' + process.env.NODE_MAJOR + ': update NODE_MAJOR'); process.exit(1); }" \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -u 1010 -m -s /usr/sbin/nologin poolhound
+
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TZ=America/Los_Angeles \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
+COPY deploy/requirements-gate.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: \
+      -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt \
+ && python -m playwright install --with-deps --only-shell chromium \
+ && rm -rf /var/lib/apt/lists/*
+
+# The gate runs as the service's user, with the source mounted read-only and
+# everything it writes in /tmp.
+USER poolhound

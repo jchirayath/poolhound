@@ -527,7 +527,7 @@ def _prices_note(est):
 
 def block(est):
     """The section body: a table, then what each figure rests on."""
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     rows = "".join(
         f'<tr><td><b>{esc(r["label"])}</b></td>'
         f'<td class="n">{"none" if r["kind"] == "none" else _amt(r["week"], r["unit"], week=True)}</td>'
@@ -627,7 +627,9 @@ def context_lines(est):
             out.append(f"  {r['label']}: {_amt(r['week'], r['unit'], True)} a week, "
                        f"{_amt(r['year'], r['unit'])} a year{cost} "
                        f"({r['kind']}; {r['basis']})")
-    if est.get("priced"):
+    # "total a year: $0.00" on an install with nothing yet to cost is a
+    # figure for nothing; the total is said only when there is one.
+    if est.get("priced") and (est.get("cost_year") or est.get("cost_up_to")):
         out.append(f"  total a year: {_money(est['cost_year'])}"
                    + (f" plus up to {_money(est['cost_up_to'])} unmeasured"
                       if est.get("cost_up_to") else ""))

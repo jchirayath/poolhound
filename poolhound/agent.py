@@ -48,6 +48,7 @@ import urllib.error, urllib.parse, urllib.request
 
 from . import commands as C
 from . import programs as P
+from .httpread import JSON_CAP, read_capped, read_head
 
 STATE_DIR = "/run/poolhound" if os.path.isdir("/run") else "/tmp/poolhound"
 # The interlocks, across a RESTART but not across a reboot. See Guard.
@@ -207,7 +208,10 @@ def watched_columns():
     cols = {sw["column"] for sw in C.SWITCHES.values()}
     for sp in C.SETPOINTS.values():
         cols.add(sp["column"])
-        cols.add(sp["value_column"])
+        # A setting that is also a measurement (pump speed) stays measured:
+        # the panel moves it on its own, and each step is not an event.
+        if not sp.get("measured"):
+            cols.add(sp["value_column"])
     # None MEANS "THIS CONTROL HAS NO COLUMN", and three of them do not:
     # Aux_4, Aux_5 and SWG/Boost. A boost that is switched on is therefore not
     # observable in a sample at all -- not a gap this watcher can close, and
@@ -220,6 +224,11 @@ def watched_columns():
     # inventory below is what stops a NEW column being classified as neither.
     cols.add("solar_valve")
     return frozenset(cols)
+
+
+# COMPUTED ONCE. state_of() runs every WATCH_EVERY seconds, and the vocabulary
+# it is derived from cannot change without a restart.
+WATCHED_COLUMNS = watched_columns()
 
 
 # What is a measurement rather than state: it drifts on its own, continuously,
@@ -240,7 +249,7 @@ def state_of(sample):
     makes them strings.
     """
     return tuple(sorted((k, str(sample.get(k, "")))
-                        for k in watched_columns()))
+                        for k in WATCHED_COLUMNS))
 
 
 class ChangeWatch:
@@ -295,6 +304,37 @@ class ChangeWatch:
         self._last_push = now
         return True
 
+def tz_mismatch(local=None, zone=None, year=None):
+    """A sentence if this machine's clock zone is not the pool's, else None.
+
+    AqualinkD's schedules are lines in /etc/cron.d, which cron fires in the
+    SYSTEM zone; every time poolhound shows or writes is config.DEPLOY_TZ. A
+    Pi left on UTC runs "19:00" at noon. Compared by OFFSET, at three instants
+    (now, midwinter, midsummer), so a zone with the same rules under another
+    name is not reported and one that differs only in summer is.
+    `local(ts)` -> offset in seconds; injectable for the selftest.
+    """
+    from zoneinfo import ZoneInfo
+    from . import config
+    want = ZoneInfo(zone or config.DEPLOY_TZ)
+    local = local or (lambda ts: dt.datetime.fromtimestamp(ts).astimezone()
+                      .utcoffset().total_seconds())
+    now = dt.datetime.now(dt.timezone.utc)
+    y = year or now.year
+    for at in (now, dt.datetime(y, 1, 15, 12, tzinfo=dt.timezone.utc),
+               dt.datetime(y, 7, 15, 12, tzinfo=dt.timezone.utc)):
+        theirs = at.astimezone(want).utcoffset().total_seconds()
+        ours = local(at.timestamp())
+        if ours != theirs:
+            return (f"this Pi's clock zone is not the pool's ({zone or config.DEPLOY_TZ}): "
+                    f"on {at:%d %b} it is UTC{ours / 3600:+g} here and "
+                    f"UTC{theirs / 3600:+g} there, so AqualinkD's own schedules, "
+                    f"which cron runs in this machine's zone, fire at a different "
+                    f"hour from the one poolhound shows. timedatectl set-timezone "
+                    f"fixes it.")
+    return None
+
+
 _REV = None
 
 def revision():
@@ -315,6 +355,33 @@ def revision():
 def log(msg):
     sys.stdout.write(f"{dt.datetime.now():%H:%M:%S} {msg}\n")
     sys.stdout.flush()
+
+
+class Episode:
+    """One line when something starts failing, one when it recovers.
+
+    A loop that logs every failure writes to the journal every few seconds for
+    as long as AqualinkD is down -- the watcher every five, the runner every
+    twenty -- and the journal is on the card that has already killed two
+    boards. The systemd watchdog learned this first (_LINK["warned"]); this is
+    the same rule, for any loop that retries.
+    """
+
+    def __init__(self, what, say=None):
+        self.what, self.say = what, say or log
+        self.failing, self.count = False, 0
+
+    def failed(self, e):
+        self.count += 1
+        if not self.failing:
+            self.failing = True
+            self.say(f"{self.what} failed: {type(e).__name__}: {e} "
+                     f"(said once; the next line is when it recovers)")
+
+    def ok(self):
+        if self.failing:
+            self.say(f"{self.what} recovered after {self.count} failed attempt(s)")
+        self.failing, self.count = False, 0
 
 def _longest_cooldown():
     """The longest any device can be held off, so pruning cannot drop a live one.
@@ -362,6 +429,11 @@ class Guard:
         self.done = {}        # command id -> when it ran
         self.last = {}        # device  -> when it last changed
         self.recent = []      # timestamps, for the rate limit
+        # ITS OWN LOCK. check() is called from the HTTP thread (poolhound
+        # local's Set asks before it presses) while record() runs on the
+        # runner's; the runner's lock is not held by the first, so the dicts
+        # were read and rewritten by two threads with nothing between them.
+        self._lock = threading.RLock()
         self._load()
 
     def _load(self):
@@ -429,39 +501,84 @@ class Guard:
             log(f"could not persist guard state ({type(e).__name__}): a restart "
                 f"will not hold these cooldowns")
 
-    def check(self, cmd):
-        now = time.time()
-        if cmd["id"] in self.done:
-            raise C.Refused("already executed — this is a resend, and running it "
-                            "again would double the action")
-        self.recent = [t for t in self.recent if now - t < C.RATE_WINDOW_S]
-        if len(self.recent) >= C.RATE_LIMIT:
-            raise C.Refused(f"rate limit: more than {C.RATE_LIMIT} commands in "
-                            f"{C.RATE_WINDOW_S}s")
-        d = cmd.get("device")
-        if d:
-            cool = C.cooldown_for(cmd)
-            since = now - self.last.get(C.cooldown_key(cmd), 0)
-            if since < cool:
-                spec = C.SWITCHES.get(d) or C.SETPOINTS.get(d) or {}
-                why = spec.get("why") or ""
-                raise C.Refused(f"{spec.get('label', d)} changed {since:.0f}s ago and "
-                                f"has a {cool}s cooldown. {why}".strip())
+    def check(self, cmd, heating=False):
+        """Refuse a replay, a burst, or a change inside its device's cooldown.
 
-    def record(self, cmd):
-        now = time.time()
-        self.done[cmd["id"]] = now
-        self.recent.append(now)
-        if cmd.get("device"):
-            self.last[C.cooldown_key(cmd)] = now
-        # Ids are only needed until they can no longer be replayed; cooldowns
-        # until they can no longer refuse anything.
-        self._prune(now)
-        self._save()
+        AN OFF IS NEVER HELD BY A COOLDOWN. The cooldown exists so a burner or
+        a motor is not started and stopped in quick succession -- and a heater
+        switched on by mistake that cannot be switched off for five minutes is
+        the hazard, not the protection. The replay and the rate limit still
+        apply: an OFF is a command like any other in every other respect.
+        `heating` is the panel's word that a heater is enabled (HEATER_FLOW).
+        """
+        with self._lock:
+            now = time.time()
+            if cmd["id"] in self.done:
+                raise C.Refused("already executed — this is a resend, and running it "
+                                "again would double the action")
+            self.recent = [t for t in self.recent if now - t < C.RATE_WINDOW_S]
+            if len(self.recent) >= C.RATE_LIMIT:
+                raise C.Refused(f"rate limit: more than {C.RATE_LIMIT} commands in "
+                                f"{C.RATE_WINDOW_S}s")
+            d = cmd.get("device")
+            if d and not C.is_off(cmd):
+                cool = C.cooldown_for(cmd, heating=heating)
+                since = now - self.last.get(C.cooldown_key(cmd), 0)
+                if since < cool:
+                    spec = C.SWITCHES.get(d) or C.SETPOINTS.get(d) or {}
+                    why = spec.get("why") or ""
+                    if heating and d in C.HEATER_FLOW:
+                        why = ("A heater is enabled, so this would cycle its burner. "
+                               + why).strip()
+                    raise C.Refused(f"{spec.get('label', d)} changed {since:.0f}s ago and "
+                                    f"has a {cool}s cooldown. {why}".strip())
 
-def aq_get(path, timeout=15):
+    def record(self, cmd, also=()):
+        """`also`: further cooldown keys this command changed -- every device
+        "everything off" switched, so the pump cannot be started again a
+        second after it stopped."""
+        with self._lock:
+            now = time.time()
+            self.done[cmd["id"]] = now
+            self.recent.append(now)
+            if cmd.get("device"):
+                self.last[C.cooldown_key(cmd)] = now
+            for key in also:
+                self.last[key] = now
+            # Ids are only needed until they can no longer be replayed;
+            # cooldowns until they can no longer refuse anything.
+            self._prune(now)
+            self._save()
+
+# ONE READ OF THE PANEL SERVES EVERY THREAD THAT ASKS WITHIN THIS LONG. The
+# sampler, the watcher (every five seconds), the schedules reporter and the
+# runner's tick each asked AqualinkD for /api/devices on their own, on a board
+# whose daemon is also driving a PDA menu. Kept as the raw bytes, so each
+# caller parses its own copy and none can change another's. Cleared by every
+# aq_set(): a read straight after a press must be of the panel after it.
+DEVICES_CACHE_S = 2.0
+_DEVICES = {"at": 0.0, "raw": None}
+_DEVICES_LOCK = threading.Lock()
+
+
+def _forget_devices():
+    with _DEVICES_LOCK:
+        _DEVICES["at"], _DEVICES["raw"] = 0.0, None
+
+
+def aq_get(path, timeout=15, fresh=False):
+    if path == "/api/devices" and not fresh:
+        with _DEVICES_LOCK:
+            if _DEVICES["raw"] is not None and \
+                    0 <= time.monotonic() - _DEVICES["at"] < DEVICES_CACHE_S:
+                return json.loads(_DEVICES["raw"])
     with urllib.request.urlopen(f"{AQUALINK}{path}", timeout=timeout) as r:
-        return json.loads(r.read().decode())
+        raw = read_capped(r, JSON_CAP, "AqualinkD").decode()
+    out = json.loads(raw)
+    if path == "/api/devices":
+        with _DEVICES_LOCK:
+            _DEVICES["at"], _DEVICES["raw"] = time.monotonic(), raw
+    return out
 
 # AqualinkD's own route for a TEMPERATURE. Its plain /set route is on/off and
 # answers anything but 0 or 1 with 400 "Invalid value" -- which is what every
@@ -479,15 +596,44 @@ def aq_set(device, value, timeout=20):
     200 and does nothing — the daemon compares the circuit against itself and
     logs "not changing state, is same". That cost a day once.
     """
+    _forget_devices()
     req = urllib.request.Request(
         f"{AQUALINK}/api/{device}/set", data=f"value={value}".encode(),
         headers={"Content-Type": "application/x-www-form-urlencoded"}, method="PUT")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.status, r.read().decode()[:200]
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, read_head(r).decode(errors="replace")[:200]
+    finally:
+        _forget_devices()
+
+
+def heater_enabled(get=None):
+    """Does the panel say a heater is enabled right now? True when it cannot
+    be read: the answer only ever lengthens a cooldown, so the doubtful
+    direction is the long one."""
+    try:
+        dev = {d.get("id"): d for d in (get or aq_get)("/api/devices").get("devices", [])}
+    except Exception:                                     # noqa: BLE001
+        return True
+    return any(str((dev.get(h) or {}).get("state", "")).lower() in ("on", "enabled")
+               for h in C.HEATERS)
+
+
+# EVERYTHING OFF: the order, and why, is commands.ALL_OFF_* -- the Control
+# tab's confirmation is built from the same names.
+ALL_OFF_HEATERS = C.ALL_OFF_HEATERS
+ALL_OFF_SWITCHES = C.ALL_OFF_SWITCHES
+
 
 def execute(cmd, guard):
-    C.validate(cmd)
-    guard.check(cmd)
+    # THE VALIDATED COPY IS THE ONE THAT RUNS. validate() normalises -- " 90 "
+    # to 90, True to 1, "1e2" to 100 -- and this used to discard its answer
+    # and send the raw value on to AqualinkD, so what was checked and what was
+    # pressed could differ.
+    cmd = C.validate(cmd)
+    heating = (cmd.get("action") == "set" and cmd.get("device") in C.HEATER_FLOW
+               and not C.is_off(cmd) and heater_enabled())
+    guard.check(cmd, heating=heating)
     a = cmd["action"]
     if a == "all_off":
         # Every circuit is attempted even after one fails — a half-off pool is
@@ -506,11 +652,14 @@ def execute(cmd, guard):
             except Exception as e:
                 results.append((dev, str(e)[:40]))
                 failed.append(dev)
-        for dev in ("Spa", "Aux_1", "Aux_2", "Aux_3", "Aux_4", "Aux_5"):
+        for dev in ALL_OFF_HEATERS + ALL_OFF_SWITCHES:
             off(dev)
         # The pump goes last: turning it off first strands anything still running.
-        off("Filter_Pump")
-        guard.record(cmd)
+        off(C.ALL_OFF_LAST)
+        # EVERY DEVICE IT SWITCHED IS NOW IN ITS COOLDOWN, as if each had been
+        # switched by hand: pump on, everything off, pump on a second later is
+        # short-cycling whichever button did it.
+        guard.record(cmd, also=ALL_OFF_HEATERS + ALL_OFF_SWITCHES + (C.ALL_OFF_LAST,))
         return {"ok": not failed, "detail": results,
                 "failed": failed,
                 "error": ("could not switch off: " + ", ".join(failed)) if failed else None}
@@ -518,7 +667,7 @@ def execute(cmd, guard):
         # aq_get raises on a failure, so reporting ok unconditionally after it
         # returned is sound — but say so, rather than leaving the next reader to
         # work out that this literal is not the same mistake as the one above.
-        aq_get("/api/devices")          # raises if the panel is unreachable
+        aq_get("/api/devices", fresh=True)   # raises if the panel is unreachable
         guard.record(cmd)
         return {"ok": True, "detail": "re-read the panel"}
     if a == "program":
@@ -575,9 +724,9 @@ def aq_put_json(path, body, timeout=20):
                                  headers={"Content-Type": "application/json"}, method="PUT")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode(errors="replace")[:200]
+            return r.status, read_head(r).decode(errors="replace")[:200]
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors="replace")[:200]
+        return e.code, read_head(e).decode(errors="replace")[:200]
 
 
 def change_cron(cmd, guard, get=None, put=None, report=None):
@@ -967,9 +1116,9 @@ def aq_poke(path, timeout=15):
                                  method="PUT")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read().decode(errors="replace")[:200]
+            return r.status, read_head(r).decode(errors="replace")[:200]
     except urllib.error.HTTPError as e:
-        return e.code, e.read().decode(errors="replace")[:200]
+        return e.code, read_head(e).decode(errors="replace")[:200]
 
 
 def schedules_reporter(server, stop, get=None, poke=None, clock=time.time,
@@ -1018,6 +1167,11 @@ class Claims:
     reason.
     """
 
+    # BOUNDED. Anything on the house LAN can post a claim, as fast as it
+    # likes; only the newest unexpired one is ever read, so the rest is memory
+    # a caller could grow without limit.
+    MAX = 16
+
     def __init__(self, ttl=CLAIM_TTL):
         self.ttl = ttl
         self._claims = []              # (expires_at, door)
@@ -1025,7 +1179,9 @@ class Claims:
 
     def add(self, door, now):
         with self._lock:
+            self._claims = [(e, d) for e, d in self._claims if e > now]
             self._claims.append((now + self.ttl, door))
+            del self._claims[:-self.MAX]
 
     def take(self, now):
         """The most recent unexpired door, and forget it. None if nobody claimed.
@@ -1051,7 +1207,7 @@ APP_WINDOW_S = 90
 # Which watched column a setpoint's VALUE is reported in, for describing a
 # change in it. From commands.py, the vocabulary both ends validate against.
 _VALUE_DEVICE = {sp["value_column"]: d for d, sp in C.SETPOINTS.items()
-                 if sp.get("value_column")}
+                 if sp.get("value_column") and not sp.get("measured")}
 
 
 def describe_change(col, value):
@@ -1209,7 +1365,9 @@ def record_change(activity, changes, door):
 
 
 # poolhound local's edits: POST /local/<one of these>. See claim_server.
-LOCAL_EDITS = ("scene/save", "scene/delete", "scene/run", "schedule/create", "schedule/cancel")
+LOCAL_EDITS = ("scene/save", "scene/delete", "scene/run", "scene/stop",
+               "schedule/create", "schedule/cancel",
+               "setpoint", "all_off", "press")
 LOCAL_HEADER = "X-Poolhound-Local"
 
 
@@ -1244,6 +1402,14 @@ def local_host_ok(host, extra=None):
 
 
 _LOCAL_SCENE = threading.Lock()
+# EVERYTHING OFF HAS A SLOT OF ITS OWN, never the scene's: an off that waited
+# for the scene it is meant to stop would be the defect pirunner's epoch
+# exists to prevent. One at a time, so the page cannot pile up threads.
+_LOCAL_ALL_OFF = threading.Lock()
+# A CIRCUIT'S PRESS takes neither slot: an Off must never wait behind a scene.
+# One in flight per circuit, so the page cannot queue presses of the heater.
+_LOCAL_PRESSING = set()
+_LOCAL_PRESSING_LOCK = threading.Lock()
 
 
 def claim_server(claims, clock=None, activity=None, runner=None):
@@ -1259,6 +1425,11 @@ def claim_server(claims, clock=None, activity=None, runner=None):
     clock = clock or time.monotonic
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        # ONE REQUEST AT A TIME (HTTPServer, below), so a caller that opens a
+        # connection and sends nothing would otherwise hold the endpoint --
+        # and poolhound local's every press -- for as long as it liked.
+        timeout = 10
+
         def log_message(self, *a):     # its own log line, not stderr noise
             pass
 
@@ -1310,8 +1481,14 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                 return self._local(path[len("/local/"):])
             if path != "/claim":
                 return self._reply(404, {"error": "no such path"})
+            # JSON ONLY, as the /local edits: a cross-site page can send a
+            # "simple" text/plain POST without asking, and cannot send this.
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._reply(415, {"error": "expected application/json"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                if n < 0:
+                    raise ValueError("negative length")
                 if n > 4096:
                     return self._reply(413, {"error": "too large"})
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -1325,7 +1502,9 @@ def claim_server(claims, clock=None, activity=None, runner=None):
             if door is None:
                 return self._reply(400, {"error": "unknown door"})
             claims.add(door, clock())
-            log(f"claim from {door}")
+            # NOT LOGGED. Every press on poolhound local claims first, and the
+            # journal is on the card; the door is named in the change's own
+            # log line when the watcher sees it.
             return self._reply(200, {"noted": door})
 
         def _local(self, what):
@@ -1346,6 +1525,8 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                 return self._reply(403, {"error": "poolhound local only"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
+                if n < 0:
+                    raise ValueError("negative length")
                 if n > 16384:
                     return self._reply(413, {"error": "too large"})
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -1353,13 +1534,58 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                     raise ValueError("not an object")
             except Exception:
                 return self._reply(400, {"error": "expected a JSON object"})
-            if what == "scene/run":
+            if what == "press":
+                # One circuit's On or Off, as the app presses it: validated,
+                # the Guard's cooldown, the app's off after on an ON, a wake and
+                # a read-back -- about half a minute, so started, not waited on.
+                cmd, err = runner.local_press(body)
+                if cmd is None and err is None:
+                    return self._reply(422, {"error": "not a circuit poolhound switches",
+                                             "direct": True})
+                if err:
+                    return self._reply(400, {"error": err})
+                dev = cmd["device"]
+                with _LOCAL_PRESSING_LOCK:
+                    if dev in _LOCAL_PRESSING:
+                        return self._reply(409, {"error": "that circuit is already being switched"})
+                    _LOCAL_PRESSING.add(dev)
+
+                def press_one():
+                    try:
+                        runner.run_command(cmd, cmd["by"], verify=True)
+                    finally:
+                        with _LOCAL_PRESSING_LOCK:
+                            _LOCAL_PRESSING.discard(dev)
+                threading.Thread(target=press_one, daemon=True, name="poolhound-local-press").start()
+                return self._reply(202, {"started": True, "what": C.describe(cmd),
+                                         "off_after_h": cmd.get("off_after_h")})
+            if what == "all_off":
+                # Marked at once (a scene under way sends no further ON), then
+                # pressed on a thread, since execute() walks every circuit.
+                # The outcome of each lands on the activity list.
+                if not _LOCAL_ALL_OFF.acquire(blocking=False):
+                    return self._reply(409, {"error": "everything is already being switched off"})
+                try:
+                    cmd = runner.local_all_off()
+                except Exception as e:                        # noqa: BLE001
+                    _LOCAL_ALL_OFF.release()
+                    return self._reply(400, {"error": f"{type(e).__name__}: {e}"[:200]})
+
+                def all_off():
+                    try:
+                        runner.run_command(cmd, cmd["by"])
+                    finally:
+                        _LOCAL_ALL_OFF.release()
+                threading.Thread(target=all_off, daemon=True, name="poolhound-local-all-off").start()
+                return self._reply(202, {"started": True, "what": C.describe(cmd)})
+            if what in ("scene/run", "scene/stop"):
                 # A scene takes a minute; this server answers one request at
                 # a time. Started, and followed on the activity list -- ONE at
                 # a time, so a caller cannot pile up threads, each waiting to
-                # press the heater.
+                # press the heater. Stop shares the slot: it is several
+                # presses with a wake and a read-back each, just the same.
                 if not _LOCAL_SCENE.acquire(blocking=False):
-                    return self._reply(409, {"error": "a scene is already running"})
+                    return self._reply(409, {"error": "a scene is already running or stopping"})
 
                 def run():
                     try:
@@ -1368,6 +1594,25 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                         _LOCAL_SCENE.release()
                 threading.Thread(target=run, daemon=True, name="poolhound-local-scene").start()
                 return self._reply(202, {"started": True})
+            if what == "setpoint":
+                # A setpoint the app could send (pump speed, from the page's
+                # Set). Refused at once if the app would refuse it; otherwise
+                # pressed with wake and read-back, which takes about half a
+                # minute, so started rather than waited on -- and behind the
+                # scene lock, so the page cannot queue presses either.
+                cmd, err = runner.local_setpoint(body)
+                if err:
+                    return self._reply(400, {"error": err})
+                if not _LOCAL_SCENE.acquire(blocking=False):
+                    return self._reply(409, {"error": "the Pi is already running a scene or a press"})
+
+                def press():
+                    try:
+                        runner.run_command(cmd, cmd["by"], verify=True)
+                    finally:
+                        _LOCAL_SCENE.release()
+                threading.Thread(target=press, daemon=True, name="poolhound-local-setpoint").start()
+                return self._reply(202, {"started": True, "what": C.describe(cmd)})
             try:
                 result, err = runner.edit(what, body)
             except Exception as e:                            # noqa: BLE001
@@ -1417,9 +1662,11 @@ def watcher(server, stop, read=None, clock=None, claims=None, activity=None):
     read = read or read_sample
     clock = clock or time.monotonic
     watch = ChangeWatch()
+    down = Episode("watch", log)
     while not stop.is_set():
         try:
             sample = read()
+            down.ok()
             before = watch.known
             now = clock()
             if watch.saw(state_of(sample), now):
@@ -1446,8 +1693,43 @@ def watcher(server, stop, read=None, clock=None, claims=None, activity=None):
             # briefly unreachable must not end the watch for the rest of the
             # day, and this thread holds no state that an exception corrupts:
             # ChangeWatch only ever advances on a successful push.
-            log(f"watch failed: {type(e).__name__}: {e}")
+            down.failed(e)
         stop.wait(WATCH_EVERY)
+
+
+def serve_stream(server, runner, link):
+    """Run every command the open stream delivers, until it closes.
+
+    Its own function so the loop can be driven without a server. `link`
+    carries the reconnect backoff (reset by a real command) and whether an
+    odd message has already been logged.
+    """
+    # Connected (again): whatever changed on either side while the link was
+    # down is exchanged now.
+    runner.wake.set()
+    for cmd in server.stream():
+        # NOT AN OBJECT IS NOT A COMMAND, and it must not end the stream:
+        # cmd.get() raised, the loop reconnected at once with backoff just
+        # reset to one second, and the server -- which would send the same
+        # thing again -- had the agent in a tight reconnect loop.
+        if not isinstance(cmd, dict):
+            if not link.get("odd_warned"):
+                link["odd_warned"] = True
+                log(f"  stream sent a {type(cmd).__name__}, not a command; "
+                    f"ignored (said once)")
+            continue
+        link["backoff"] = 1.0
+        if cmd.get("type") == "sync":
+            # The server's scenes or schedules changed. Not a command.
+            runner.wake.set()
+            continue
+        # The runner records the activity row BEFORE the ack, which is a
+        # network call of up to 20s: the watcher sees the panel move within
+        # about ten, and finding no app row yet it would credit the change to
+        # the panel. It also reads the panel back and pushes it, on its own
+        # thread, for a command that did something.
+        result = runner.run_command(cmd)
+        server.ack(cmd.get("id"), result)
 
 
 def main():
@@ -1500,8 +1782,14 @@ def main():
         return 0
 
     guard = Guard()
-    backoff = 1.0
+    link = {"backoff": 1.0, "odd_warned": False}
     log(f"agent up; panel {AQUALINK}, server {a.server}")
+    # AqualinkD's own schedules are cron lines, and cron runs them in THIS
+    # machine's zone; poolhound means the pool's. Said once, at start, and
+    # nothing is written but the journal line.
+    skew = tz_mismatch()
+    if skew:
+        log(skew)
 
     # Sampling is independent of the command stream and runs on its own thread,
     # so a healthy-but-idle stream cannot stall it and a dead stream cannot stop
@@ -1573,36 +1861,20 @@ def main():
 
     while True:
         try:
-            # Connected (again): whatever changed on either side while the
-            # link was down is exchanged now.
-            runner.wake.set()
-            for cmd in server.stream():
-                backoff = 1.0
-                if cmd.get("type") == "sync":
-                    # The server's scenes or schedules changed. Not a command.
-                    runner.wake.set()
-                    continue
-                # The runner records the activity row BEFORE the ack, which is
-                # a network call of up to 20s: the watcher sees the panel move
-                # within about ten, and finding no app row yet it would credit
-                # the change to the panel. It also reads the panel back and
-                # pushes it, on its own thread, for a command that did something.
-                result = runner.run_command(cmd)
-                server.ack(cmd.get("id"), result)
-
+            serve_stream(server, runner, link)
             log("stream closed by the other end")
         except KeyboardInterrupt:
             log("stopping")
             stop.set()
             return 0
         except (urllib.error.URLError, socket.timeout, ssl.SSLError, OSError) as e:
-            log(f"stream lost ({type(e).__name__}); retrying in {backoff:.0f}s")
+            log(f"stream lost ({type(e).__name__}); retrying in {link['backoff']:.0f}s")
         except Exception as e:
-            log(f"unexpected {type(e).__name__}: {e}; retrying in {backoff:.0f}s")
+            log(f"unexpected {type(e).__name__}: {e}; retrying in {link['backoff']:.0f}s")
         # This link drops: the wifi here runs around -63 dBm and has before.
         # Backoff keeps a server outage from becoming a connection storm.
-        time.sleep(backoff)
-        backoff = min(backoff * 2, 60.0)
+        time.sleep(link["backoff"])
+        link["backoff"] = min(link["backoff"] * 2, 60.0)
 
 if __name__ == "__main__":
     sys.exit(main())

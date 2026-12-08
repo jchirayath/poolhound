@@ -109,6 +109,29 @@ ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/poolhound /var/lib/poolhound
 RuntimeDirectory=poolhound
+# KEPT ACROSS A RESTART, OR THE INTERLOCKS ARE NOT. RuntimeDirectoryPreserve
+# defaults to `no`, which DELETES /run/poolhound every time the unit stops --
+# a restart, a watchdog kill, every update-pi.sh deploy. guard.json (the gas
+# heater's cooldown, the ids already run) and activity.json live there for the
+# single purpose of surviving exactly those events, so the default undid them
+# while every line of the agent that writes them was correct. `restart` keeps
+# the directory through a restart and still clears it on a full stop and at
+# reboot, which is the lifetime the Guard is designed for. Verify it on the Pi,
+# not here: guard.json must still be there after `systemctl restart`.
+RuntimeDirectoryPreserve=restart
+# A CEILING, so a leak or a flood of claims cannot take the board's memory
+# with it -- the same board runs AqualinkD. MEASURED at 22-31 MB on a Pi 3B;
+# the kernel kills it at this, Restart=always brings it back, and the
+# interlocks above survive that too.
+#
+# ON A RASPBERRY PI THIS LINE DOES NOTHING UNTIL THE BOOT LINE SAYS SO. The
+# firmware boots with `cgroup_disable=memory`, so systemd accepts the setting,
+# `systemctl show -p MemoryMax` echoes it back, and nothing enforces it:
+# `MemoryCurrent` reads `[not set]`, which is the tell. Append
+# `cgroup_memory=1 cgroup_enable=memory` to /boot/firmware/cmdline.txt (one
+# line) and reboot; deploy/README.md has the steps. The same switch is what
+# makes a Docker `mem_limit` on that board mean anything.
+MemoryMax=128M
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

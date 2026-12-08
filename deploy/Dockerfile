@@ -9,7 +9,18 @@
 # Everything except the WaterGuru path is stdlib. That is deliberate and worth
 # preserving: it is why this container can be rebuilt from scratch at any time
 # without a lockfile archaeology exercise.
-FROM python:3.12-slim
+#
+# BY DIGEST, NOT BY TAG. A tag is a pointer somebody else moves; the digest is
+# the multi-arch index of python:3.12-slim as of 2026-11-13. Bump it the way a
+# requirements pin is bumped -- deliberately, after
+#   docker buildx imagetools inspect python:3.12-slim
+# -- so a rebuild produces the same base it did yesterday.
+#
+# THE OS PACKAGES ARE OUTSIDE THE DEPENDENCY GATE. osv-scanner reads
+# deploy/requirements.txt, which is the Python half. Debian's packages in this
+# base, and nodejs and tini below, are not in that lock and nothing here scans
+# them; refreshing the digest is how they are updated.
+FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
 
 # tini because the server spawns threads for the SSE fan-out and we want signals
 # delivered properly on `docker compose down`; without an init, PID 1 ignores
@@ -19,16 +30,29 @@ FROM python:3.12-slim
 # the image the check silently returned, so the one thing standing between an
 # apostrophe in a JS string literal and a dead page had never executed on the
 # machine that renders after every sample, every write and every six hours.
+#
+# NODE_MAJOR IS WHICHEVER NODE THIS BASE'S DEBIAN SHIPS, stated so it can be
+# compared. A workstation's newer Node accepts syntax this one refuses, so a
+# page could pass every local render and then fail to render here; checks_parity
+# reads this line and says so when the two differ. The build refuses a base
+# whose Node is not this one, so the statement cannot go stale on a digest bump.
+ARG NODE_MAJOR=20
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tini ca-certificates tzdata nodejs \
+ && node -e "const m = process.versions.node.split('.')[0]; if (m !== process.env.NODE_MAJOR) { console.error('this base installs Node ' + m + ' and NODE_MAJOR says ' + process.env.NODE_MAJOR + ': update NODE_MAJOR'); process.exit(1); }" \
  && rm -rf /var/lib/apt/lists/* \
  && useradd -u 1010 -m -s /usr/sbin/nologin poolhound
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TZ=America/Los_Angeles
 
 # Dependencies as their own layer, so a code change does not re-resolve them.
+# --require-hashes: requirements.txt is a full lock with a sha256 for every
+# distribution, so pip installs exactly those bytes or fails the build. Wheels
+# only, so nothing is compiled from an sdist inside the image.
 COPY deploy/requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: \
+      -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
 
 WORKDIR /app
 COPY poolhound/ /app/poolhound/
@@ -63,7 +87,12 @@ COPY docs/screenshots/cards/ /app/docs/screenshots/cards/
 # looking unbranded and nothing anywhere reported a fault. config.RUNTIME_ASSETS
 # declares it now and bin/selftest fails this build if it is not here.
 COPY docs/poolhound-mark-email.png /app/docs/poolhound-mark-email.png
-RUN chmod +x /app/bin/* && chown -R poolhound:poolhound /app
+# ROOT-OWNED AND READ-ONLY TO THE PROCESS. /app was chown'd to poolhound, so
+# the code the server runs was writable by the server: anything that got a
+# write primitive inside the container could rewrite poolhound/*.py and have
+# cron's next `docker compose exec` run it. Nothing writes under /app at run
+# time -- data is /data, pages /site, secrets /vault, scratch /tmp.
+RUN chmod -R u=rwX,go=rX /app && chmod 0755 /app/bin/*
 
 # Data and site are BIND MOUNTS at runtime, never baked in. The data mount is an
 # Azure Files share, which is the whole point: the container and the VM are
@@ -120,7 +149,7 @@ ENV POOLHOUND_DATA=/data POOLHOUND_SITE=/site POOLHOUND_PORT=8787
 RUN POOLHOUND_CONFIG=/app/config/config.example.toml python -m poolhound.selftest
 
 ARG REVISION=unknown
-RUN printf '%s\n' "$REVISION" > /app/REVISION && chown poolhound:poolhound /app/REVISION
+RUN printf '%s\n' "$REVISION" > /app/REVISION && chmod 0644 /app/REVISION
 VOLUME ["/data", "/site"]
 
 USER poolhound

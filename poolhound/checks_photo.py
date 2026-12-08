@@ -16,9 +16,7 @@ def _apple_makernote(x, y, z, order=b"MM", tag=0x0008, typ=10, count=3):
 
     Built rather than borrowed. The alternative is a real iPhone photograph in
     the repository, which is somebody's house, somebody's GPS fix and a
-    megabyte of it — for three numbers. This fixture is checked against
-    exiftool below, so it is not merely self-consistent: the same bytes are
-    read the same way by the reference implementation.
+    megabyte of it — for three numbers.
     """
     end = ">" if order == b"MM" else "<"
     hdr = b"Apple iOS\x00" + b"\x00\x01" + order
@@ -78,17 +76,6 @@ def t_the_camera_tilt_is_read_without_a_host_binary():
     t = ps.tilt_from_gravity(*got) if got else None
     check("which becomes a camera tilt", t is not None and round(t["tilt_deg"]), 60)
 
-    # THE REFERENCE IMPLEMENTATION AGREES, where it is installed. This is what
-    # makes the fixture evidence rather than a mirror: exiftool parses the same
-    # bytes independently, and a disagreement means the format was misread.
-    if shutil.which("exiftool"):
-        r = subprocess.run(["exiftool", "-s3", "-n", "-AccelerationVector", p],
-                           capture_output=True, text=True, timeout=25)
-        ref = [round(float(v), 3) for v in r.stdout.replace(",", " ").split()]
-        check("exiftool reads the same three numbers from the same bytes",
-              ref, got)
-    else:
-        print("      (exiftool absent here — the cross-check did not run)")
 
 
 def t_a_hostile_maker_note_is_refused_not_guessed():
@@ -165,7 +152,7 @@ def t_the_camera_fields_are_read_from_the_original():
 
     Asserted by watching which PATH each reader is handed, because the
     filenames are the whole question: original first, converted only as a
-    fallback for the sips route where Pillow cannot open the original.
+    fallback when Pillow cannot open the original.
     """
     import os
     import tempfile
@@ -177,21 +164,17 @@ def t_the_camera_fields_are_read_from_the_original():
     _photo(src)
 
     seen = []
-    real_pillow, real_exiftool = ps._exif_via_pillow, ps._exif_via_exiftool
+    real_pillow = ps._exif_via_pillow
 
     def spy_pillow(path):
         seen.append(("pillow", os.path.basename(path)))
         return real_pillow(path)
 
-    def spy_exiftool(path):
-        seen.append(("exiftool", os.path.basename(path)))
-        return real_exiftool(path)
-
-    ps._exif_via_pillow, ps._exif_via_exiftool = spy_pillow, spy_exiftool
+    ps._exif_via_pillow = spy_pillow
     try:
         out, err = ps.prepare_photo(open(src, "rb").read())
     finally:
-        ps._exif_via_pillow, ps._exif_via_exiftool = real_pillow, real_exiftool
+        ps._exif_via_pillow = real_pillow
 
     check("the photo was accepted", err, None)
     check("the tilt survived the round trip", out and out.get("tilt_deg"), 59.8)
@@ -322,8 +305,9 @@ def t_a_decompression_bomb_is_refused_before_it_is_decoded():
     res, err = pool_shape.prepare_photo(data)
     check("but it is refused", res is None and bool(err), True)
     check("and the message says why, in pixels", "pixels" in (err or ""), True)
-    check("the ceiling is below what the container can hold",
-          pool_shape.MAX_PIXELS * 3 < 512 * 1024 * 1024, True)
+    # "The ceiling is below what the container can hold" was asserted here as
+    # MAX_PIXELS * 3 < 512 MB, and a decode is not 3 bytes a pixel: it is
+    # measured now, per format, by t_every_format_decodes_within_the_budget.
     # A photo any phone actually produces must still be accepted — a guard that
     # refuses the real case is the same defect in the other direction.
     ok, ok_err = pool_shape.prepare_photo(bomb(2400, 1600))
@@ -420,3 +404,549 @@ def t_the_page_gets_the_rate_units_from_the_one_place_that_defines_them():
     # assertion is simply that they are not in it.
     check("the CCF conversion is nowhere in the page script",
           "748" in render.TEMPLATE, False)
+
+
+class _HostWithoutTools:
+    """A module that answers like `shutil` or `subprocess` on the image.
+
+    The image carries none of sips, exiftool, magick, convert or heif-convert.
+    `which` finds nothing and `run` records that it was asked, so a host program
+    creeping back into the photo path is caught wherever this runs.
+    """
+
+    def __init__(self, real, asked):
+        self._real, self._asked = real, asked
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def which(self, name, *a, **k):
+        return None
+
+    def run(self, argv, *a, **k):
+        self._asked.append(argv[0] if argv else "")
+        raise FileNotFoundError(argv[0] if argv else "")
+
+
+def t_an_iphone_photo_is_prepared_with_only_the_dependencies():
+    """HEIC is what an iPhone writes by default, and nothing put one through
+    prepare_photo the way the server does: with Pillow and pillow-heif and no
+    host program at all -- the only path there is now."""
+    import io
+    from . import pool_shape as ps
+    from .selftest import skipped
+    try:
+        from PIL import Image
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except ImportError:
+        skipped("a HEIC prepared as the server prepares it",
+                "no pillow-heif here (t_the_gates_run_on_what_the_image_ships says why)")
+        return
+
+    def encoded(fmt, w, h):
+        b = io.BytesIO()
+        Image.new("RGB", (w, h), (10, 120, 200)).save(b, fmt)
+        return b.getvalue()
+
+    asked = []
+    real_shutil, real_subprocess = ps.shutil, ps.subprocess
+    ps.shutil = _HostWithoutTools(real_shutil, asked)
+    ps.subprocess = _HostWithoutTools(real_subprocess, asked)
+    try:
+        heic = encoded("HEIF", 4032, 3024)
+        check("the fixture is a HEIC by its magic", ps.is_heic(heic), True)
+        got, err = ps.prepare_photo(heic)
+        check("a 4032x3024 HEIC is accepted with no host program", err, None)
+        check("and shrunk to the page's 1600", got and (got["width"], got["height"]),
+              (1600, 1200))
+        check("and sent back as a JPEG", (got or {}).get("data_url", "")[:23],
+              "data:image/jpeg;base64,")
+        got, err = ps.prepare_photo(encoded("JPEG", 4032, 3024))
+        check("a 4032x3024 JPEG is shrunk by Pillow too",
+              (err, got and got["width"]), (None, 1600))
+    finally:
+        ps.shutil, ps.subprocess = real_shutil, real_subprocess
+    check("and no host program was asked for", asked, [])
+
+
+def _break_the_pillow_converter():
+    """Make Pillow's conversion fail, as it would with pillow-heif missing."""
+    from . import pool_shape as ps
+    real = ps._pillow_to_jpeg
+    ps._pillow_to_jpeg = lambda *a, **k: False
+    return lambda: setattr(ps, "_pillow_to_jpeg", real)
+
+
+# THE FIXTURE FOR EACH FORMAT AT ITS CEILING, in the mode that costs most per
+# pixel as measured: RGBA for PNG and WebP, L for BMP (its RGB form hits the
+# byte cap long before the pixel ceiling), RGB for the rest.
+_CEILING_MODES = {"jpeg": ("JPEG", "RGB"), "gif": ("GIF", "L"), "png": ("PNG", "RGBA"),
+                  "bmp": ("BMP", "L"), "heic": ("HEIF", "RGB"), "webp": ("WEBP", "RGBA")}
+
+_FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+_COMMITTED = {"heic": "ceiling-heic.heic", "webp": "ceiling-webp.webp"}
+
+_MAKE = r'''
+import sys
+from PIL import Image
+import pillow_heif; pillow_heif.register_heif_opener()
+Image.MAX_IMAGE_PIXELS = None
+fmt, mode, w, h, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+g = Image.linear_gradient("L").resize((w, h))
+im = g if mode == "L" else Image.merge(mode, [g] * len(mode))
+kw = {"PNG": {"compress_level": 1}, "WEBP": {"lossless": True}, "HEIF": {"quality": 60}}
+im.save(out, fmt, **kw.get(fmt, {}))
+'''
+
+# Run in a process of its own, so that what it measures is one upload: its own
+# peak (which must stay small -- the decode is not in here) and its child's.
+_MEASURE = r'''
+import json, resource, sys
+sys.path.insert(0, sys.argv[1])
+from poolhound import pool_shape as ps
+data = open(sys.argv[2], "rb").read()
+unit = 1 if sys.platform == "darwin" else 1024
+
+
+# THIS PROCESS'S OWN PEAK, NOT ITS PARENT'S. Linux carries ru_maxrss across
+# exec, so in the image's build gate -- where the selftest that starts this
+# process has grown to hundreds of MB -- the decode could run right here and
+# never rise above the inherited figure: the breaker that puts it here went
+# unnoticed in the image while it fired on the Mac. VmHWM belongs to the
+# address space, which exec replaces.
+def peak():
+    try:
+        with open("/proc/self/status") as f:
+            return next(int(l.split()[1]) * 1024 for l in f if l.startswith("VmHWM:"))
+    except (OSError, StopIteration):
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+
+
+base = peak()
+res, err = ps.prepare_photo_bounded(data)
+print(json.dumps({"err": err, "width": (res or {}).get("width"),
+    "self": peak() - base,
+    "child": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * unit}))
+'''
+
+
+def _measure_upload(path):
+    import json
+    import subprocess
+    import sys
+    from . import config
+    r = subprocess.run([sys.executable, "-I", "-c", _MEASURE, config.root(), path],
+                       capture_output=True, text=True, timeout=300)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"err": "the measuring process said nothing: "
+                       + (r.stderr.strip().splitlines() or ["?"])[-1]}
+
+
+def t_every_format_decodes_within_the_budget():
+    """Each format at exactly its pixel ceiling, decoded the way the server
+    decodes it -- in the child, on Pillow, with no host program -- and measured.
+
+    The ceiling was justified by arithmetic (40 Mpx x 3 bytes < 512 MB), and
+    the arithmetic was wrong by a factor of four to seven: a 40 Mpx HEIC upload
+    was OOM-killed in a container built like the server's while every gate here
+    passed, because this workstation shrank it with sips in a process nobody
+    measured. Measured, not argued, so a ceiling that grows past the budget --
+    or a Pillow that starts costing more -- fails here."""
+    import math
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    from . import pool_shape as ps
+    from .selftest import skipped
+    try:
+        import PIL                                          # noqa: F401
+        import pillow_heif
+    except ImportError:
+        skipped("every format decodes within the budget", "no Pillow or pillow-heif here")
+        return
+    pillow_heif.register_heif_opener()      # this process opens the HEIC fixture's header
+    budget_mb = ps.PHOTO_DECODE_BUDGET >> 20
+    d = tempfile.mkdtemp(prefix="ph-ceiling-")
+    for kind, (fmt, mode) in _CEILING_MODES.items():
+        px = ps.PIXEL_CEILINGS[kind]
+        w = int(math.sqrt(px * 4 / 3))
+        h = px // w
+        if kind in _COMMITTED:
+            # Committed, because their ENCODERS cost more than the decode being
+            # measured: building the 25 Mpx HEIC was OOM-killed in a container
+            # with the server's 512 MB, where the decode itself fits. A gradient
+            # compresses to a few KB. Held to the ceiling, so a ceiling that
+            # moves cannot leave the fixture measuring the old one.
+            path = os.path.join(_FIXTURES, _COMMITTED[kind])
+            from PIL import Image
+            with Image.open(path) as im:
+                fw, fh = im.size
+            check(f"the committed {kind.upper()} fixture is at its ceiling "
+                  f"(regenerate it with checks_photo._MAKE if the ceiling moved)",
+                  px * 0.98 <= fw * fh <= px, True)
+            w, h = fw, fh
+        else:
+            path = os.path.join(d, f"{kind}.{fmt.lower()}")
+            subprocess.run([sys.executable, "-c", _MAKE, fmt, mode, str(w), str(h), path],
+                           check=True, capture_output=True, timeout=300)
+        got = _measure_upload(path)
+        check(f"a {w}x{h} {kind.upper()} ({px / 1e6:g} Mpx, its ceiling) is accepted",
+              got.get("err"), None)
+        check(f"and decodes in its child within {budget_mb} MB",
+              (got.get("child") or 0) <= ps.PHOTO_DECODE_BUDGET, True)
+        check("and not in the process that asked for it",
+              (got.get("self") or 0) < 48 * 1024 * 1024, True)
+        if kind not in _COMMITTED:
+            os.remove(path)
+    os.rmdir(d)
+
+
+def t_the_ceiling_is_the_decoders_format_not_the_bytes():
+    """The pixel ceiling is chosen by the format Pillow will decode.
+
+    It was chosen by sniffing: is_heic() looks for "ftypheic" in the first 64
+    bytes, and a WebP can carry those bytes in an ICC chunk that early. Pillow
+    decodes it as the WebP it is -- the costliest format per pixel -- under
+    HEIC's ceiling, nearly twice WebP's. The ceilings are shrunk here so a
+    small image stands for a large one; the refusal comes before any decode."""
+    import io
+    from . import pool_shape as ps
+    from .selftest import skipped
+    try:
+        from PIL import Image
+    except ImportError:
+        skipped("the ceiling is the decoder's format", "no Pillow here")
+        return
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 200), (40, 90, 160)).save(
+        buf, "WEBP", icc_profile=b"\0\0\0\x18ftypheic" + b"\0" * 64)
+    data = buf.getvalue()
+    check("a WebP can carry HEIC's magic where the sniff looks", ps.is_heic(data), True)
+    real = dict(ps.PIXEL_CEILINGS)
+    ps.PIXEL_CEILINGS.update({"webp": 10_000, "heic": 10**9})
+    try:
+        res, err = ps.prepare_photo(data)
+        check("it is held to WebP's ceiling, not HEIC's", res is None and "WEBP" in (err or ""), True)
+    finally:
+        ps.PIXEL_CEILINGS.clear()
+        ps.PIXEL_CEILINGS.update(real)
+
+
+def _break_the_format_choice():
+    """Choose the ceiling by sniffing the bytes again."""
+    from . import pool_shape as ps
+    real = ps.decoded_size_and_format
+    ps.decoded_size_and_format = lambda path, data: (real(path, data)[0], None)
+    return lambda: setattr(ps, "decoded_size_and_format", real)
+
+
+def _compose_mb(text, key):
+    import re
+    m = re.search(rf"^\s*{key}:\s*(\d+)([mg])\s*$", text, re.M)
+    return None if not m else int(m[1]) * (1024 if m[2] == "g" else 1)
+
+
+def t_the_photo_path_fits_in_the_containers_memory():
+    """What mem_limit has to hold while a photo is in hand, added up from the
+    numbers the code enforces, against the numbers compose sets.
+
+    This process, the bytes being read, the copy the decode stages in /tmp --
+    a tmpfs, so memory -- and one decode budget per decode slot. With two slots,
+    a 60 MB cap and a 150 MB read budget it came to well over 512 MB, which is
+    what let one public upload end the server."""
+    import os
+    import re
+    from . import config, pool_shape as ps, server as S
+    from .selftest import skipped
+    p = os.path.join(config.root(), "deploy", "compose.poolhound.yml")
+    if not os.path.exists(p):
+        skipped("the photo path against compose's limits", "no deploy/ in this tree")
+        return
+    with open(p, encoding="utf-8") as f:
+        text = f.read()
+    limit_mb = _compose_mb(text, "mem_limit")
+    tmp = re.search(r"-\s*/tmp:size=(\d+)m", text)
+    check("compose names a mem_limit", bool(limit_mb), True)
+    check("and a size for the /tmp tmpfs", bool(tmp), True)
+    if not (limit_mb and tmp):
+        return
+    mb = 1024 * 1024
+    need = (ps.SERVER_SHARE + S.UPLOAD_BUDGET + ps.MAX_PHOTO_BYTES
+            + S.PHOTO_SLOTS * ps.PHOTO_DECODE_BUDGET)
+    check(f"server {ps.SERVER_SHARE // mb} + reads {S.UPLOAD_BUDGET // mb} + staged "
+          f"{ps.MAX_PHOTO_BYTES // mb} + {S.PHOTO_SLOTS} x decode "
+          f"{ps.PHOTO_DECODE_BUDGET // mb} MB fit in mem_limit {limit_mb} MB",
+          need <= limit_mb * mb, True)
+    check("the staged copy fits in the /tmp tmpfs",
+          S.PHOTO_SLOTS * ps.MAX_PHOTO_BYTES <= int(tmp[1]) * mb, True)
+    check("the server takes no larger an upload than the photo reader",
+          S.PHOTO_MAX_BYTES, ps.MAX_PHOTO_BYTES)
+
+
+def _service_block(text, name):
+    """One service's lines from the compose fragment, header to the next service."""
+    import re
+    m = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  \S|\Z)", text, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+def t_the_cron_jobs_spend_their_own_memory():
+    """The sum above holds only if nothing else runs in the server's container.
+
+    collect.sh ran every cron job with `docker compose exec` into it, so render,
+    watch and the collectors spent the same 512 MB as the server and the photo
+    decode, and the sum counted none of them. On the server, the server process alone peaked
+    at 92 MB and the container at 157 with the jobs in it. They run in
+    poolhound-jobs now, with a limit of their own and the same lock volume."""
+    import os
+    import re
+    from . import config
+    from .selftest import skipped
+    root = config.root()
+    cs, cf = (os.path.join(root, "deploy", n) for n in ("collect.sh", "compose.poolhound.yml"))
+    if not (os.path.exists(cs) and os.path.exists(cf)):
+        skipped("the cron jobs' own memory", "no deploy/ in this tree")
+        return
+    with open(cs, encoding="utf-8") as f:
+        code = "\n".join(l for l in f.read().replace("\\\n", " ").splitlines()
+                         if not l.lstrip().startswith("#"))
+    with open(cf, encoding="utf-8") as f:
+        frag = f.read()
+    check("collect.sh never execs a job into the server's container",
+          re.findall(r"docker compose exec[^\n]*", code), [])
+    runs = re.findall(r"docker compose run\b[^\n]*", code)
+    check("and runs every job in poolhound-jobs",
+          bool(runs) and all(re.search(r"\spoolhound-jobs\s", r) for r in runs), True)
+    jobs, server = _service_block(frag, "poolhound-jobs"), _service_block(frag, "poolhound")
+    check("which has a memory limit of its own", bool(re.search(r"^\s+mem_limit:", jobs, re.M)), True)
+    check("and is not started as a service", '"jobs"' in jobs, True)
+    check("and both take their locks in the same volume",
+          ("- poolhound_locks:/run/poolhound" in jobs,
+           "- poolhound_locks:/run/poolhound" in server), (True, True))
+
+
+def t_the_server_share_is_read_from_the_serving_process():
+    """memwatch picks the serving process out of the container's /proc.
+
+    bootstrap-server.sh --check holds pool_shape.SERVER_SHARE against this
+    number, measured on the server. Read from a /proc laid out as the container's is:
+    tini, which echoes the command, the server, and a cron job that is larger
+    than either and is not the server."""
+    import os
+    import shutil
+    import tempfile
+    from . import memwatch
+    root = tempfile.mkdtemp(prefix="ph-proc-")
+    try:
+        for pid, argv, kb in (("1", ["/usr/bin/tini", "--", "python", "/app/bin/serve"], 1424),
+                              ("7", ["python", "/app/bin/serve"], 92560),
+                              ("9", ["python", "/app/bin/watch"], 400000)):
+            os.mkdir(os.path.join(root, pid))
+            with open(os.path.join(root, pid, "cmdline"), "wb") as f:
+                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
+            with open(os.path.join(root, pid, "status"), "w") as f:
+                f.write(f"Name:\tpython\nVmHWM:\t{kb} kB\nVmRSS:\t{kb} kB\n")
+        check("the serving process's own peak, not tini's or a job's",
+              memwatch.peak_of(memwatch.SERVER_CMD, proc=root), 92560 * 1024)
+        check("and nothing found is 0, which the check reports as unmeasured",
+              memwatch.peak_of("bin/nothing", proc=root), 0)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def _break_the_server_pick():
+    """Take the peak of every process in the container."""
+    from .checks_structure import _break_live_code
+    return _break_live_code("poolhound/memwatch.py", "poolhound.memwatch",
+                            "endswith(cmd_part)", "endswith(\"\")")
+
+
+def t_a_reply_from_outside_is_read_with_a_ceiling():
+    """Every reply from a service we do not run goes through httpread.
+
+    weather, leslies, waterguru, the assistant's error body, the Pi's AqualinkD
+    and sync replies all read to the end with r.read(). On a workstation an
+    enormous reply is only memory; on the server the job reading it has a hard
+    limit, and on the Pi it is the agent that holds the panel."""
+    import io
+    import os
+    import re
+    from . import config, httpread
+    check("a reply within its ceiling is read whole",
+          httpread.read_capped(io.BytesIO(b"x" * 10), 10), b"x" * 10)
+    try:
+        httpread.read_capped(io.BytesIO(b"x" * 11), 10)
+        refused = False
+    except httpread.TooLarge:
+        refused = True
+    check("one byte past it is refused, not truncated", refused, True)
+    check("a prefix read takes only the prefix",
+          httpread.read_head(io.BytesIO(b"x" * 100), 7), b"x" * 7)
+    pkg = os.path.join(config.root(), "poolhound")
+    whole = []
+    for name in sorted(os.listdir(pkg)):
+        if not name.endswith(".py") or name.startswith(("checks_", "selftest")) \
+                or name == "httpread.py":
+            continue
+        with open(os.path.join(pkg, name), encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
+                if re.search(r"\b(r|e|resp|response)\.read\(\)|\br\.json\(\)(?!\.then)", line) \
+                        and ".then(" not in line:
+                    whole.append(f"{name}:{n}")
+    check("no module reads an outside reply to its end", whole, [])
+
+
+def _break_the_weather_ceiling():
+    """Read Open-Meteo's answer whole again."""
+    from .checks_structure import _break_source_file
+    return _break_source_file(
+        "poolhound/weather.py",
+        'json.loads(read_capped(r, JSON_CAP, source).decode("utf-8", "replace"))',
+        'json.loads(r.read().decode("utf-8", "replace"))')
+
+
+def _break_the_jobs_container():
+    """Run the cron jobs inside the server's container again."""
+    from .checks_structure import _break_source_file
+    return _break_source_file(
+        "deploy/collect.sh",
+        "  docker compose run --rm -T --no-deps -e POOLHOUND_RUN_BY=",
+        "  docker compose exec -T -e POOLHOUND_RUN_BY=")
+
+
+def t_a_decode_the_kernel_kills_is_an_answer_not_a_crash():
+    """The child is the process the kernel kills when a decode outgrows its
+    room (it asks to be, with oom_score_adj). What the person is told, and what
+    is left behind in /tmp -- which is memory -- is the whole of the contract."""
+    import glob
+    import os
+    import signal
+    import sys
+    import tempfile
+    from . import pool_shape as ps
+    before = set(glob.glob(os.path.join(tempfile.gettempdir(), "poolhound-photo-child-*")))
+    res, err = ps.prepare_photo_bounded(
+        b"x", argv=[sys.executable, "-c",
+                    f"import os; os.kill(os.getpid(), {int(signal.SIGKILL)})"])
+    check("a killed decode is an answer", (res, err), (None, ps.TOO_BIG_TO_DECODE))
+    after = set(glob.glob(os.path.join(tempfile.gettempdir(), "poolhound-photo-child-*")))
+    check("and leaves no scratch behind", sorted(after - before), [])
+    res, err = ps.prepare_photo_bounded(b"x", argv=[sys.executable, "-c", "print('{not json')"])
+    check("a child that answers nonsense is an answer too", res is None and bool(err), True)
+    # So that a breaker run, which keeps every scratch, leaves none behind either.
+    for left in set(glob.glob(os.path.join(tempfile.gettempdir(),
+                                           "poolhound-photo-child-*"))) - before:
+        __import__("shutil").rmtree(left, ignore_errors=True)
+
+
+def t_the_decode_child_asks_to_be_the_one_killed():
+    """oom_score_adj 1000: when the container runs out, the kernel picks the
+    decode, not the server. Linux only; there is nothing to steer elsewhere."""
+    import sys
+    from .selftest import skipped
+    if sys.platform.startswith("linux"):
+        out = __import__("subprocess").run(
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); import io, contextlib\n"
+             "from poolhound import pool_shape as ps\n"
+             "sys.stdin = io.TextIOWrapper(io.BytesIO(b''))\n"
+             "with contextlib.redirect_stdout(io.StringIO()): ps._photo_child(1600)\n"
+             "print(open('/proc/self/oom_score_adj').read().strip())",
+             __import__("poolhound.config", fromlist=["root"]).root()],
+            capture_output=True, text=True, timeout=60).stdout.strip().splitlines()
+        check("the child asks to be the one the kernel kills", out[-1:] == ["1000"], True)
+    else:
+        skipped("the child's oom_score_adj", "no OOM killer to steer off Linux")
+
+
+def _break_the_webp_ceiling():
+    """Let a WebP three times the measured ceiling through: on disk, for the
+    child that decodes it, and here, where the fixture is sized."""
+    from . import pool_shape as ps
+    from .checks_structure import _break_source_file
+    undo = _break_source_file("poolhound/pool_shape.py", '"webp": 13_000_000}',
+                              '"webp": 40_000_000}')
+    if undo is None:
+        return None
+    real = ps.PIXEL_CEILINGS["webp"]
+    ps.PIXEL_CEILINGS["webp"] = 40_000_000
+
+    def both():
+        ps.PIXEL_CEILINGS["webp"] = real
+        undo()
+    return both
+
+
+def _break_the_child():
+    """Decode in the asking process again."""
+    from .checks_structure import _break_source_file
+    return _break_source_file(
+        "poolhound/pool_shape.py",
+        '    scratch = tempfile.mkdtemp(prefix="poolhound-photo-child-")\n',
+        '    return prepare_photo(data, max_px)\n'
+        '    scratch = tempfile.mkdtemp(prefix="poolhound-photo-child-")\n')
+
+
+def _break_the_memory_sum():
+    """Two decode slots again."""
+    from . import server as S
+    real = S.PHOTO_SLOTS
+    S.PHOTO_SLOTS = 2
+    return lambda: setattr(S, "PHOTO_SLOTS", real)
+
+
+def _break_the_oom_steer():
+    """The child no longer volunteers."""
+    from .checks_structure import _break_source_file
+    return _break_source_file("poolhound/pool_shape.py", 'f.write("1000")', 'f.write("0")')
+
+
+def _break_the_scratch_cleanup():
+    """Leave the child's scratch where a killed child left it. BEHAVIOUR, not
+    source: the detector calls prepare_photo_bounded in this process, which
+    loaded pool_shape long before any file could be rewritten."""
+    import shutil
+    from . import pool_shape as ps
+
+    class KeepsEverything:
+        def __getattr__(self, name):
+            return getattr(shutil, name)
+
+        def rmtree(self, *a, **k):
+            return None
+    ps.shutil = KeepsEverything()
+    return lambda: setattr(ps, "shutil", shutil)
+
+
+def _register():
+    from .checks_structure import PROVES
+    PROVES.append((t_an_iphone_photo_is_prepared_with_only_the_dependencies,
+                   _break_the_pillow_converter,
+                   "a HEIC with no converter on the server"))
+    PROVES.extend([
+        (t_every_format_decodes_within_the_budget, _break_the_webp_ceiling,
+         "a 40 Mpx WebP let through, which needs more than the budget"),
+        (t_every_format_decodes_within_the_budget, _break_the_child,
+         "a photo decoded in the process that serves every page"),
+        (t_the_ceiling_is_the_decoders_format_not_the_bytes, _break_the_format_choice,
+         "a WebP given HEIC's ceiling by the bytes it starts with"),
+        (t_the_photo_path_fits_in_the_containers_memory, _break_the_memory_sum,
+         "two decode slots, which do not fit in mem_limit"),
+        (t_the_cron_jobs_spend_their_own_memory, _break_the_jobs_container,
+         "a cron job exec'd into the server's container again"),
+        (t_the_server_share_is_read_from_the_serving_process, _break_the_server_pick,
+         "a container's largest process taken for the server"),
+        (t_a_reply_from_outside_is_read_with_a_ceiling, _break_the_weather_ceiling,
+         "Open-Meteo's answer read to its end again"),
+        (t_the_decode_child_asks_to_be_the_one_killed, _break_the_oom_steer,
+         "a decode child the kernel would not pick before the server"),
+        (t_a_decode_the_kernel_kills_is_an_answer_not_a_crash, _break_the_scratch_cleanup,
+         "a killed child's copy of the upload left in the /tmp tmpfs"),
+    ])
+
+
+_register()

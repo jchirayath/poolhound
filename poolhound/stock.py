@@ -450,7 +450,7 @@ def basis_cell(e):
 
 def block(rows, low_weeks):
     """The table of what is on hand, or the sentence saying how to start one."""
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     if not rows:
         return ('<p class="empty">Nothing recorded yet. Record a purchase when '
                 'you buy something, or count what is on the shelf now and '

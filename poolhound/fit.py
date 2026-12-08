@@ -96,7 +96,6 @@ STDLIB ONLY
 """
 import bisect
 import datetime as dt
-import html
 import math
 import random
 
@@ -1033,7 +1032,7 @@ def _skipped_words(sk):
 
 def block(res):
     """The "What moves this pool" card. Private: every figure is this pool's."""
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     if not res:
         return ""
     fc, ph, acid = res["fc"], res["ph"], res["acid"]
@@ -1120,7 +1119,7 @@ def block(res):
 
 
 def _acid_row(a):
-    esc = html.escape
+    from .markup import esc     # None is "", like every other tab
     if a["status"] == "measured":
         fig = (f"{a['est']:.0f} ({a['lo']:.0f} to {a['hi']:.0f})")
         nxt = "more doses narrow it"

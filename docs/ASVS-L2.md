@@ -139,7 +139,11 @@ volume calculator off the air once.
 `do_GET` and nothing else was live and unauthenticated with every gate green.
 
 Two public POSTs by design — `/api/pool-shape/compute` and `/api/photo` — both
-pure, both rate-limited. `/api/pool-shape` with no suffix saves and stays gated;
+pure, both rate-limited per client (the right-most `X-Forwarded-For` entry,
+which Caddy writes) under a higher global ceiling; neither re-renders a page,
+and a failure on either is a generic 500 with the detail in the log. Writes
+are rate-limited per identity, and an OFF command is exempt so a spent budget
+never holds a heater on. `/api/pool-shape` with no suffix saves and stays gated;
 the Caddy matcher carries no trailing wildcard for exactly that reason.
 
 ### V5 · File Handling — **gated**
@@ -152,13 +156,39 @@ at 60 MB on the wire and not at all on the decode: a PNG of 225 million white
 pixels is 246 KB compressed and expands to ~675 MB of RGB in a container with
 `mem_limit 512m`. One request, one OOM kill, from anyone on the internet —
 and Pillow's own bomb check only *warns* below 179 Mpx. `pool_shape.MAX_PIXELS`
-refuses it **from the file header**, before any decoder runs, using a size
-parser that needs no imaging library; `MAX_IMAGE_PIXELS` is the backstop for
-formats it cannot read.
+refuses it **from the file header**, before any decoder runs: a stdlib parser
+first (bounded to the first MiB and stopping at start-of-scan), then
+**Pillow's own header** as the authority, because the stdlib parser reports
+the first frame header and a decoy one passed a 9000x8800 JPEG as 16x16.
+Pillow raises only above twice `MAX_IMAGE_PIXELS`, so that is set to half
+the ceiling. A format the stdlib parser cannot read is answered, not a 502.
 
-A rate limiter counts arrivals and bounds no work in flight, so `_PHOTO_SLOTS`
-caps concurrent decodes at two and answers 503 beyond that — backpressure
-rather than a dead container. The returned image is stripped of metadata
+**The header check was not enough on its own.** It was justified as "40 Mpx at
+3 bytes a pixel fits", and a decode costs far more: measured on the server's
+path, about 2 bytes a pixel for a JPEG, 6–10 for PNG, 11 for HEIC and 18–22
+for WebP. One 40 Mpx HEIC was OOM-killed in a container built like the
+server's, while every gate passed, because the workstation shrank it with
+`sips` in a process nobody measured. Now each format has its own pixel ceiling
+(`pool_shape.PIXEL_CEILINGS`) sized to one decode budget, and the selftest
+decodes every format at exactly its ceiling and measures it. The format that
+picks the ceiling is the one Pillow will decode, not one sniffed from the bytes
+(a WebP can carry HEIC's magic early enough to fool a sniff); a format the
+ceilings do not name gets the smallest of them. The decode runs in
+a child process that sets `oom_score_adj` to 1000, so if a decode ever outgrows
+its room the kernel kills the child, not the server, and the person is told the
+image was too big. The parent owns the child's scratch in `/tmp` (a tmpfs), so
+a killed child leaves nothing behind.
+
+A rate limiter counts arrivals and bounds no work in flight, so the read and
+the decode are bounded separately: at most three uploads read at once within a
+byte budget of one photo (30 MB), and a body dripping under 64 KB/s after five seconds is
+dropped; only once a body is whole does it take the one `_PHOTO_SLOTS`, so a
+slow upload never holds the tracer. Both answer 503 when full. The read is chunked
+under a socket timeout and a whole-body deadline; a negative Content-Length is
+refused on every route; Caddy bounds the body at the edge (`request_body`,
+30 MiB for the photo, 1 MiB for everything else). The server process, the bytes
+being read, the copy staged in `/tmp` and one decode budget are added up and held
+under compose's `mem_limit` by the selftest. The returned image is stripped of metadata
 deliberately; carrying EXIF across would put a GPS fix in a public response.
 
 Nothing is stored. There is no upload directory and no filename from a caller
@@ -234,7 +264,7 @@ open if they drift.
 
 | use | what |
 |---|---|
-| credential store on a workstation | AES-256-GCM, `cryptography`, key from the OS keychain |
+| credential store beside Key Vault | AES-256-GCM, `cryptography`, key in a 0600 file in the server's `/vault` volume |
 | credentials on the server | Azure Key Vault via the VM's managed identity — no application credential on the host |
 | agent token | `secrets.token_urlsafe(32)` |
 | CSRF token | `secrets` |
@@ -269,7 +299,7 @@ it — two facts that have to be read together.
 
 | control | state |
 |---|---|
-| dependencies pinned, transitives included | nine exact versions in `deploy/requirements.txt` |
+| dependencies pinned, transitives included | a full hashed lock in `deploy/requirements.txt` — twenty packages, every transitive, installed with `--require-hashes`; base images pinned by digest. (Until 2026-11-13 it was nine pins and eleven transitives floated.) Debian packages in the image are outside the scan |
 | vulnerability scan | `osv-scanner`, in CI on every push **and daily on a schedule**, plus a deploy gate that refuses a dirty scan |
 | secret scanning | `gitleaks` over the working tree and over all 234 commits |
 | dependency updates | `.github/dependabot.yml`, grouped |
@@ -289,7 +319,12 @@ closed set of fields — volume, current readings with source and age, targets,
 recent doses and their cadence — and never iterates over rows, because "send a
 summary" is the instruction that quietly grows into the house address. The model
 is handed figures already computed. Any OpenAI-compatible endpoint, so a model
-on your own network is a `base_url` change and nothing leaves at all.
+on your own network is a `base_url` change and nothing leaves at all. The key
+travels as a Bearer header, so `base_url` must be https unless the host is
+loopback or RFC 1918 (`assistant.endpoint_problem`, applied at Settings and on
+every call), redirects are never followed, and the reply is capped at 1 MiB
+under a whole-call deadline. CSV exports prefix a cell starting `= + - @` with
+`'`, so a note cannot run as a spreadsheet formula.
 
 **The public build does not contain what it does not show.** The private panels
 are excised at build time, not hidden, and the build asserts no house address,
@@ -328,7 +363,7 @@ further than L2 asks.
   at 390px, light and dark.
 
 **Backups** belong here as much as anywhere: a nightly dated tarball taken under
-the writers' own per-file locks, off the share, 30 days kept, RPO 24h, RTO
+the writers' own per-file locks, off the share, 30 dailies + 8 weeklies + 12 monthlies kept, RPO 24h, RTO
 minutes — and a tarball rather than a sync, because a sync mirrors a corruption
 as eagerly as a correction, which is the failure mode this is for.
 

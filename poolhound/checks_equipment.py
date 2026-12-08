@@ -237,6 +237,31 @@ def t_a_cleaned_cell_is_a_wait_not_a_failed_fit():
           "marked cleaned" in c["why"], True)
 
 
+def t_a_plumbing_change_restarts_the_filter_and_the_cell():
+    """A sweep taken off its line moves the draw and the flow through the cell:
+    neither baseline may reach back across it, and each says why it waits."""
+    change = T0 + dt.timedelta(days=28)
+    rows = _days(31, lambda i: 600 if i < 28 else 660)
+    f = E.filter_loading(rows, [], T0 + dt.timedelta(days=31), when, num,
+                         changes=[change])
+    check("the draw before the change is not the baseline", round(f["baseline"]), 660)
+    check("too soon after it to judge", f["grade"], "insufficient")
+    check("and the wait is the plumbing change's",
+          "the plumbing change" in f["why"], True)
+    s, r = _cell_pool(60)
+    c = E.cell_yield(s, r, [], [], T0 + dt.timedelta(days=60), when, num,
+                     fit=lambda rr, ss: {"per_cell_hour": 1.0},
+                     changes=[T0 + dt.timedelta(days=50)])
+    check("nothing is judged across a plumbing change", c["windows"], [])
+    check("and the cell's wait names it",
+          "plumbing was marked changed" in c["why"], True)
+    maint = [{"ts": "2026-08-10T12:00:00", "task": "filter"},
+             {"ts": "2026-08-20T12:00:00", "task": "plumbing", "note": "sweep off"},
+             {"ts": "2026-08-15T12:00:00", "task": "cell"}]
+    check("the anomaly rule's restarts include the plumbing change",
+          [t.day for t in E.restarts(maint, "filter", when)], [10, 20])
+
+
 def _heat(start, n, body, step, temp0, spa_on=0, heat=1, set_=104, solar="0",
           both=False):
     out = []
@@ -367,6 +392,8 @@ def t_a_cleaning_is_recorded_once_and_refuses_nonsense():
         check("one row", len(lines), 2)
         check("the task is kept", row["task"], "filter")
         for bad, kw in (("unknown task", {"task": "pump"}),
+                        ("a plumbing change with no word of what changed",
+                         {"task": "plumbing", "note": "  "}),
                         ("a time in the future",
                          {"task": "cell",
                           "at": dt.datetime.now() + dt.timedelta(days=1)})):
@@ -378,6 +405,19 @@ def t_a_cleaning_is_recorded_once_and_refuses_nonsense():
             check(f"{bad} is refused", refused, True)
         with open(os.path.join(work, E.FILE)) as f:
             check("and nothing refused was written", len(f.read().splitlines()), 2)
+        row = E.record("plumbing", {}, note="pool sweep removed")
+        check("a plumbing change with its note is kept", row["note"],
+              "pool sweep removed")
+        row = E.record("pod", {})
+        check("new pod batteries are kept, with no note needed", row["task"], "pod")
+        when = lambda s: dt.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+        maint = [{"ts": "2026-08-10T12:00:00", "task": "filter"},
+                 {"ts": "2026-08-15T12:00:00", "task": "cell"},
+                 {"ts": "2026-08-20T12:00:00", "task": "pod"}]
+        check("and they restart neither the filter's baseline",
+              [t.day for t in E.restarts(maint, "filter", when)], [10])
+        check("nor the cell's",
+              [t.day for t in E.restarts(maint, "cell", when)], [15])
     finally:
         if old is None:
             os.environ.pop("POOLHOUND_DATA", None)
@@ -467,6 +507,18 @@ def _register():
         (t_a_cleaning_is_recorded_once_and_refuses_nonsense,
          _eq("    if task not in TASKS:", "    if False:"),
          "a task nobody defined written into the record"),
+        (t_a_cleaning_is_recorded_once_and_refuses_nonsense,
+         _eq('    if task == CHANGE and not str(note or "").strip():',
+             "    if False:"),
+         "a plumbing change written with no note of what changed"),
+        (t_a_plumbing_change_restarts_the_filter_and_the_cell,
+         _eq("    p = max((t for t in changes or () if t <= now), default=None)",
+             "    p = None"),
+         "a baseline reaching back across a plumbing change"),
+        (t_a_plumbing_change_restarts_the_filter_and_the_cell,
+         _eq("    return sorted(done(rows, task, when) + done(rows, CHANGE, when))",
+             "    return sorted(done(rows, task, when))"),
+         "the pump-draw anomaly rule blind to a plumbing change"),
     ])
 
 

@@ -58,7 +58,7 @@ class _Link:
         raw = json.dumps(ans).encode()
 
         class R:
-            def read(self_inner): return raw
+            def read(self_inner, amt=None): return raw
             def __enter__(self_inner): return self_inner
             def __exit__(self_inner, *a): return False
         return R()

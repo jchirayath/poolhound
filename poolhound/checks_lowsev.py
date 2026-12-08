@@ -326,15 +326,14 @@ def t_the_suite_cannot_notify_a_person():
     print("\n  the suite — it must not reach a person")
 
     sent = []
-    real_desktop, real_email = watch._desktop, watch.send_email
-    watch._desktop = lambda *a, **k: sent.append("desktop") or True
+    real_email = watch.send_email
     watch.send_email = lambda *a, **k: (sent.append("email") or True, None)
     prev = os.environ.get("POOLHOUND_NO_NOTIFY")
     try:
         os.environ["POOLHOUND_NO_NOTIFY"] = "1"
-        # Both channels switched ON in the config, and severity high enough to
-        # clear the email bar: the switch has to beat a config that wants it.
-        cfg = {"notify": {"desktop": True, "email": True,
+        # Email switched ON in the config, and severity high enough to
+        # clear its bar: the switch has to beat a config that wants it.
+        cfg = {"notify": {"email": True,
                           "email_min_severity": "info"}}
         got = watch.notify("Free chlorine is low", "m", cfg=cfg, severity="urgent")
         check("with the switch set, nothing is delivered", sent, [])
@@ -342,10 +341,9 @@ def t_the_suite_cannot_notify_a_person():
 
         del os.environ["POOLHOUND_NO_NOTIFY"]
         watch.notify("Free chlorine is low", "m", cfg=cfg, severity="urgent")
-        check("without it, the same call does deliver", sorted(sent),
-              ["desktop", "email"])
+        check("without it, the same call does deliver", sent, ["email"])
     finally:
-        watch._desktop, watch.send_email = real_desktop, real_email
+        watch.send_email = real_email
         if prev is None:
             os.environ.pop("POOLHOUND_NO_NOTIFY", None)
         else:
@@ -593,6 +591,9 @@ def t_the_tree_names_no_real_deployment():
         "html.spec.whatwg.org", "developer.mozilla.org", "caddyserver.com",
         "smtp.gmail.com", "fonts.googleapis.com", "fonts.gstatic.com",
         "cdnjs.cloudflare.com", "schemas.microsoft.com",
+        # deploy/install.sh offers Docker's own install script when Docker is
+        # missing, and names the manual instructions when it is declined.
+        "get.docker.com", "docs.docker.com",
         # Azure's own service endpoints, which name no tenant.
         "storage.file.core.windows.net", "vault.azure.net",
         # Standards and vendor documentation the design notes cite.
@@ -651,7 +652,7 @@ def t_the_tree_names_no_real_deployment():
     # This file necessarily contains the strings it forbids, for the same
     # reason seams.py contains every pattern it scans for.
     SKIP_FILES = {"poolhound/checks_lowsev.py"}
-    BINARY = (".png", ".jpg", ".jpeg", ".ico", ".pyc", ".enc", ".bak", ".heic")
+    BINARY = (".png", ".webp", ".jpg", ".jpeg", ".ico", ".pyc", ".enc", ".bak", ".heic")
 
     hosts, paths, scanned = [], [], 0
     for rel in tracked:
@@ -964,8 +965,12 @@ def t_the_deploy_adds_a_new_setting_to_an_existing_stack():
         r1 = subprocess.run([sys.executable, script], capture_output=True, text=True)
         check("the merge runs without raising", r1.returncode, 0)
         got = open(target).read()
-        check("a setting missing from the host is added",
-              "POOLHOUND_REQUIRE_DATA" in got, True)
+        # IN THE SERVER'S BLOCK. The merge also adds poolhound-jobs whole, and
+        # that block carries the same variable -- a file-wide search found it
+        # there with the server's block left without it.
+        srv = re.search(r"\n  poolhound:\n(.*?)(?=\n  \S|\Z)", got, re.S)
+        check("a setting missing from the host is added to the server",
+              "POOLHOUND_REQUIRE_DATA" in (srv.group(1) if srv else ""), True)
         check("and the operator's own value is NOT overwritten",
               'TZ: "Europe/Berlin"' in got, True)
         check("and their own mount survives",

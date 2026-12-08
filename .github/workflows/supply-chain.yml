@@ -44,12 +44,14 @@ jobs:
   # ---- what we ship --------------------------------------------------------
   dependencies:
     runs-on: ubuntu-latest
+    # A hung step must not hold a runner for the six-hour default.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # UNPINNED ON PURPOSE, which is the same argument gates.yml makes
           # about playwright: Go is never shipped, and a stale pin here would
@@ -68,15 +70,16 @@ jobs:
       # against the same file. A second definition of "scanned" is the defect
       # poolhound/seams.py exists for.
       #
-      # deploy/requirements.txt IS the shipped image — nine pins, including
-      # three transitives pinned because a transitive is a thing nobody can
-      # answer for otherwise. Non-zero on any advisory.
+      # deploy/requirements.txt IS the shipped image — a full lock of twenty
+      # packages, every transitive included and hashed, because a transitive
+      # is a thing nobody can answer for otherwise. Non-zero on any advisory.
       - name: osv-scanner over what the image installs
         run: osv-scanner scan source --lockfile=requirements.txt:deploy/requirements.txt
 
   # ---- what we must never ship --------------------------------------------
   secrets:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,7 +89,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # UNPINNED ON PURPOSE, which is the same argument gates.yml makes
           # about playwright: Go is never shipped, and a stale pin here would

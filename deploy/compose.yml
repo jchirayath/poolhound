@@ -4,8 +4,17 @@
 # application behind it. No cloud account, no identity provider, no second
 # repository. `docker compose up -d` and you have a pool.
 #
-#   cp deploy/server.env.example deploy/.env    # then edit it
-#   docker compose -f deploy/compose.yml --env-file deploy/.env up -d
+#   sudo ./deploy/install.sh                    # asks four questions, does the rest
+#
+# install.sh writes deploy/.env, deploy/caddy/users.caddy and deploy/agent.token,
+# then runs `docker compose -f deploy/compose.yml --env-file deploy/.env up -d`
+# and deploy/install-cron.sh. DEPLOY.md has the same steps by hand.
+#
+# The collectors (WaterGuru, Leslie's, weather, the watchdog, the six-hourly
+# render and the nightly backup) are not services: the host's cron starts each
+# one through deploy/collect.sh, in the poolhound-jobs service below, and
+# install-cron.sh is what puts that schedule on the host. Without it the pages
+# are served and nothing new ever arrives.
 #
 # THE AUTHOR'S OWN DEPLOYMENT DOES NOT USE THIS FILE. It merges
 # compose.poolhound.yml into a stack that was already running other things, and
@@ -15,7 +24,10 @@
 # is the file you want.
 services:
   caddy:
-    image: caddy:2
+    # By digest: caddy:2's multi-arch index as of 2026-11-13. A tag is a
+    # pointer somebody else moves; refresh this deliberately with
+    # `docker buildx imagetools inspect caddy:2`.
+    image: caddy:2@sha256:4e2425f6009577e7c651010f16679c28f7d12df3e7b1914f941a7a3370746b3c
     restart: unless-stopped
     # THE ONLY PUBLISHED PORTS IN THE STACK. poolhound itself is never
     # published — see the note on its `expose` below, which is the other half
@@ -103,7 +115,17 @@ services:
       # tries Key Vault, then this, then a mode-600 file, so leaving it unset
       # is what "local passwords" means and needs no other change.
       POOLHOUND_VAULT: "/vault"
+      # The writers' lock files, on the poolhound_locks volume, which the
+      # cron jobs' container mounts too: a lock only one side can see is none.
+      POOLHOUND_LOCK_DIR: "/run/poolhound"
+      # THE POOL'S TIME ZONE, which is what every day and every schedule time
+      # is counted in (config.DEPLOY_TZ reads it). install.sh asks for it.
       TZ: "${TZ:-UTC}"
+      # The secret the Pi's agent proves itself with; the same value is in
+      # /etc/poolhound/agent.token on the Pi. A compose secret is a read-only
+      # file, never an environment variable, so `docker inspect` cannot show it.
+      POOLHOUND_AGENT_TOKEN_FILE: "/run/secrets/agent_token"
+    secrets: [agent_token]
     volumes:
       # A named volume, not a bind mount: this is the pool's whole history and
       # a bind mount to a path that does not exist yet is a silently empty
@@ -116,6 +138,11 @@ services:
       # the history with it. bootstrap-server.sh creates it 1010:1010.
       - /var/lib/poolhound/backups:/backups
       - poolhound_vault:/vault
+      - poolhound_locks:/run/poolhound
+    # Read-only image; every path the process writes is a mount of its own.
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
     expose:
       - "8787"
     security_opt:
@@ -124,9 +151,55 @@ services:
     mem_limit: 512m
     pids_limit: 256
 
+  # THE CRON JOBS' OWN CONTAINER. deploy/collect.sh starts each collector with
+  # `docker compose run --rm poolhound-jobs ...`, so a job spends this limit
+  # and not the server's 512 MB, which the photo decoder's memory sum assumes
+  # is the server's alone. The same image, data, site, vault and locks as the
+  # server; no port, and never started by `up` (the profile).
+  poolhound-jobs:
+    image: poolhound:local
+    profiles: ["jobs"]
+    environment:
+      POOLHOUND_PROXY_SECRET: "${POOLHOUND_PROXY_SECRET:-}"
+      POOLHOUND_BACKUP_DIR: "/backups"
+      POOLHOUND_BACKUP_OFFBOX: "${POOLHOUND_BACKUP_OFFBOX:-}"
+      POOLHOUND_PUBLIC_HOST: "${PUBLIC_HOSTS:?set PUBLIC_HOSTS in your .env}"
+      POOLHOUND_DATA: "/data"
+      POOLHOUND_SITE: "/site"
+      POOLHOUND_VAULT: "/vault"
+      POOLHOUND_LOCK_DIR: "/run/poolhound"
+      TZ: "${TZ:-UTC}"
+    volumes:
+      - poolhound_data:/data
+      - poolhound_site:/site
+      - /var/lib/poolhound/backups:/backups
+      - poolhound_vault:/vault
+      - poolhound_locks:/run/poolhound
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 384m
+    pids_limit: 128
+
 volumes:
   poolhound_data:
   poolhound_site:
   poolhound_vault:
   caddy_data:
   caddy_config:
+  # The lock directory both containers take their writers' locks in: a tmpfs,
+  # so a lock never outlives a reboot, owned by the service's user.
+  poolhound_locks:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=1010,gid=1010,mode=0700
+
+secrets:
+  # Written by install.sh: 0600 and owned by the containers' user (1010), which
+  # the server requires of a token file before it will read it.
+  agent_token:
+    file: ./agent.token

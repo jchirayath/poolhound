@@ -1,0 +1,17 @@
+# What the browser gate's image installs (deploy/Dockerfile.gate): everything
+# the server image installs, at the same versions, plus the Playwright client
+# whose release matches the browsers baked into the gate's base image (the
+# image tag names it). Bump the two together: a client newer than the image's
+# browsers cannot find them.
+#
+# The lock is deploy/requirements-gate.txt, generated from this file with:
+#
+#   uv pip compile deploy/requirements-gate.in --generate-hashes \
+#     --python-version 3.12 --python-platform x86_64-manylinux_2_28 \
+#     --no-header -o deploy/requirements-gate.txt
+#
+# then put the header back and run osv-scanner over it, as for
+# deploy/requirements.txt.
+-c requirements.txt
+-r requirements.in
+playwright==1.63.0

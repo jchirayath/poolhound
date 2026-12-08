@@ -278,6 +278,26 @@ def _weather_off():
     return None if loc else why
 
 
+# The run log names a lab by its tool; the credential store by its service.
+LOGIN_FOR = {"wg-collect": "waterguru", "leslies": "leslies"}
+
+
+def _login_off(tool, label):
+    """Why a lab that needs a login has none, or None.
+
+    THE SAME RULE HOME FOLLOWS (render.collector_health). A lab account is
+    optional, and an install without one was told on this tab that WaterGuru
+    and Leslie's "need attention" -- two of the five alarms a fresh install
+    opened on. Unknown (an unreadable store) is not "not set up".
+    """
+    from . import render
+    key = LOGIN_FOR.get(tool)
+    if key and render._source_configured(key) is False:
+        return (f"no {label} login is saved — add one under Settings, Logins, "
+                f"if you have an account; without one, nothing here is wrong")
+    return None
+
+
 def summary(runs):
     """One card per source. The scheduled ones first, then the pushed one.
 
@@ -304,6 +324,10 @@ def summary(runs):
         row = latest.get(tool)
         state, text = _state(row, sched.get(tool), latest_did.get(tool))
         sends = None
+        if state == "never":
+            off = _login_off(tool, label)
+            if off:
+                state, text = "off", off
         if tool == "weather":
             off = _weather_off()
             if off:
@@ -352,7 +376,7 @@ def panel(public=False):
             "Each source is separate because they do not work the same way. "
             "The two labs are pulls, on somebody else's server, and are "
             "rationed. Weather is a pull of public data, for a location "
-            "rounded before it is sent. The controller is a push:the Pi samples the panel and "
+            "rounded before it is sent. The controller is a push: the Pi samples the panel and "
             "sends it here, so what can be judged from this end is whether it "
             "arrived, not whether we asked.")
     if broken:

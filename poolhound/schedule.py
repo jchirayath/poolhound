@@ -61,7 +61,9 @@ So an ON is run only within GRACE_S of its time; past that it is recorded as
 MISSED, on the page and in an alert, and never run. An OFF that cannot be
 delivered is the other way round: the heater that was supposed to stop and did
 not is the case that matters most. An auto-off is RETRIED until the panel
-reports the device off, and the first failure raises a serious alert.
+reports the device off, and the first failure raises a serious alert. A
+scheduled OFF found past GRACE_S is reported missed, seriously, AND becomes
+one of those retried auto-offs: late is never a reason to leave a heater on.
 
 THE TIME ZONE IS THE POOL'S
 
@@ -80,8 +82,8 @@ transitions, because "it looks right" is not a test of a calendar.
 THE SAFETY NET APPLIES TO EVERY PRESS, NOT ONLY TO OURS
 
 "Off after N hours" only covers somebody who remembered to choose it. The
-household-wide max-on (`[schedule.max_on]`, the spa heater at 3 hours unless
-configured) is driven from what the PANEL REPORTS, not from what poolhound
+household-wide max-on (`[schedule.max_on]`, the spa heater at 3 hours, the
+pool heater at 12 and spa mode at 5, unless configured) is driven from what the PANEL REPORTS, not from what poolhound
 sent -- so it covers a press at the wall panel, through AqualinkD's own page,
 or from poolhound local, none of which this server ever sees. It reads the
 newest samples, finds how long the device has been reported running without a
@@ -152,6 +154,11 @@ REPEATS = {
 }
 REPEAT_WORDS = {"once": "once", "daily": "every day",
                 "weekdays": "weekdays", "weekends": "weekends"}
+# "Switch off in…": a one-off counted from now (create's `in_min`). A day at
+# most -- past that it is a date and a time, which the form already takes.
+IN_MIN_MIN, IN_MIN_MAX = 1, 24 * 60
+# The quick choices the page offers for it, in minutes.
+IN_MIN_CHOICES = (15, 30, 60, 120, 180, 240, 360, 480)
 
 # Which devices may carry "off after", and the hours the page pre-selects.
 # Configurable under [schedule.auto_off] in config.toml; 0 removes a device.
@@ -162,7 +169,20 @@ DEFAULT_AUTO_OFF_H = {"Spa": 2, "Spa_Heater": 2, "Pool_Heater": 6}
 # reaches temperature in under an hour, a long soak is two, and three hours of
 # gas with nobody in it is the bill this exists to stop. 0 turns it off --
 # which is a decision somebody makes in a file, not a button.
-DEFAULT_MAX_ON_H = {"Spa_Heater": 3}
+#
+# AND THE POOL HEATER AT TWELVE. It had no net at all, so a pool heater left
+# enabled -- by a press at the wall, or by a scheduled OFF that never arrived
+# -- burned until somebody noticed. Twelve hours is the longest "then off
+# after" offers, and longer than any ordinary heating day here: it stops the
+# forgotten heater, not the deliberate one, and once per run, so whoever turns
+# it straight back on has decided.
+#
+# AND SPA MODE AT FIVE. Spa mode turned on at the wall panel had no net either:
+# the valves turned, the pump at spa speed and the cell driven harder until
+# somebody noticed -- anomaly.long_on said so at four hours and nothing acted.
+# Five is an hour past that notice, so the email arrives first and says when
+# this will act, and it is well past any evening's soak.
+DEFAULT_MAX_ON_H = {"Spa_Heater": 3, "Pool_Heater": 12, "Spa": 5}
 
 SEVERE = "serious"
 
@@ -492,8 +512,13 @@ def create(body, who, cfg=None, data=None, now=None):
         if body.get("off_after_h") not in (None, "", 0, "0"):
             return None, ("a scene switches itself off by its own \u201cthen off after\u201d; "
                           "set it on the scene")
+    elif cmd["action"] == "all_off":
+        # "Everything off at eleven": the Control tab's own button, pressed
+        # later. Every circuit, heaters first and the pump last (agent.py).
+        cmd["device"], cmd["value"] = None, None
     elif cmd["action"] not in ("set", "setpoint", "heat"):
-        return None, "a schedule switches one circuit, sets one setpoint, or runs a scene"
+        return None, ("a schedule switches one circuit, sets one setpoint, runs a scene, "
+                      "or switches everything off")
     else:
         try:
             v = C.validate({"id": "0" * 16, "issued": _iso(now), **cmd}, now=now)
@@ -506,7 +531,17 @@ def create(body, who, cfg=None, data=None, now=None):
     row = {"id": uuid.uuid4().hex[:12], **cmd, "repeat": rep,
            "by": str(who or "")[:120], "created": _iso(now), "last_key": None,
            "off_after_h": None, "updated_at": SD.stamp(now)}
-    if rep == "once":
+    if rep == "once" and body.get("in_min") not in (None, ""):
+        # "Off in two hours": counted here from the server's clock, never from
+        # a time the browser worked out, whose zone may not be the pool's.
+        try:
+            mins = int(body.get("in_min"))
+        except (TypeError, ValueError):
+            return None, "in how many minutes must be a whole number"
+        if not IN_MIN_MIN <= mins <= IN_MIN_MAX:
+            return None, f"in how many minutes must be {IN_MIN_MIN} to {IN_MIN_MAX}"
+        row["at"] = _iso((now + dt.timedelta(minutes=mins)).replace(microsecond=0))
+    elif rep == "once":
         raw = str(body.get("at") or "").strip()
         try:
             local = dt.datetime.strptime(raw[:16], "%Y-%m-%dT%H:%M")
@@ -558,6 +593,8 @@ def clean_synced(row, cfg=None):
             return None
         cmd["value"] = None
         off = None
+    elif cmd["action"] == "all_off":
+        cmd["device"], cmd["value"], off = None, None, None
     elif cmd["action"] in ("set", "setpoint", "heat"):
         try:
             v = C.validate({"id": "0" * 16, "issued": _iso(utcnow()), **cmd})
@@ -601,12 +638,60 @@ def clean_synced(row, cfg=None):
     return out
 
 
+# Why an automatic off exists. Anything else arriving from the other machine
+# is not one of ours.
+AUTOOFF_CAUSES = ("off-after", "max-on", "schedule", "press")
+
+
+def clean_autooff(o, now):
+    """An automatic off that arrived from the other machine, rebuilt field by
+    field, or None.
+
+    THE SERVER IS NOT TRUSTED TO SAY WHAT "OFF" IS. Its hand-over used to be
+    adopted as it came, so a compromised server could hand over
+    {"cmd": {"action": "heat", "device": "Pool_Heater", "value": 1}} as an
+    "auto-off" due in twelve hours, and the Pi -- which validates every command
+    the server sends it -- would have lit the heater itself, later, as its own
+    safety net. So the command is not read at all beyond checking that it
+    agrees: it is REBUILT from the device with commands.off_command(), the one
+    statement of what switches each device off. The cause must be one of ours,
+    and the due time inside any window an automatic off can be set for.
+    """
+    import re
+    if not isinstance(o, dict):
+        return None
+    oid = str(o.get("id") or "")
+    if not re.fullmatch(r"[0-9a-zA-Z]{6,40}", oid):
+        return None
+    dev = o.get("device")
+    offc = C.off_command(dev) if isinstance(dev, str) else None
+    if offc is None:
+        return None
+    sent = o.get("cmd")
+    if not isinstance(sent, dict) or not C.is_off(sent) or \
+            sent.get("device") != dev or sent.get("action") != offc["action"]:
+        return None
+    if o.get("cause") not in AUTOOFF_CAUSES:
+        return None
+    due = _parse(o.get("due"))
+    if due is None or due > now + dt.timedelta(hours=OFF_AFTER_MAX_H, seconds=60):
+        return None
+    out = {"id": oid, "device": dev, "cmd": offc, "due": _iso(due),
+           "cause": o["cause"], "by": str(o.get("by") or "")[:120],
+           "created": _iso(_parse(o.get("created")) or now), "attempts": 0,
+           "sent_at": None, "last_try": None, "alerted": bool(o.get("alerted"))}
+    since = _parse(o.get("on_since"))
+    if since:
+        out["on_since"] = _iso(since)
+    return out
+
+
 def adopt_autooffs(offs, data=None, now=None):
     """The Pi's half of the hand-over: the automatic offs the server was
-    holding, run from here now. Added by id; never duplicated."""
+    holding, run from here now. Added by id; never duplicated; each one
+    rebuilt by clean_autooff(), and what fails it is dropped."""
     now = now or utcnow()
-    offs = [o for o in offs or () if isinstance(o, dict) and o.get("id") and
-            isinstance(o.get("cmd"), dict)]
+    offs = [c for c in (clean_autooff(o, now) for o in (offs or ())) if c]
     if not offs:
         return False
     with _locked(data):
@@ -648,6 +733,55 @@ def cancel(body, who, cfg=None, data=None, now=None):
                 _save(data, st)
                 return {"id": rid, "kind": key[:-1]}, None
     return None, "no such schedule — it may already have run or been cancelled"
+
+
+def failed_off(cmd, who, why, failed=None, data=None, now=None):
+    """A PERSON'S OFF THAT DID NOT TAKE: told about, and tried again.
+
+    A scheduled off that fails has always been a serious "Not switched off"
+    and a retried automatic off. The same off pressed by a person -- a scene's
+    Stop, Everything off, a heater's Off on poolhound local -- was recorded as
+    "— failed" on that page's activity list and nowhere else, so whoever
+    pressed it and walked away left a heater burning with nobody told.
+
+    The row is SERIOUS, so the server sends it once the Pi's history reaches
+    it, and a device the panel reports on gets an automatic off (`press`) that
+    is sent again until a reading says it is off -- or, past OFF_MAX_ATTEMPTS,
+    gives up, seriously, as every automatic off does. Everything off retries
+    each circuit it names in `failed` (execute()'s own list); a circuit with
+    no state to read back gets the alert alone, as there is nothing to retry
+    against. Returns True when it recorded something.
+    """
+    now = now or utcnow()
+    if who in (access.AUTO_OFF, access.SCHEDULER):
+        return False                      # tick() reports and retries its own
+    everything = cmd.get("action") == "all_off"
+    if not (everything or C.is_off(cmd)):
+        return False
+    dev = cmd.get("device") or ""
+    devs = [d for d in ((failed or []) if everything else [dev])
+            if isinstance(d, str) and C.off_command(d) is not None and C.state_column(d)]
+    retry = bool(devs)
+    with _locked(data):
+        st = _load_w(data, now)
+        for d in devs:
+            if any(o.get("device") == d and o.get("cause") == "press"
+                   for o in st["autooffs"]):
+                continue
+            st["autooffs"].append({
+                "id": uuid.uuid4().hex[:12], "device": d, "cmd": C.off_command(d),
+                "due": _iso(now), "cause": "press", "by": str(who or "")[:120],
+                "created": _iso(now), "attempts": 1, "sent_at": None,
+                "last_try": _iso(now), "alerted": True})
+        _history(st, now, "press", _what(cmd),
+                 "NOT switched off — retrying" if retry else "NOT switched off",
+                 f"{why}. "
+                 + ("Trying again every few minutes until the panel reports it off."
+                    if retry else
+                    "Check the panel: some of it is probably still on."),
+                 by=who, severity=SEVERE, device="*" if everything else dev)
+        _save(data, st)
+    return True
 
 
 def note_command(data_in, who, off_after_h=None, cfg=None, data=None, now=None):
@@ -808,9 +942,8 @@ def panel_agrees(cmd, samples, after=None):
             return None
         return got == ("1" if cmd.get("value") in (1, "1", True) else "0")
     if cmd.get("action") == "setpoint":
-        col = (C.SETPOINTS.get(dev) or {}).get("value_column")
         try:
-            return abs(float(last.get(col, "")) - float(cmd.get("value"))) < 0.51
+            return abs(float(C.setpoint_value(dev, last)) - float(cmd.get("value"))) < 0.51
         except (TypeError, ValueError):
             return None
     return None
@@ -904,6 +1037,7 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
             raise RuntimeError(f"{path(data)} could not be read; nothing scheduled "
                                f"will run until a person repairs or removes it")
         before = _fp(st)
+        late_offs = []
         for s in list(st["schedules"]):
             got = latest_due(s, now, zone)
             if not got:
@@ -938,16 +1072,36 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
             else:
                 s["last_key"] = key
             if late > GRACE_S:
-                # Past the window. Never run late -- see the docstring.
+                # Past the window. An ON is never run late -- see the
+                # docstring. AN OFF IS NEVER DROPPED: it was recorded as
+                # missed and forgotten, so a pool heater whose evening OFF fell
+                # in an outage burned until somebody noticed. It becomes a
+                # retried automatic off instead -- sent, and sent again, until
+                # the panel reports the device off -- and is still reported,
+                # seriously, because it is late.
                 sev = SEVERE if C.is_off(cmd) else "info"
                 _history(st, now, "missed", _what(cmd), "missed",
                          f"due {occ.astimezone(zone).strftime('%a %-d %b %H:%M')}, "
                          f"and nothing was running to send it until "
-                         f"{late / 60:.0f} minutes later — too late to run "
-                         f"{'safely' if not C.is_off(cmd) else 'without overriding whoever has used the pool since'}",
+                         f"{late / 60:.0f} minutes later — "
+                         + ("too late to run safely" if not C.is_off(cmd) else
+                            "switching it off now, and again until the panel "
+                            "reports it off"),
                          by=access.SCHEDULER, severity=sev, device=cmd["device"],
                          ref=s["id"])
                 did.append(("missed", s["id"]))
+                offc = C.off_command(cmd["device"]) if C.is_off(cmd) else None
+                if offc is not None:
+                    late_offs.append({
+                        "id": uuid.uuid4().hex[:12], "device": cmd["device"],
+                        "cmd": offc, "due": _iso(now), "cause": "schedule",
+                        "by": access.SCHEDULER, "created": _iso(now),
+                        "attempts": 0, "sent_at": None, "last_try": None,
+                        "alerted": True})
+                elif cmd["action"] == "all_off":
+                    # No one device to retry until the panel agrees, so it is
+                    # sent once, now: late, everything off is still right.
+                    jobs.append(("schedule", s, cmd, occ))
                 continue
             jobs.append(("schedule", s, cmd, occ))
 
@@ -977,7 +1131,17 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                      by=access.AUTO_OFF, device=dev)
             did.append(("max-on", dev))
 
-        for o in st["autooffs"]:
+        for o in list(st["autooffs"]):
+            # AN AUTOMATIC OFF THAT IS NOT AN OFF IS NEVER SENT, whatever put
+            # it in the file -- a hand-over, a hand edit, a bug. It is taken
+            # out and reported, not quietly kept.
+            if not C.is_off(o.get("cmd") or {}):
+                st["autooffs"].remove(o)
+                _history(st, now, "auto-off", _what(o.get("cmd") or {}), "refused",
+                         "an automatic off whose command does not switch anything off",
+                         by=access.AUTO_OFF, severity=SEVERE,
+                         device=str(o.get("device") or ""), ref=str(o.get("id") or ""))
+                continue
             if (_parse(o.get("due")) or now) > now:
                 continue
             last = _parse(o.get("last_try"))
@@ -989,6 +1153,9 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                 continue                          # give the panel its chance
             o["last_try"] = _iso(now)
             jobs.append(("autooff", dict(o), dict(o.get("cmd") or {}), None))
+        # The late OFFs join after this look's sending, so the next look
+        # (TICK_S later) sends them like any other automatic off.
+        st["autooffs"] += late_offs
 
         # WRITTEN ONLY WHEN SOMETHING CHANGED -- on the Pi this file is on the
         # SD card, and a write every twenty seconds is 4,320 a day. alive_at is
@@ -1079,8 +1246,12 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                 live["attempts"] = int(live.get("attempts") or 0) + 1
                 if state == "sent":
                     live["sent_at"] = _iso(now)
-                    if not C.state_column(cmd.get("device")) and cmd.get("action") == "set":
+                    if cmd.get("action") == "all_off" or (
+                            not C.state_column(cmd.get("device")) and cmd.get("action") == "set"):
                         # Nothing will ever confirm it; delivered is all there is.
+                        # "Everything off" too: no one device to read back, and
+                        # sent again every few minutes it would switch off
+                        # whatever somebody had since chosen to turn on.
                         st["autooffs"].remove(live)
                         _history(st, now, "auto-off", what, "sent",
                                  "this circuit reports no state to confirm it against",
@@ -1175,8 +1346,11 @@ def send_alerts(rows, cfg, notify=None):
     for h in rows:
         title, msg, sev, urgent = alert_text(h)
         try:
+            # "Not switched off" is the urgent one, and it gets through a
+            # pause: a heater nobody stopped is still running.
             ok = notify(title=title, message=msg, url=url, urgent=urgent,
-                        cfg=cfg, severity=sev)
+                        cfg=cfg, severity=sev, group="schedules",
+                        through_pause=urgent)
         except Exception as e:                               # noqa: BLE001
             print(f"schedule: alert failed: {type(e).__name__}: {e}",
                   file=sys.stderr, flush=True)

@@ -45,10 +45,11 @@ with runlog.Run("weather", by=_by) as _r:
                      if _r.added else
                      "nothing new — every day returned is already on file")
 
+# BOTH builds, and only when days were added or revised -- see bin/wg-collect.
 if s.get("configured") and _r.added:
     try:
         from poolhound import render
-        render.build()
+        render.build_all()
     except Exception as e:
         print(f"  (render skipped: {e})", file=sys.stderr)
 

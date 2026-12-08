@@ -29,6 +29,7 @@ that a number should say where it came from.
 """
 
 import html
+import os
 import re
 
 from .icons import icon
@@ -60,9 +61,9 @@ CATEGORY = "remote pool management, chemistry tracking and analytics"
 # would — see `.hero .tagline` in style.py — because the thing a stranger
 # needs first is what this IS, and that sentence is the only place it is said.
 WHAT_IT_IS = (
-    f"Poolhound is a {CATEGORY} tool for one pool and its spa \u2014 one address "
-    "for the equipment panel, and one record of every reading, every dose and "
-    "what happened next.")
+    f"Poolhound is a {CATEGORY} tool for a pool and its spa. Run the equipment "
+    "from anywhere, and keep a record of every reading, every dose and what "
+    "happened next.")
 
 
 def page_title():
@@ -97,11 +98,7 @@ PURPOSE = [
      "phone or browser, at one address that works from the garden or from "
      "another country \u2014 no port forwarding, no VPN, nothing to install. The "
      "panel itself is never exposed: a sampler on the house network connects "
-     "outward and waits. It is built on "
-     "[AqualinkD](https://github.com/sfeakes/AqualinkD), the open-source "
-     "project that speaks the panel's undocumented RS485 protocol; poolhound "
-     "adds the sign-in, the outward connection and the record of what was "
-     "done."),
+     "outward and waits.*"),
     ("target", "Dose from what this pool actually does",
      "Dose from what this pool actually does rather than from a chart written "
      "for somebody else's.",
@@ -117,6 +114,15 @@ PURPOSE = [
      "stock shape, and get an uncertainty band instead of one confident "
      "number. Pool and spa are measured separately."),
 ]
+
+# The credit the first card's asterisk points at. Under the cards rather than
+# inside the first one, so the card says what poolhound does and the note says
+# what it is built on.
+PURPOSE_NOTE = (
+    "* It is built on [AqualinkD](https://github.com/sfeakes/AqualinkD), the "
+    "open-source project that speaks the panel's undocumented RS485 protocol; "
+    "poolhound adds the sign-in, the outward connection and the record of what "
+    "was done.")
 
 
 def masthead(public=True):
@@ -173,55 +179,82 @@ def masthead(public=True):
 # the public one. A caption that linked to a tab this file does not have would
 # be a dead link on the one build where most readers of this page are.
 FIGURES = [
-    ("home-light.png", "Home", "home",
+    ("home-light.webp", "Home", "home",
      "The Home screen: two ranked actions, each with the dose it would take, "
      "above a row of tiles giving the current value of every measure with its "
      "source and its age.",
      "What to do next, ordered by consequence rather than by how far a number "
      "sits outside its band — and the dose that would do it, computed for this "
      "pool's volume rather than read off a chart."),
-    ("control-light.png", "Pool control", "control",
-     "The Pool control screen: one card per circuit showing the panel's last "
+    ("control-light.webp", "Control", "control",
+     "The Control screen: one card per circuit showing the panel's last "
      "reported state with on and off buttons, and below them a setpoints "
      "section with each heater, freeze protection and the salt cell output.",
      "Every circuit and every setpoint the panel exposes, with what the panel "
      "itself last reported beside what it was asked for. A command that has "
      "not been confirmed says so."),
+    # Both on the Pool control tab, and both filled from the API, so they are
+    # taken by bin/screenshots against its own answers rather than as part of
+    # the Pool control capture above, which a file:// page draws empty.
+    ("scenes-light.webp", "Scenes", "control",
+     "Two scene cards: Pool and lights, evening, on by the panel's last reading "
+     "with a Stop button, and Filter, sheer descent and lights, off, with a Run "
+     "button, above a row of starting points for a new scene.",
+     "Several controls in one tap, run in a safe order: the pump first, a heater "
+     "last. One button follows the panel: Run while the scene is off, Stop while "
+     "it is on, and Stop switches off what the scene switched on, the pump last."),
+    ("switch-off-later-light.webp", "Switch off later", "control",
+     "The Switch off later card: one-tap buttons for filter pump off in 2 hours, "
+     "pool heater off in 1 hour, spa heater off in 1 hour and everything off in "
+     "2 hours, and a pair of menus to pick any off at any delay.",
+     "One tap sets a one-off schedule counted from now, on the pool's own clock: "
+     "the filter pump off in two hours, a heater off in one, or everything off. "
+     "It joins the schedule list, where it can be cancelled."),
+    ("alerts-light.webp", "Alerts", "settings",
+     "The Notifications list on Settings: a source stops reporting, chemistry "
+     "that will not wait, daily status emails and equipment problems, each "
+     "ticked, and below them an hours box set to 8 for anything running too "
+     "long.",
+     "What interrupts you, chosen on the page. Anything left running -- a "
+     "scene, a light, the spa, a heater -- past the hours you set is an email, "
+     "however it was turned on, and so is an off that did not take."),
     # NOT A POOLHOUND SCREEN, and the caption says so first. It is the
     # optional page on the author's Pi, poolhound local
     # (deploy/poolhound-local.html), photographed
     # against the same synthetic pool as the rest; tab is None because there
     # is nothing in either build to link to.
-    ("poolhound-local-dark.png", "poolhound local", None,
+    ("poolhound-local-dark.webp", "poolhound local", None,
      "poolhound local, a dark page on the house network: a grid of circuits, each with "
      "its friendly name, the panel's own label beneath it and an on/off "
-     "switch, with the filter pump, sheer descent and solar heat on.",
+     "switch, with the filter pump, pool light and solar heat on, and the "
+     "start of its scenes below.",
      "Optional, and installed by nothing here: a page served by the Pi itself, "
-     "on the house network, talking to AqualinkD directly. It works when the "
-     "internet does not, and shows poolhound's record of every change at the "
-     "panel. poolhound runs the same without it; a copy is in "
+     "on the house network. Its presses go through the Pi with the app's "
+     "rules -- a heater's cooldown, its automatic off, an off that did not "
+     "take tried again -- and it works when the internet does not. "
+     "poolhound runs the same without it; a copy is in "
      "deploy/poolhound-local.html."),
-    ("chemistry-light.png", "Pool chemistry", "chemistry",
-     "The Pool chemistry screen: for each factor, what pushes it, how strongly, "
+    ("chemistry-light.webp", "Chemistry", "chemistry",
+     "The Chemistry screen: for each factor, what pushes it, how strongly, "
      "and what to do about it.",
      "The reference half — what each measure does, what moves it, and how the "
      "six of them pull against each other. Public, because it is the part that "
      "is useful to somebody else's pool too."),
-    ("volume-light.png", "Pool Volume Calculator", "volume",
-     "The Pool Volume Calculator: stock pool shapes to choose from and a tool "
+    ("volume-light.webp", "Volume", "volume",
+     "The Volume screen, the pool volume calculator: stock pool shapes to choose from and a tool "
      "for tracing a photograph, with the computed volume and its uncertainty "
      "band.",
      "Trace a photograph of a pool, or pick a stock shape. Every dose on every "
      "other screen is a volume multiplied by a coefficient, so this is the "
      "number the rest of it rests on."),
-    ("ask-light.png", "Ask AI", "ask",
+    ("ask-light.webp", "Ask AI", "ask",
      "The Ask AI screen: a question box, a note saying exactly what is sent "
      "and where, and below it the full context the model receives.",
      "The advantage over asking a chatbot is that it is tuned to THIS pool's "
      "parameters \u2014 its volume, its targets, its actual readings and the doses "
      "that have gone in. It answers from the record rather than from pool "
      "chemistry in general, and the screen prints everything it sends."),
-    ("collection-light.png", "Collection", "collection",
+    ("collection-light.webp", "Collection", "collection",
      "The Collection screen: one card per data source with when it last ran "
      "and what it returned, then a table of every attempt.",
      "Every attempt to fetch anything, whether it worked or not — including "
@@ -249,6 +282,48 @@ SOURCES = [
 ]
 
 
+# WHAT THE CONTROL HALF DOES, in the words of somebody holding a phone. The
+# purposes say why; the screenshots show screens; nothing on this page said
+# what can actually be done once signed in -- scenes, three kinds of schedule,
+# the safety limits, the page at the pool -- and those are most of what was
+# built after the first version. No figures in the prose: the limits are
+# configuration with their own owners (schedule.DEFAULT_MAX_ON_H and the
+# commands vocabulary), and a number typed here is a second copy of them.
+#
+# (icon, heading, what it does)
+CAN_DO = [
+    ("sliders", "Every circuit and setpoint",
+     "Pumps, lights, water features and both heaters, the heater and freeze "
+     "setpoints, and the salt cell's output. A change says done only when the "
+     "panel reports it back, and cooldowns stop a heater being short-cycled."),
+    ("spark", "Scenes",
+     "Several controls in one tap — the filter pump, the sheer descent and "
+     "the lights for an evening — with an automatic off after a set time if "
+     "you want one. The same button stops it: Run while it is off, Stop "
+     "while the panel reports it on."),
+    ("clock", "Three kinds of schedule",
+     "The panel's own programs, read at a glance and changed in place; "
+     "AqualinkD's schedules, added, paused and removed; and poolhound's own, "
+     "which the Pi runs, so they keep running when the internet does not, "
+     "and switch the pump, a heater or everything off later in one tap."),
+    ("shield", "Limits that hold on their own",
+     "A household ceiling on how long each heater and the spa may run, read "
+     "from what the panel reports so it covers the wall panel too. All off "
+     "turns the heaters off first, an off is never held back by a cooldown, "
+     "and an off that did not take is tried again until the panel agrees."),
+    ("home", "A page at the pool",
+     "poolhound local, served by the Pi on the house network: the same "
+     "circuits, scenes, schedules and salt cell output, pressed with the "
+     "app's cooldowns and automatic offs, working with the server "
+     "unreachable, and a list of every change and where it came from."),
+    ("bell", "Alerts that reach a person",
+     "A reading leaving safe limits, a source that has gone quiet, anything "
+     "left running past the hours you set, an off that did not take, a stuck "
+     "air sensor, a filter drawing less power because it needs a clean, or "
+     "the scheduler itself stopping."),
+]
+
+
 # A purpose paragraph may credit a project by linking it, written
 # [text](https://...). ESCAPED FIRST and linked after, so the only markup that
 # can reach the page is an anchor this pattern built — never a tag that was in
@@ -263,12 +338,41 @@ def _prose(text):
                      html.escape(text, quote=False))
 
 
+def _card_size(card):
+    """(width, height) of a card, read from the file's own header.
+
+    The cards were all 880x555, and the markup said so as a literal. The
+    Scenes and Switch off later cards are cut to their content and are
+    shorter, and an img that declares the wrong shape reserves the wrong
+    space, so the page jumps when the picture arrives. The cards are lossy
+    WebP from bin/screenshots: a RIFF/WEBP file whose VP8 frame header
+    carries 14-bit dimensions, or VP8X with 24-bit ones. Anything else, or a
+    card not in this tree, keeps the old shape."""
+    from . import render
+    try:
+        with open(os.path.join(render.CARDS_SRC, card), "rb") as f:
+            b = f.read(32)
+        if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+            if b[12:16] == b"VP8 " and b[23:26] == b"\x9d\x01\x2a":
+                return (int.from_bytes(b[26:28], "little") & 0x3FFF,
+                        int.from_bytes(b[28:30], "little") & 0x3FFF)
+            if b[12:16] == b"VP8X":
+                return (int.from_bytes(b[24:27], "little") + 1,
+                        int.from_bytes(b[27:30], "little") + 1)
+    except OSError:
+        # Not in this tree (the deploy image's render has the cards copied in
+        # beside it; a checkout without them is a dev build). The old shape.
+        return (880, 555)
+    return (880, 555)
+
+
 def _fig(card, label, tab, alt, caption, public):
     """One screenshot, its name, and what it is a picture of."""
     from .help import _tablink
     name = _tablink(tab, label, public=public) if tab else html.escape(label)
+    w, h = _card_size(card)
     return f'''<figure class="shot">
-  <img src="screenshots/{html.escape(card, quote=True)}" width="880" height="555"
+  <img src="screenshots/{html.escape(card, quote=True)}" width="{w}" height="{h}"
        loading="lazy" decoding="async" alt="{html.escape(alt, quote=True)}">
   <figcaption><b>{name}</b> {html.escape(caption)}</figcaption>
 </figure>'''
@@ -283,13 +387,20 @@ def panel(public=False):
       <div class="srch">{icon(ic, 16)}<b>{html.escape(name)}</b></div>
       <p class="sub">{html.escape(what)}</p>
     </div>''' for ic, name, what in SOURCES)
+    # The purposes' three-column cards, not the sources' four: six in a row of
+    # four left two stranded on a second line.
+    can_do = "".join(
+        f'''<div class="card">
+      <h3>{icon(ic, 17)}<span>{html.escape(name)}</span></h3>
+      <p>{html.escape(what)}</p>
+    </div>''' for ic, name, what in CAN_DO)
 
     # THE SAME DRAWING HELP USES, not a second one. Both panels are in the same
     # file, so it is asked for its own id prefix: two copies of an SVG on one
     # page means two elements answering to the same id, which makes the figure's
     # aria-labelledby ambiguous and leaves the arrow markers resolving to
     # whichever came first.
-    from .help import _arch_glance, _arch_simple
+    from .help import _arch_glance, _arch_simple, REPO
     diagram = _arch_simple(idp="info-")
     glance = _arch_glance()
 
@@ -310,10 +421,19 @@ def panel(public=False):
   one tool holds all three — but they are not the same problem, and most of
   what is written about pools answers only the middle one.</p>
   <div class="purpose">{purposes}</div>
+  <p class="sub">{_prose(PURPOSE_NOTE)}</p>
   <p class="sub">Underneath all three is one record: every reading, every dose,
   and what happened next. The output is a small number of things worth doing,
   each with an amount, and each traceable back to the measurement that asked
   for it.</p>
+</section>
+
+<section id="info-control">
+  <h2>What you can do with it</h2>
+  <p class="sub">Once signed in, the panel's handheld remote becomes a page on
+  any phone. Every press goes through the same checks whether it came from a
+  button, a scene or a schedule, and every one is recorded.</p>
+  <div class="purpose">{can_do}</div>
 </section>
 
 <section id="info-sources">
@@ -339,16 +459,41 @@ def panel(public=False):
   <p class="sub">Three of these screens need no sign-in, because they are the
   part that is useful to a pool that is not this one.</p>
   <ul class="tryish">
-    <li><a href="#volume" data-tab-link="volume">Pool Volume Calculator</a> —
+    <li><a href="#volume" data-tab-link="volume">Volume</a>, the pool volume calculator —
       trace a photograph or pick a stock shape, and get a volume with an honest
       uncertainty band rather than a single confident number.</li>
-    <li><a href="#chemistry" data-tab-link="chemistry">Pool chemistry</a> —
+    <li><a href="#chemistry" data-tab-link="chemistry">Chemistry</a> —
       what each measure does, what moves it, how far, and why the six of them
       cannot all be satisfied at once.</li>
     <li><a href="#help" data-tab-link="help">Guide</a> — how this one is built,
       down to the wiring and the adapter, if you want to build the same
       thing.</li>
   </ul>
+</section>
+
+<section id="info-yours">
+  <h2>Who it is for, and running your own</h2>
+  <p class="sub">The calculators above are for anybody with a pool, and need
+  nothing installed. The rest is for an owner who wants to run the equipment
+  from a phone and keep a record of the water, and who is comfortable setting
+  up a small computer.</p>
+  <ul class="tryish">
+    <li><b>The panel:</b> a Jandy AquaLink panel that
+      <a class="ext" href="https://github.com/sfeakes/AqualinkD" target="_blank"
+      rel="noopener noreferrer">AqualinkD</a> supports.</li>
+    <li><b>At the pool:</b> a Raspberry Pi with an RS-485 adapter, wired to the
+      panel. One command on the Pi installs the sampler.</li>
+    <li><b>Somewhere to serve it:</b> any Linux machine with Docker, at home or
+      rented. One command installs the site, asks four questions, and keeps the
+      answers.</li>
+    <li><b>Optional:</b> a WaterGuru pod, Leslie's test results, and an AI
+      provider for questions. Each is a login added later; none is needed.</li>
+  </ul>
+  <p class="sub">It is free and open source. <code>DEPLOY.md</code> in the
+  <a class="ext" href="{REPO}" target="_blank" rel="noopener noreferrer">source
+  repository</a> is the checklist, and the
+  <a href="#help" data-tab-link="help">Guide</a> has the parts list and the
+  wiring.</p>
 </section>
 
 <section id="info-built">

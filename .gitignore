@@ -5,9 +5,16 @@ site/
 # Local, site-specific config (config.example.toml is the template)
 config/config.toml
 .venv/
+# A worktree links .venv to the main checkout's; `.venv/` matches only a
+# directory, so the link needs its own line.
+.venv
 __pycache__/
 *.pyc
 deploy/server.env
+# The other name bootstrap-server.sh and pull-backup.sh read the same settings
+# from. Both scripts tell you to create it, so it must never be committable.
+.env
+deploy/.env
 REVISION
 .playwright-mcp/
 .claude/
@@ -20,3 +27,5 @@ REVISION
 
 # Who may sign in. Bcrypt hashes; one "username hash" line per person.
 deploy/caddy/users.caddy
+# The agent token the standalone server and the Pi share; install.sh writes it.
+deploy/agent.token

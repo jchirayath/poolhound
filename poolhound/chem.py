@@ -179,7 +179,7 @@ def main():
     elif GAL is None:
         print("  estimated effect: not shown — this install has not been told the pool's")
         print("  volume, and every figure multiplies through it. Set pool.volume_gallons")
-        print("  in config.toml, or use the Pool Volume Calculator on the site.")
+        print("  in config.toml, or use the Volume tab on the site.")
     return 0
 
 def stock(verb, args):

@@ -2,8 +2,8 @@
 #
 # WHY THIS FILE EXISTS
 #
-# `deploy/requirements.txt` is nine exact versions, three of them transitives
-# pinned because a transitive is a thing nobody can answer for otherwise. That
+# `deploy/requirements.txt` is a full hashed lock, every transitive included,
+# compiled from the direct pins in `deploy/requirements.in`. That
 # pinning is the whole reason "what did we ship" is now a question with an
 # answer — and it is also the reason nothing moves on its own. A pin is a
 # decision to stay where you are until somebody decides otherwise, and before
@@ -32,8 +32,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
-    # GROUPED, deliberately. Nine pins, three of them transitives of the other
-    # six: raised one at a time they produce pull requests that cannot be
+    # GROUPED, deliberately. A lock in which most entries are transitives of a
+    # few direct pins: raised one at a time they produce pull requests that cannot be
     # merged independently, because a transitive bump that its parent has not
     # caught up with is a version conflict rather than an upgrade.
     groups:

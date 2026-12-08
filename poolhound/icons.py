@@ -73,6 +73,8 @@ SECTION_ICONS = [
     ("two instruments",       "scale"),
     ("what the pool did",     "clock"),
     ("what moves",            "target"),
+    ("six measures",          "flask"),
+    ("running your own",      "wrench"),
     ("log a dose",            "beaker"),
     ("what has been added",   "list"),
     ("what upkeep takes",     "scale"),
@@ -148,6 +150,7 @@ SECTION_ICONS = [
     # Poolhound info — the public landing page.
     ("three pieces",            "shapes"),
     ("what poolhound is",       "drop"),
+    ("what you can do with it", "sliders"),
     ("what it reads",           "gauge"),
     ("what it looks like",      "camera"),
     ("what you can use here",   "spark"),

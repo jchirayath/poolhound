@@ -1,5 +1,14 @@
 # the server
 
+> **Deploying your own?** Start at **[DEPLOY.md](../DEPLOY.md)**: one
+> command on the server (`sudo ./deploy/install.sh`), one on the Pi
+> (`sudo ./deploy/install-pi.sh`). [Running it anywhere](#running-it-anywhere-the-short-version)
+> below says what the server's installer sets up. Most of the rest of this
+> file is the runbook for **the author's own deployment**: an Azure VM with
+> Key Vault and an Azure Files share, merged into a stack that runs other
+> services. [The Azure deployment](#the-azure-deployment) is how to stand up
+> the same.
+
 poolhound's system of record since 2026-09-12. Before that it ran on a
 workstation; the history from that period is in the same CSVs and nothing was
 lost in the move.
@@ -81,6 +90,48 @@ Key Vault rather than an encrypted file because the file needs a key, and on a
 server that key has to sit on the same disk as the thing it protects. That is a
 lock with the key taped to the door. A managed identity has no key at all.
 
+## The Azure deployment
+
+`bootstrap-server.sh` runs on a workstation with the Azure CLI (`az`), signed
+in to the subscription, and reaches the VM through `az ssh`. It needs:
+
+- **`deploy/.env`** (`server.env` is still read, for older checkouts),
+  holding the Azure names from `server.env.example`: `RG`, `VM`,
+  `SERVER_IP`, `STACK`, `STORAGE`, `SHARE`, `VAULT`, plus `PUBLIC_HOSTS`,
+  `OAUTH2_HOST`, `SERVER_NAME` and `COMPOSE_PROJECT`. None of these is a
+  secret.
+- **The stack's own `.env` on the VM**, which the host's compose file
+  interpolates. It holds `POOLHOUND_KEYVAULT` (the vault's name),
+  `POOLHOUND_PUBLIC_HOSTS`, `POOLHOUND_OAUTH2_HOST`,
+  `POOLHOUND_PROXY_SECRET` (`openssl rand -hex 32`) and, optionally,
+  `POOLHOUND_BACKUP_OFFBOX`. The deploy prints the lines it is missing.
+- **The secrets in Key Vault**, read by the VM's managed identity, which the
+  script grants `Key Vault Secrets User`:
+
+| Secret name | What it holds |
+|---|---|
+| `poolhound-agent-token` | the token the Pi presents; the same value goes in the Pi's `/etc/poolhound/agent.token` |
+| `poolhound-agent-token-previous` | only during a rotation: `<old token> <YYYY-MM-DDTHH:MM:SSZ>` ([AGENT-PROTOCOL](../docs/AGENT-PROTOCOL.md)) |
+| `poolhound-waterguru-user`, `poolhound-waterguru-password` | the WaterGuru login |
+| `poolhound-leslies-user`, `poolhound-leslies-password` | the Leslie's login |
+| `poolhound-smtp-user`, `poolhound-smtp-password` | the mail relay, if it needs one |
+| `poolhound-ai-user`, `poolhound-ai-password` | the provider's name and the API key for Ask AI |
+| `poolhound-heartbeat-user`, `poolhound-heartbeat-password` | the monitor's name and the push URL `bin/watch` pings |
+| `poolhound-pod-read-token` | optional: a read-only token for `GET /api/agent/pod` |
+
+The names come from `vault.kv_names()`, `vault.TOKEN_SECRET`,
+`vault.TOKEN_SECRET_PREVIOUS` and `vault.POD_READ_SECRET`. Set each one
+without putting the value on a command line, where the process list would
+show it:
+
+```bash
+read -rs v && printf %s "$v" | az keyvault secret set --vault-name "$VAULT" \
+  -n poolhound-agent-token --file /dev/stdin -o none; unset v
+```
+
+A service with nothing in Key Vault falls back to the encrypted vault in the
+`poolhound_vault` volume, which the Settings tab writes.
+
 ## Putting it back
 
 ```bash
@@ -88,6 +139,9 @@ az login
 ./deploy/bootstrap-server.sh            # provision, deploy, verify
 ./deploy/bootstrap-server.sh --check    # verify only, change nothing
 ```
+
+It creates the resource group's share and vault if they are missing, but
+**empty**, and says so.
 
 It recreates the mount, the container, the vhost, the cron and the image. It
 does **not** recreate the CSVs, the config, the passwords or the agent token —
@@ -121,8 +175,8 @@ always a warning, "PUSH HAS DRIFTED", whatever is deployed. `update-pi.sh
 ## Operating it
 
 ```bash
-az ssh config --file /tmp/poolhound-ssh.config -g "$RG" -n "$VM" --overwrite
-ssh -F /tmp/poolhound-ssh.config "$SERVER_IP"
+az ssh config --file ~/.ssh/poolhound/ssh.config -g "$RG" -n "$VM" --overwrite
+ssh -F ~/.ssh/poolhound/ssh.config "$SERVER_IP"
 
 sudo docker compose -f $STACK/compose.yml logs poolhound --tail 50
 sudo grep poolhound /var/log/syslog | tail          # did cron fire
@@ -186,6 +240,29 @@ journalctl -u poolhound-agent-ensure --since -1d   # silent unless it ACTED
 A quiet healer is the healthy state: it logs one line at warning level when it
 had to start the agent, and nothing at all otherwise.
 
+**The unit's `MemoryMax=128M` is not enforced on a stock Raspberry Pi.** The
+firmware boots with `cgroup_disable=memory`; systemd accepts the line, and
+`MemoryCurrent` reads `[not set]`. Turning the controller on is one edit and
+a reboot, and it is the same switch that makes a Docker `mem_limit` on that
+board real — a Home Assistant container capped in its compose file was
+uncapped for exactly this reason until the controller was on:
+
+```bash
+sudo cp -a /boot/firmware/cmdline.txt /boot/firmware/cmdline.txt.bak
+sudo sed -i '1 s/$/ cgroup_memory=1 cgroup_enable=memory/' /boot/firmware/cmdline.txt
+sudo reboot
+# afterwards
+cat /sys/fs/cgroup/cgroup.controllers              # now lists memory
+systemctl show poolhound-agent -p MemoryCurrent -p MemoryMax
+```
+
+`cmdline.txt` must stay ONE line. A container created before the switch keeps
+the limit it was created with — none — through a reboot; recreate it
+(`docker compose up -d --force-recreate <service>`) and check
+`docker inspect -f '{{.HostConfig.Memory}}'` is no longer 0. After any reboot
+the agent usually starts before AqualinkD answers and logs `watch recovered
+after N failed attempt(s)` within a minute: expected, and it heals itself.
+
 `--check` compares the Pi's `REVISION` against the local git rev and exits
 non-zero on a mismatch — and then against `origin/main` and local `main`
 through `rev-freshness.sh`, because a Pi deployed from a feature branch or an
@@ -210,43 +287,83 @@ Not a style preference. `locking.exclusive()` keys its lock directory on the
 absolute path of the data directory, and the two namespaces disagree about what
 that path is: inside the container it is `/data`, on the host it is
 `/mnt/poolhound`. They hash differently, and the lock files are in the
-container's `/tmp` rather than the host's anyway — so a writer started from a
+`poolhound_locks` tmpfs volume at `/run/poolhound` inside the containers rather than anywhere on the host anyway — so a writer started from a
 host shell takes a lock **nobody else is looking at** and appends to the share
 with no mutual exclusion and no warning. A render holds that lock for about half
 a second every six hours, and a cron collector holds it too; that is the window
 a host-side `bin/chem` would land in.
 
-`collect.sh` runs its argument with `docker compose exec`, inside the one
-container every other writer is also inside, which is where the invariant
-actually holds. The same applies to anything else that writes: `bin/chem`,
+`collect.sh` runs its argument with `docker compose run --rm poolhound-jobs`:
+the same image, the same `/data` path and the same `poolhound_locks` volume as
+the server, so every writer takes the same locks, and a memory limit of its own
+(384 MB), so a job never spends the server's 512 MB or the photo decode's room
+inside it. The same applies to anything else that writes: `bin/chem`,
 `bin/wg-collect`, `bin/leslies`, `bin/render`.
+
+`collect.sh` also takes a per-tool `flock -n` in `/run/poolhound`, so a tick
+that finds the previous run still going records an ordinary **skip** (exit 0)
+instead of stacking a second copy, and every run is bounded by `timeout`
+*inside* the container (5 min for the pulls, 10 for watch and render, 30 for
+backup) — killing the docker client on the host would leave the exec'd process
+running. Its status record on the share is written as uid 1010 through a temp
+file and a rename, never as root: the container can write the share, and a
+root `printf >` would follow a symlink it planted.
+
+**The share is mounted without `mfsymlinks`.** Nothing needs links on it, and
+with the option the container could create one. A host whose fstab predates
+this keeps the option until the line is edited — `--check` fails until then:
+
+```bash
+sudo sed -i '\|/mnt/poolhound|s/,mfsymlinks//' /etc/fstab
+cd $STACK && sudo docker compose stop poolhound \
+  && sudo umount /mnt/poolhound && sudo mount /mnt/poolhound \
+  && sudo docker compose up -d poolhound
+```
+
+**The deploy ships what git tracks, and nothing else.** `bootstrap-server.sh`
+stages `git ls-files` in a private temp directory and rsyncs that, and refuses
+to run with an untracked file under `poolhound/` or `bin/` — a module no commit
+holds is code REVISION cannot name. `deploy/server.env` is not shipped; nothing
+on the server reads it. **The host's `compose.yml` is never rewritten in
+place**: the merge keeps `compose.yml.<timestamp>.bak`, asks
+`docker compose config -q` about the candidate, and only then renames it in;
+volumes are matched on their container path, so a moved host path for `/data`
+is kept rather than joined by a second mount.
 
 ## Files here
 
 | | |
 |---|---|
-| `bootstrap-server.sh` | provision and verify, from nothing |
+| `install.sh` | **the installer for your own server**: run with sudo on the server. It asks for the hostname, an email, the time zone and a password, then writes `.env`, `caddy/users.caddy` and `agent.token`, starts `compose.yml`, runs `install-cron.sh` and waits for https. Run it again to update. `--reconfigure` asks again; `--add-user NAME` adds someone who may sign in |
+| `install-pi.sh` | **the installer for the Pi**: run with sudo on the Pi. It asks for the server's address, the agent token and the time zone, creates the `poolhound` user and `/etc/poolhound`, then runs `update-pi.sh` with `PI_HOST=local` |
+| `agent.token` | written by `install.sh`; gitignored. The token the Pi presents, 0600 and owned by the containers' user (1010), mounted as a compose secret |
+| `bootstrap-server.sh` | the author's Azure deployment: provision and verify the VM, the share, the vault, the image, the vhost and the cron. Not needed for `install.sh` |
 | `Dockerfile` | python:3.12-slim; slim not alpine because `cryptography` has no musl wheel |
-| `requirements.txt` | pinned; only the WaterGuru collector needs any of it |
+| `requirements.in` | what the image installs on purpose, and why; the source the lock is generated from |
+| `requirements.txt` | the LOCK: every package, transitives included, each with its sha256; the Dockerfile installs it with `--require-hashes`. Generated from `requirements.in` by the command at its top, never edited by hand |
+| `Dockerfile.gate` | the browser gate's image: the server image's base and first layer, the Playwright client and Chromium's headless shell. The deploy builds it on the server and runs `bin/render` and `bin/drive` in it before the new container replaces the old one |
+| `requirements-gate.in` | the gate image's installs: `requirements.in` at the lock's versions, plus the Playwright client |
+| `requirements-gate.txt` | the gate's LOCK, generated from `requirements-gate.in` the same way |
 | `compose.poolhound.yml` | the service, merged into the server's compose.yml |
 | `compose.yml` | **the whole stack** — Caddy and poolhound, for a server running nothing else. This is the one to use |
 | `poolhound.caddy` | the site: what is public, what is behind the sign-in, and why it is one `route` block. Addresses come from `{$POOLHOUND_PUBLIC_HOSTS}` |
 | `caddy` | `Caddyfile` (the wrapper that imports the rest) and the two auth snippets — `auth-password.caddy` and `auth-forward.caddy` |
 | `poolhound-cron` | the collectors; the sampler is NOT here, it is on the Pi |
+| `install-cron.sh` | the STANDALONE stack's schedule: run with sudo on the server, from the checkout, it installs `poolhound-cron` for that checkout in `/etc/cron.d`, the log's rotation, and the backup directory owned by uid 1010. `--check` compares, `--print` shows. The Azure deployment installs its own and this refuses to replace it |
 | `poolhound-logrotate` | keeps the collectors' logs from filling the server's disk |
 | `collect.sh` | runs one collector inside the running container |
 | `kuma-heartbeat.py` | creates the Uptime Kuma PUSH monitor that watches `bin/watch`. Nothing inside poolhound can report its own absence, and an HTTP monitor would not have caught the forty-hour outage either — the site was up the whole time; what was dead was the thing that asks questions |
 | `poolhound-agent.service` | the Pi unit. `update-pi.sh` installs it; it is NOT ordered after `aqualinkd.service`, which is `WantedBy=multi-user.target` *and* `After=multi-user.target` and so drags anything behind it into an ordering cycle. It carries `WatchdogSec=120` with `NotifyAccess=main`, and `RestrictAddressFamilies` **must** keep `AF_UNIX` — the ping is an AF_UNIX datagram, and without it systemd kills a healthy agent every two minutes |
 | `poolhound-agent-ensure.service` | the healer: one shot, starts the agent if it is not running, and says so at warning level only when it had to |
 | `poolhound-agent-ensure.timer` | runs the healer 2 min after boot and every 5 min. Covers what `Restart=always` cannot — a start job systemd deleted, or a service stopped by hand and forgotten. **To stop the agent deliberately, stop this timer too** (`systemctl stop poolhound-agent-ensure.timer poolhound-agent`) or `systemctl mask poolhound-agent`; otherwise it comes back within 5 min |
-| `update-pi.sh` | ships the agent to the Pi, and `--check` compares its REVISION |
+| `update-pi.sh` | ships the agent to the Pi, and `--check` compares its REVISION. Before each deploy it tars the current install into `/var/backups/poolhound` on the Pi (root-only, 0700, newest three kept; one small write to the card per deploy) — restore with `sudo tar xzf /var/backups/poolhound/poolhound-pre-<stamp>.tgz -C /opt` |
 | `rev-freshness.sh` | the one comparison both `--check`s use for "is it CURRENT": a deployed REVISION against `origin/main` (fetched) and local `main`. Behind, not on main, dirty, or unanswerable fails; unpushed only warns. Validates the REVISION before git sees it, because it was read off another machine |
 | `poolhound-local.html` | **poolhound local**: a copy of the optional page on the author's Pi — friendly circuit names, verified switching, and the agent's activity list — with the hostname removed. Nothing installs it; it is a reference, and `bin/screenshots` photographs it against a synthetic AqualinkD. See "Naming the door a panel change came through" |
-| `pull-backup.sh` | run on a WORKSTATION: brings the newest server tarball off the VM, verifies it opens and holds `samples.csv`, prunes to 30 days. Read-only on the server, and it writes no CSV anywhere — it is not a collector, which is the distinction `refuse_off_deployment()` is about. `--check` grades what is already local and exits non-zero when it has gone stale |
+| `pull-backup.sh` | run on a WORKSTATION: brings the newest server tarball off the VM, verifies it opens, holds `samples.csv` and that it is no shorter than the last copy's, keeps the newest 30 plus one a month for a year (by count, never by mtime). Read-only on the server, and it writes no CSV anywhere — it is not a collector, which is the distinction `refuse_off_deployment()` is about. `--check` grades what is already local and exits non-zero when it has gone stale |
 | `aqualinkd` | the AqualinkD patch that reads the panel's OWN programs (`GET /api/programs`), `build.sh` that builds and tests it, and `install-pi.sh` with `--check` and `--rollback`. Its README says why it is inside AqualinkD rather than beside it |
-| `launchd` | `com.poolhound.backup-pull.plist`: the daily 04:10 schedule for the above, on a Mac. launchd rather than cron because macOS sleeps and cron does not fire while it is asleep — a backup that silently does not happen on the nights it matters |
-| `server.env.example` | the template for `server.env`: resource group, VM, vault, share |
-| `server.env` | yours; gitignored. Names, not secrets — the secrets stay in Key Vault. It is also the ONLY place this deployment's hostnames and stack path are written down |
+| `launchd` | `com.poolhound.backup-pull.plist`: the daily 04:10 schedule for the above, on a Mac. launchd rather than cron because macOS sleeps and cron does not fire while it is asleep — a backup that silently does not happen on the nights it matters. A TEMPLATE: `@@CHECKOUT@@` and `@@HOME@@` are filled by the `sed` in its header at install, because launchd cannot expand `~` and this tree names nobody's home directory |
+| `server.env.example` | every setting either deployment reads, marked by which one. `install.sh` writes `.env` for you, so you need this only for the Azure deployment or to edit by hand |
+| `server.env` | the Azure deployment's older name for `.env`; gitignored, and still read. Names, not secrets: the secrets stay in Key Vault. It is also the ONLY place this deployment's hostnames and stack path are written down |
 
 ## Running it anywhere: the short version
 
@@ -254,17 +371,41 @@ For a server that runs poolhound and nothing else, which is what this expects.
 No cloud account, no identity provider, no second repository.
 
 ```bash
-cp deploy/server.env.example deploy/.env         # then edit: PUBLIC_HOSTS, ACME_EMAIL
-
-docker run --rm caddy:2 caddy hash-password --plaintext 'your password' \
-  | sed "s|^|owner |" > deploy/caddy/users.caddy  # who may sign in
-
-docker compose -f deploy/compose.yml --env-file deploy/.env up -d
+sudo ./deploy/install.sh
 ```
 
-That is the whole thing. Caddy gets a certificate for `PUBLIC_HOSTS`, the
-container seeds `config.toml` beside the readings on first run and tells you it
-did, and you set the pool's volume on the Settings tab.
+Run it on the server, in a checkout that only root and its owner can write
+(`install-cron.sh` refuses one writable by others, because cron runs from it
+as root). It does, in order:
+
+1. Checks for Docker with the compose plugin, and offers to install it.
+2. Checks that ports 80 and 443 are free.
+3. Writes `deploy/.env`: `PUBLIC_HOSTS`, `ACME_EMAIL`, `TZ`, `AUTH_MODE`, a
+   generated `POOLHOUND_PROXY_SECRET`, and `POOLHOUND_BACKUP_OFFBOX`.
+4. Hashes the password with Caddy over stdin into `caddy/users.caddy`.
+5. Generates `agent.token`.
+6. Builds and starts the stack.
+7. Runs `install-cron.sh`.
+
+Caddy gets a certificate for `PUBLIC_HOSTS`, the container seeds `config.toml`
+beside the readings on first run and tells you it did, and you set the pool's
+volume on the Settings tab. Everything it writes is kept on the next run;
+`--reconfigure` asks again.
+
+**`TZ` is the pool's time zone**, and the code reads it: `config.DEPLOY_TZ`
+takes `POOLHOUND_TZ`, then `TZ`, and falls back to the author's zone only when
+neither names a real zone.
+
+**The last line is what makes it collect.** The collectors, the watchdog, the
+six-hourly render and the nightly backup are not services: cron starts each
+one through `collect.sh`, in the stack's `poolhound-jobs` service, with its
+own memory limit and the server's data and locks. `install-cron.sh` installs
+that schedule for this checkout, the log's rotation, and
+`/var/lib/poolhound/backups` owned by the containers' user. Without it the
+pages are served and nothing new ever arrives. To run one now:
+`sudo ./deploy/collect.sh render`; each run is logged to
+`/var/log/poolhound-cron.log`, and `sudo ./deploy/install-cron.sh --check`
+says whether the installed schedule is this checkout's.
 
 **The username is the identity.** `access.py` decides what each person may do,
 keyed on the name in `users.caddy` — so `admins = ["owner"]` under `[access]`
@@ -302,7 +443,9 @@ or it is over 48 hours old.
 |---|---|
 | **RPO** | 24 hours — the nightly tarball |
 | **RTO** | minutes: `tar xzf` into `/mnt/poolhound` with the container stopped |
-| Retained | 30 days, pruned by the job itself |
+| Retained | every tarball from 30 days, then the newest of each of 8 weeks and 12 months, and always the newest — pruned by the job, by the stamp in the name |
+| Verified | written to a hidden `.part`, reopened and listed, refused if `samples.csv` has fewer rows than the previous accepted tarball (the new one is kept in `quarantine/`), then renamed into place |
+| Names | the directory is the container's to write, so a name's stamp is never believed when it is in the future: `bin/backup`'s retention and baseline, `--check`'s freshness and `pull-backup.sh` all ignore one, and the workstation orders its copies by local arrival, never by name |
 | Covers | a corrupting write, a bad migration, a mistaken delete, losing the share |
 | Does **not** cover | losing the VM and its local disk — **unless `POOLHOUND_BACKUP_OFFBOX` is set, and it is not** |
 
@@ -337,7 +480,7 @@ ls -t /var/lib/poolhound/backups | head     # what is recoverable
 
 The server accepts two tokens for a stated window, so the Pi and the server can
 be moved one at a time with no gap in the only sampler this pool has. The
-sequence, what each slot is, and the four things a second slot is refused for
+sequence, what each slot is, and the five things a second slot is refused for (a deadline more than 14 days out among them)
 are in [../docs/AGENT-PROTOCOL.md](../docs/AGENT-PROTOCOL.md). `--check` warns
 on every run while a rotation is open, because the step people skip is the last
 one.
@@ -352,7 +495,8 @@ which on a shared stack is every other service on the host.
 
 ```bash
 openssl rand -hex 32            # put it in the env file that feeds BOTH services
-# server.env (or the stack's .env):
+# deploy/.env on the standalone stack (install.sh generates it there);
+# the stack's .env on the Azure deployment:
 POOLHOUND_PROXY_SECRET=<the hex>
 docker compose up -d caddy poolhound        # both, or the two disagree
 ./deploy/bootstrap-server.sh --check        # says "proven by a shared secret"
@@ -468,6 +612,21 @@ the Pi's own copy is still the one that runs and the two can differ.
    }
    ```
 
+   **And send the page with `Cache-Control: no-cache`.** Without it iOS picks a
+   lifetime from `Last-Modified`, and a copy added to the Home Screen — no
+   address bar, no reload — went on showing the previous page long after
+   Safari had the new one: an updated page with a salt-cell control appeared
+   on the desktop and not on the phone. `no-cache` still caches; every open
+   revalidates on the ETag and an unchanged page costs a 304. In Caddy:
+
+   ```
+   @pages path / /index.html /pool.html /manifest.json
+   header @pages Cache-Control "no-cache"
+   ```
+
+   A Home Screen copy that is already stale has its own storage and will not
+   ask again until its guessed lifetime runs out; remove it and add it again.
+
 2. **One call from the page**, before every command. It must never block the
    command: wait at most a moment for it, swallow any failure, then act. A
    claim that does not arrive costs the door's name, not the record of the
@@ -532,7 +691,9 @@ handle /poolactivity {
 ### Scenes and schedules at the pool
 
 poolhound local has the same scenes and schedules as the poolhound app, so a
-household without the server loses nothing (`docs/LOCAL-AND-SYNC.md`). The
+household without the server loses nothing (`docs/LOCAL-AND-SYNC.md`): the
+Run/Stop button that follows the panel, and the Switch off later card, whose
+presets send `in_min` so the Pi counts the delay on its own clock. The
 agent keeps them in `/var/lib/poolhound` (its systemd `StateDirectory`),
 written only when one changes, and **the Pi runs them**: every schedule, every
 "then switch off after", the household max-on. For what it runs by itself it
@@ -553,8 +714,8 @@ handle /poollocal* {
 `GET /poollocal` is the whole view: scenes, schedules, pending automatic offs,
 what the schedules did, and the runner's health. It never says WHO: an
 address on a schedule made in the app is shown as "poolhound app". The edits
-are `POST /poollocal/{scene/save, scene/delete, scene/run, schedule/create,
-schedule/cancel}` and need the `X-Poolhound-Local: 1` header and a JSON body,
+are `POST /poollocal/{scene/save, scene/delete, scene/run, scene/stop,
+schedule/create, schedule/cancel, setpoint, all_off, press}` and need the `X-Poolhound-Local: 1` header and a JSON body,
 which makes a browser ask before sending them from any other site; the agent
 never says yes. They are also refused unless the page reached the Pi by an IP
 address, `localhost` or a `.local` name (`pool-pi.local`): a site
@@ -562,6 +723,41 @@ that points its own name at the Pi (DNS rebinding) would otherwise count as
 the same site. Another name the house uses goes in `POOLHOUND_LOCAL_HOSTS`
 (comma-separated) in `/etc/poolhound/agent.env`: a bare name such as
 `pool-pi`, or a Tailscale name.
+`setpoint` (`{"device": "Pool_Heater", "value": 84}`) is a setpoint set from
+the page. The agent checks it as it checks a command from the app (range,
+cooldown, and `read_only`, which is why the pump speed is refused on a PDA
+panel), answers 202, then wakes the panel, presses and reads it back, and
+lists the result under Activity. The page sends it from two boxes: the salt
+cell's output (`SWG/Percent`, 0–100%, asked about first at 0%) and the pump
+speed (hidden where it is read-only).
+`all_off` (`{}`) is the page's **Everything off**, under the circuits: the
+app's all_off, run by the agent so it keeps the agent's order (heaters
+first, the pump last) and reports each circuit that did not go off. It is
+marked before anything is pressed, so a scene under way sends no further
+ON, and it has a slot of its own: it never waits behind the scene it stops.
+It is the page's only one: the status bar's browser-driven **All off** is
+gone.
+`press` (`{"device": "Pool_Heater", "value": 1}`) is a circuit's On or Off.
+The page used to PUT every press straight to AqualinkD, which skipped the
+Guard's heater cooldown and the app's "then off after"; now it asks the
+agent first, which checks it as it checks a press from the app, adds the
+app's default off after to an ON (`[schedule.auto_off]`, listed under
+Switch off later and cancellable there), answers 202, then wakes, presses
+and reads back. A refusal is shown, never routed around. The page goes
+straight to AqualinkD only when the agent does not answer, has no `press`
+route (an older agent), or answers 422 `direct` for a circuit it does not
+switch (the solar valve).
+**An off that does not take is said.** A person's Off that fails on the Pi
+-- a circuit, a scene's Stop, Everything off -- becomes a serious "Not
+switched off" row in the runner's history, which the server sends once the
+Pi's state reaches it, and an automatic off (`press`) for each circuit the
+panel reports, sent again until a reading says it is off
+(`schedule.failed_off`).
+The page's **Reload page** reloads the page itself, which a copy saved to a
+phone's home screen has no other way to do; **Refresh** only re-reads the
+panel. It also reloads itself after an hour in the background or twelve
+hours on screen, unless a press is waiting on its read-back, a scene or
+schedule form is open, or something is typed in a box.
 The same rule covers the claim and the activity list. Anyone on the house network
 can edit them, as anyone there can already switch the heater through
 AqualinkD.
@@ -569,7 +765,7 @@ AqualinkD.
 ## Why this directory has no real hostnames in it
 
 This repository is public. The vhost and the crontab are **templates** carrying
-`@@PLACEHOLDERS@@`, and `bootstrap-server.sh` fills them from `server.env` when it
+`@@PLACEHOLDERS@@`, and `bootstrap-server.sh` fills them from `deploy/.env` (or `server.env`) when it
 installs them — `PUBLIC_HOSTS` and `OAUTH2_HOST` into the Caddyfile, `STACK`
 into the cron lines. A placeholder that survives installation stops the deploy,
 because a Caddyfile with `@@PUBLIC_HOSTS@@` in its site address will not adapt
