@@ -28,8 +28,14 @@ RUN apt-get update \
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 TZ=America/Los_Angeles \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
+# libatomic1 HERE and not in the layer above, which must stay the server's:
+# Playwright's bundled Node driver links against libatomic.so.1 since 1.65,
+# and without it `playwright install` exits 127 before it can install the
+# browser's own dependencies.
 COPY deploy/requirements-gate.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir --require-hashes --only-binary=:all: \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libatomic1 \
+ && pip install --no-cache-dir --require-hashes --only-binary=:all: \
       -r /tmp/requirements.txt \
  && rm /tmp/requirements.txt \
  && python -m playwright install --with-deps --only-shell chromium \

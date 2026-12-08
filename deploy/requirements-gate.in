@@ -14,4 +14,4 @@
 # deploy/requirements.txt.
 -c requirements.txt
 -r requirements.in
-playwright==1.63.0
+playwright==1.65.3
