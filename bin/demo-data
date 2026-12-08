@@ -548,7 +548,9 @@ def main():
                 'spa_shares_water = true\nacid_pct = 31.45\n'
                 'sanitiser = "salt_cell"\npump_watts = 900\n\n'
                 '[power]\nkwh_cost = 0.31\n\n'
-                f'[weather]\nlatitude = {DEMO_LAT}\nlongitude = {DEMO_LON}\n')
+                f'[weather]\nlatitude = {DEMO_LAT}\nlongitude = {DEMO_LON}\n\n'
+                '[circuits]\nAux_1 = "Pool light"\nAux_2 = "Sheer descent"\n'
+                'Aux_3 = "Spa light"\n')
     print(f"  {os.path.basename(cfg):18} written")
     print()
     print("  render it with:")

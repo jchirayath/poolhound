@@ -495,10 +495,35 @@ def t_a_lab_with_no_login_is_not_set_up_not_broken():
           unknown["wg-collect"]["state"], "never")
 
 
+def t_a_fresh_install_does_not_name_its_circuits_after_this_one():
+    """Aux 1-3 shipped as "Pool light", "Sheer descent" and "Spa light", so
+    every install's Control tab described the author's wiring."""
+    from . import commands as C
+    print("\n  Control — Aux 1-3 are named by the owner, not by the code")
+    fresh = C.catalogue({})["switches"]
+    named = C.catalogue({"circuits": {"Aux_1": "Pool light", "Aux_2": "Sheer descent",
+                                      "Aux_3": "Spa light"}})["switches"]
+    aux = ("Aux_1", "Aux_2", "Aux_3")
+    check("an install with no [circuits] calls them Aux 1, 2 and 3",
+          [fresh[d]["label"] for d in aux], ["Aux 1", "Aux 2", "Aux 3"])
+    check("and each card says how to name it",
+          [("[circuits]" in (fresh[d]["why"] or ""), fresh[d]["named"]) for d in aux],
+          [(True, False)] * 3)
+    check("the note does not say 'either' with nothing before it",
+          fresh["Aux_1"]["why"].startswith("The panel does not say what it switches,"), True)
+    check("named in [circuits], they carry the owner's names and no note",
+          [(named[d]["label"], named[d]["why"], named[d]["named"]) for d in aux],
+          [("Pool light", None, True), ("Sheer descent", None, True), ("Spa light", None, True)])
+
+
 def _register():
     from .checks_structure import PROVES, _break_live_code
     from . import scenes_ui
     PROVES.extend([
+        (t_a_fresh_install_does_not_name_its_circuits_after_this_one,
+         lambda: _break_live_code("poolhound/commands.py", "poolhound.commands",
+                                  '{"label": "Aux 1",', '{"label": "Pool light",'),
+         "every install's Aux 1 called the author's pool light"),
         (t_a_lab_with_no_login_is_not_set_up_not_broken,
          lambda: _break_live_code("poolhound/collection.py", "poolhound.collection",
                                   "        if state == \"never\":\n            off = _login_off",

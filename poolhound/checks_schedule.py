@@ -387,8 +387,9 @@ def t_no_agent_means_missed_and_an_alert_not_silence():
         S.tick(cfg={}, now=now, data=d, issue=rec, notify=notes, samples=[])
         st = _get(d, now)
         hist = {h["what"]: h for h in st["history"] if h["kind"] in ("missed", "auto-off")}
+        on = f"{C.label_for('Aux_1', {})} on"
         check("the ON is missed, at the ordinary severity",
-              (hist["Pool light on"]["outcome"], hist["Pool light on"]["severity"]),
+              (hist[on]["outcome"], hist[on]["severity"]),
               ("not delivered", "info"))
         check("the OFF is serious", hist["Spa off"]["severity"], "serious")
         check("and still waiting to be retried",

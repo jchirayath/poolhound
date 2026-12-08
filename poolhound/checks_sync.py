@@ -114,7 +114,7 @@ def t_a_change_on_either_page_reaches_the_other():
             r.sync_once()
         with srv:
             check("and now on the server", [s["name"] for s in SC.load(cfg)],
-                  ["Filter, sheer descent and lights"])
+                  [SC.templates()[3]["name"]])
             SC.delete({"id": row["id"]}, "someone@example.com", cfg)
         with pi:
             r.sync_once()

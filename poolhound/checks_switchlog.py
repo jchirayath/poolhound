@@ -41,7 +41,8 @@ def t_a_change_between_two_samples_is_one_event():
         _s("2026-10-08T07:43:00-0700", pool_light="1"),
     ])
     check("one event", len(evs), 1)
-    check("named from the device vocabulary", evs[0]["label"], "Pool light")
+    from . import commands
+    check("named from the device vocabulary", evs[0]["label"], commands.label_for("Aux_1"))
     check("and it went on", evs[0]["word"], "on")
     check("timed at the sample that reported it",
           evs[0]["at"][:19], "2026-10-08T07:43:00")

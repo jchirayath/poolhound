@@ -794,6 +794,19 @@ PY
       < "$STACK/poolhound/src/config/config.example.toml"
     echo "  seeded /mnt/poolhound/config.toml from the example"
   fi
+  # THIS HOUSEHOLD'S CIRCUIT NAMES. Every other install calls Aux 1-3 by the
+  # panel's own names until its owner says otherwise; this deployment says
+  # so here, once, when its config has no circuits table yet. Never
+  # rewritten: a name changed in config.toml afterwards is the owner's and
+  # stays. Appended as the share's owner, like the seed above.
+  if ! grep -q '^\[circuits\]' /mnt/poolhound/config.toml; then
+    printf '\n[circuits]\nAux_1 = "Pool light"\nAux_2 = "Sheer descent"\nAux_3 = "Spa light"\n' |
+      setpriv --reuid=1010 --regid=1010 --clear-groups -- sh -c 'cat >> /mnt/poolhound/config.toml'
+    echo "  named Aux 1-3 under [circuits] in /mnt/poolhound/config.toml"
+  elif ! grep -q '^Aux_1 *=' /mnt/poolhound/config.toml; then
+    echo "  NOTE: /mnt/poolhound/config.toml has a [circuits] table without Aux_1-3;" \
+         "they will read Aux 1, Aux 2 and Aux 3 until named there" >&2
+  fi
 
 export REVISION="$REV"
 docker compose config --quiet </dev/null

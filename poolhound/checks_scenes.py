@@ -132,7 +132,7 @@ def t_a_scene_can_be_scheduled_and_is_named_by_its_name():
         sch, err = S.create({"action": "scene", "device": row["id"], "repeat": "daily",
                              "time": "19:00"}, "someone@example.com", cfg, data=d)
         check("a daily scene is scheduled", (err, S._what(sch)),
-              (None, "scene Filter, sheer descent and lights"))
+              (None, "scene " + SC.templates()[3]["name"]))
         check("a scene carries its own off-after, so a schedule's is refused",
               S.create({"action": "scene", "device": row["id"], "repeat": "daily", "time": "19:00",
                         "off_after_h": 2}, "x", cfg, data=d)[1] is not None, True)

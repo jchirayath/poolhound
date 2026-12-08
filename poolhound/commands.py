@@ -43,9 +43,19 @@ SWITCHES = {
     "Filter_Pump": {"label": "Filter pump",   "cooldown_s": 120, "column": "pump",
                     "why": "Short cycling a pump motor shortens its life."},
     "Spa":         {"label": "Spa",           "cooldown_s": 60, "column": "spa"},
-    "Aux_1":       {"label": "Pool light",    "cooldown_s": 5,  "column": "pool_light"},
-    "Aux_2":       {"label": "Sheer descent", "cooldown_s": 15, "column": "sheer"},
-    "Aux_3":       {"label": "Spa light",     "cooldown_s": 5,  "column": "spa_light"},
+    # NAMED BY THE OWNER, NOT BY THIS FILE. These three shipped labelled
+    # "Pool light", "Sheer descent" and "Spa light" -- what they are on the
+    # author's panel -- so every other install's Control tab described wiring it
+    # does not have. The defaults are the panel's own names for the circuits;
+    # what each one switches comes from [circuits] in config.toml, and until
+    # it does the card says so. (The columns keep their historical names: they
+    # are the samples.csv header, and a header is not a label.)
+    "Aux_1":       {"label": "Aux 1",         "cooldown_s": 5,  "column": "pool_light",
+                    "nameable": True},
+    "Aux_2":       {"label": "Aux 2",         "cooldown_s": 15, "column": "sheer",
+                    "nameable": True},
+    "Aux_3":       {"label": "Aux 3",         "cooldown_s": 5,  "column": "spa_light",
+                    "nameable": True},
     # No column: the panel reports nothing about these, so their state can only
     # ever read "no reading" and a command to them is confirmed by the next
     # sample arriving rather than by the sample agreeing. Stated here rather
@@ -727,7 +737,10 @@ def catalogue(cfg=None):
         named = _labels(cfg).get(dev)
         why = spec.get("why")
         if spec.get("nameable") and not named:
-            why = (why or "") + UNNAMED_NOTE.replace("{device}", dev)
+            # "either" answers a sentence about what the panel does not report;
+            # a circuit it does report has no such sentence before it.
+            note = UNNAMED_NOTE if why else UNNAMED_NOTE.replace(" either", "").lstrip()
+            why = (why or "") + note.replace("{device}", dev)
         return {"label": named or spec["label"], "cooldown_s": spec["cooldown_s"],
                 "why": why or None, "named": bool(named) or not spec.get("nameable")}
 

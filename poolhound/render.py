@@ -2465,7 +2465,12 @@ def lab_chart(measure, points, band, fmt="{:.0f}"):
             f'<h3>{html.escape(MEASURE_NAMES.get(measure, measure))}</h3>{pill}</div>'
             + "".join(o) + '</div>')
 
-LANES = [("pump", C_PUMP, "Pump"), ("spa", C_SPA, "Spa"), ("sheer", C_SHEER, "Sheer descent")]
+def _lanes():
+    """The day strip's three lanes. The third is Aux 2 by whatever name the
+    owner gave it in [circuits]; it was typed here as "Sheer descent"."""
+    from . import commands as _C
+    return [("pump", C_PUMP, "Pump"), ("spa", C_SPA, "Spa"),
+            ("sheer", C_SHEER, _C.label_for("Aux_2"))]
 
 def strip(day):
     """A day as 24 hours of equipment, three lanes, 2px apart.
@@ -2474,7 +2479,7 @@ def strip(day):
     shape, and the whole point of the strip is telling apart 'the pump ran and
     the spa spilled the whole time' from 'the pump ran and the spa did not'."""
     W, LH, GAP, PAD = 640, 9, 2, 2
-    H = PAD * 2 + len(LANES) * LH + (len(LANES) - 1) * GAP
+    H = PAD * 2 + len(_lanes()) * LH + (len(_lanes()) - 1) * GAP
     def X(h): return h / 24 * W
 
     # THIRTY OF THESE SHARED ONE NAME AND NONE OF THEM CARRIED ITS DATE.
@@ -2492,11 +2497,11 @@ def strip(day):
     except (KeyError, TypeError, ValueError):
         when_ = str(day.get("date", "an unnamed day"))
     h_ = day.get("hours") or {}
-    ran = ", ".join(f"{name.lower()} {h_[key]:.1f}h" for key, _c, name in LANES
+    ran = ", ".join(f"{name.lower()} {h_[key]:.1f}h" for key, _c, name in _lanes()
                     if h_.get(key))
     ndoses = len(day.get("chem") or [])
     sdesc = (f"A 24-hour timeline, one lane each for "
-             f"{', '.join(n.lower() for _k, _c, n in LANES)}. "
+             f"{', '.join(n.lower() for _k, _c, n in _lanes())}. "
              + (f"That day: {ran}." if ran else "None of the three ran that day.")
              + (f" {ndoses} dose{'s' if ndoses != 1 else ''} logged, "
                 f"marked above the lanes." if ndoses else ""))
@@ -2505,7 +2510,7 @@ def strip(day):
          f'role="img"{lab}>', names]
     for h in range(3, 24, 3):
         o.append(f'<line x1="{X(h):.1f}" y1="0" x2="{X(h):.1f}" y2="{H}" class="hgrid"/>')
-    for i, (key, colour, name) in enumerate(LANES):
+    for i, (key, colour, name) in enumerate(_lanes()):
         y = PAD + i * (LH + GAP)
         o.append(f'<rect x="0" y="{y}" width="{W}" height="{LH}" class="lane"/>')
         for s in day["segs"]:
@@ -3156,9 +3161,10 @@ MAX_RENDER   = 400         # rows put into the page at all
 NOW_ITEMS = [
     ("pump",        "Filter pump"),
     ("spa",         "Spa"),
-    ("sheer",       "Sheer descent"),
-    ("pool_light",  "Pool light"),
-    ("spa_light",   "Spa light"),
+    # The three owner-named circuits: label_for() at render, from [circuits].
+    ("sheer",       "Aux_2"),
+    ("pool_light",  "Aux_1"),
+    ("spa_light",   "Aux_3"),
     ("pool_heat",   "Pool heater"),
     ("spa_heat",    "Spa heater"),
     ("solar_valve", "Solar valve"),
@@ -3190,7 +3196,10 @@ def now_strip(samples):
     stale = bool(d and (dt.datetime.now() - d).total_seconds() > 2400)
 
     chips = []
+    from . import commands as _C
     for col, label in NOW_ITEMS:
+        if label in _C.SWITCHES:
+            label = _C.label_for(label)
         raw = str(last.get(col, "")).strip()
         if raw == "":
             state, word = "unknown", "no reading"
@@ -4423,6 +4432,7 @@ def _build(public=False, out_name=None):
         actions=acts_block, badge=badge,
         labcharts=labcharts or '<p class="empty">No lab results yet.</p>',
         c_pump=C_PUMP, c_spa=C_SPA, c_sheer=C_SHEER,
+        sheer_label=html.escape(_lanes()[2][2]),
         nsamples=len(samples), source=html.escape(CFG.get("_source", "")),
         # ONE MARK, from brand.py. The masthead used to hand-inline the
         # paths, which is how the product came to have two drawings of

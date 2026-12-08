@@ -299,6 +299,7 @@ def listing(cfg, samples=None, now=None):
 def templates():
     """Starting points the form offers. Nothing is saved until a person does."""
     sp, pl = C.SETPOINTS["Spa_Heater"], C.SETPOINTS["Pool_Heater"]
+    lab = lambda d: C.label_for(d).lower()
     hot_spa = max(sp["min"], min(102, sp["max"]))
     warm_pool = max(pl["min"], min(84, pl["max"]))
     return [
@@ -311,10 +312,10 @@ def templates():
             {"action": "set", "device": PUMP, "value": 1},
             {"action": "setpoint", "device": "Pool_Heater", "value": warm_pool},
             {"action": "heat", "device": "Pool_Heater", "value": 1}]},
-        {"name": "Pool and lights, evening", "off_after_h": 3, "steps": [
+        {"name": f"Pool and {lab('Aux_1')}, evening", "off_after_h": 3, "steps": [
             {"action": "set", "device": PUMP, "value": 1},
             {"action": "set", "device": "Aux_1", "value": 1}]},
-        {"name": "Filter, sheer descent and lights", "off_after_h": None, "steps": [
+        {"name": f"Filter, {lab('Aux_2')} and {lab('Aux_1')}", "off_after_h": None, "steps": [
             {"action": "set", "device": PUMP, "value": 1},
             {"action": "set", "device": "Aux_2", "value": 1},
             {"action": "set", "device": "Aux_1", "value": 1}]},

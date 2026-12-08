@@ -232,7 +232,14 @@ site = "site"             # generated dashboard; never committed
 # changes nothing about what the agent will accept, so the server and the Pi can hold
 # different files here and still be unable to drift. 32 characters, plain text.
 #
+# Aux_1 to Aux_3 are reported by the panel, so their cards show on or off, but
+# the panel does not say what they switch either: until you name them they are
+# "Aux 1", "Aux 2" and "Aux 3".
+#
 # [circuits]
+# Aux_1 = "Pool light"
+# Aux_2 = "Waterfall"
+# Aux_3 = "Spa light"
 # Aux_4 = "Booster pump"
 # Aux_5 = "Landscape lighting"
 

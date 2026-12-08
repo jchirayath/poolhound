@@ -776,7 +776,7 @@ def t_the_pool_pages_activity_says_which_way_never_who():
     phone on the Wi-Fi can read.
     """
     import json as _json, threading as _th, urllib.request as _ur
-    from . import agent
+    from . import agent, commands as CMD
     print("\n  agent — poolhound local's activity says which way, never who")
 
     d = tempfile.mkdtemp()
@@ -800,7 +800,8 @@ def t_the_pool_pages_activity_says_which_way_never_who():
         agent.record_change(act, [("sheer", "0")], None)
         check("an unclaimed one is the panel or AqualinkD",
               act.recent()[0]["how"], "panel or AqualinkD")
-        check("and says what happened", act.recent()[0]["what"], "Sheer descent off")
+        check("and says what happened", act.recent()[0]["what"],
+              f"{CMD.label_for('Aux_2')} off")
         agent.record_change(act, [("pool_set", "88.0")], None)
         check("a setpoint reads as a number", act.recent()[0]["what"],
               "Pool heater set to 88")
