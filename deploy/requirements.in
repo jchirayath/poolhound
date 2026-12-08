@@ -8,7 +8,7 @@
 #
 # The WaterGuru collector needs the first four; the server, the renderer, the
 # agent and the Leslie's scraper are stdlib.
-boto3==1.44.14
+boto3==1.44.19
 pycognito==2024.5.1
 requests==2.34.2
 requests-aws4auth==1.4.0
@@ -41,6 +41,6 @@ pillow-heif==1.9.0
 # PYSEC-2026-4320) at 2026.7.22; it is the CA bundle every outbound HTTPS call
 # trusts.
 certifi==2026.11.20
-cryptography==50.0.2
-idna==3.20
+cryptography==51.0.1
+idna==3.21
 PyJWT==2.15.1
