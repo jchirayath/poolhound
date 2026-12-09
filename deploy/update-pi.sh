@@ -139,9 +139,15 @@ if (( CHECK )); then
   # one question neither script asked was whether the Pi and the server agree about
   # the token — which is the difference between "the agent is down" and "the
   # agent is being refused".
+  # AS THE SERVICE'S USER, and allowed to fail. The token file is 0600
+  # poolhound:poolhound, so read as the ssh user this raised PermissionError,
+  # and under `set -euo pipefail` a failing pipeline in an assignment ends the
+  # script: --check exited 1 straight after the freshness lines, printing
+  # nothing, and the token and telemetry checks below never ran over ssh.
+  # A failure here is the "resolves NO agent token" warning, not an exit.
   pi_fp=$(remote \
-    "cd $DEST 2>/dev/null && python3 -c \"from poolhound import vault; print(vault.agent_token_fingerprint() or '')\"" \
-    2>/dev/null | tr -d '\r' | tail -1)
+    "cd $DEST 2>/dev/null && sudo -n -u poolhound python3 -c \"from poolhound import vault; print(vault.agent_token_fingerprint() or '')\"" \
+    2>/dev/null | tr -d '\r' | tail -1) || pi_fp=""
   if [[ -z "$pi_fp" ]]; then
     warn "the Pi resolves NO agent token — it cannot authenticate to the server"
     fails=$((fails+1))
