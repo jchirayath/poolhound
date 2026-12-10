@@ -8,6 +8,7 @@ unnoticed for as long as they did.
 """
 
 import os
+import sys
 
 from ..selftest import FAILURES, SKIPPED, check, skipped
 from .. import config, inventory, seams
@@ -103,6 +104,23 @@ def _break_the_seam_gate_for(name):
     return lambda: seams.SEAMS.__setitem__(slice(None), original)
 
 
+def _require_needle(rel, needle, text):
+    """A breaker whose target text is gone is stale, not inapplicable.
+
+    Both helpers below used to return None -- "nothing to break in this
+    tree" -- when the needle was missing from a file that IS here. That is
+    the answer for a file the tree does not carry, and the wrong one for code
+    that moved: when render.py and server.py were split, proofs quietly became
+    skips while every detector stayed green, so they proved nothing and said
+    only that they had not run. Raising makes the meta-check report the
+    breaker as broken, naming the file it still points at.
+    """
+    if needle not in text:
+        raise LookupError(f"{rel} no longer contains the text this breaker "
+                          f"rewrites ({needle[:60]!r}); point it at the file "
+                          f"that holds it now")
+
+
 def _break_source_file(rel, needle, replacement):
     """Rewrite one line of a repo file on disk, and put it back.
 
@@ -119,8 +137,7 @@ def _break_source_file(rel, needle, replacement):
     if not os.path.exists(path):
         return None
     original = open(path, encoding="utf-8").read()
-    if needle not in original:
-        return None
+    _require_needle(rel, needle, original)
     with open(path, "w", encoding="utf-8") as f:
         f.write(original.replace(needle, replacement, 1))
 
@@ -155,8 +172,7 @@ def _break_live_code(rel, module_name, needle, replacement):
     if not os.path.exists(path):
         return None
     original = open(path, encoding="utf-8").read()
-    if needle not in original:
-        return None
+    _require_needle(rel, needle, original)
     mod = importlib.import_module(module_name)
 
     # AND THE BYTECODE CACHE HAS TO GO WITH IT.
@@ -173,6 +189,28 @@ def _break_live_code(rel, module_name, needle, replacement):
     # perfectly, which is how a defect like this stays hidden.
     cache = importlib.util.cache_from_source(path)
 
+    # A NAME RE-EXPORTED ELSEWHERE IS A SECOND BINDING. render.py and
+    # server.py re-export what was split out of them, so after reloading
+    # charts.py, render.line_chart would still be the OLD function and a break
+    # in charts.py would never reach a call made from render._build(). Every
+    # loaded poolhound module's binding to an object of the old module is
+    # moved to its replacement, when breaking and again when putting it back.
+    def rebind(old_ns):
+        new_ns = vars(mod)
+        # Functions and classes only, matched by identity. A constant is never
+        # swapped: an int or a string is shared by every module that holds an
+        # equal value, so swapping it would rewrite unrelated modules.
+        swap = {id(v): new_ns[k] for k, v in old_ns.items()
+                if k in new_ns and callable(v)
+                and getattr(v, "__module__", None) == mod.__name__}
+        for m in list(sys.modules.values()):
+            if m is None or m is mod or \
+                    not getattr(m, "__name__", "").startswith("poolhound"):
+                continue
+            for k, v in list(vars(m).items()):
+                if id(v) in swap and v is not swap[id(v)]:
+                    setattr(m, k, swap[id(v)])
+
     def write(text):
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
@@ -181,7 +219,9 @@ def _break_live_code(rel, module_name, needle, replacement):
         except OSError:
             pass
         importlib.invalidate_caches()
+        old_ns = dict(vars(mod))
         importlib.reload(mod)
+        rebind(old_ns)
 
     write(original.replace(needle, replacement, 1))
     return lambda: write(original)
@@ -2825,7 +2865,7 @@ def _register_upkeep():
          "an upper bound added into the year's total as if it were spent"),
         (K.t_a_price_setting_is_accepted_cleared_and_refused,
          lambda: _break_live_code(
-             "poolhound/server.py", "poolhound.server",
+             "poolhound/settings_write.py", "poolhound.settings_write",
              "(float(v) if 0 < float(v) < 1000 else None))\n"
              "       for name in config.PRICE_SETTINGS.values()},",
              "(float(v) if 0 <= float(v) < 1000 else None))\n"
@@ -2931,7 +2971,7 @@ def _register_stock():
          "stock.csv left out of the history the backup takes"),
         (K.t_the_routes_write_edit_and_remove_one_row,
          lambda: _break_live_code(
-             "poolhound/server.py", "poolhound.server",
+             "poolhound/doses.py", "poolhound.doses",
              "[row if r is target else r for r in rows])\n"
              "    audit.record(\"stock.edit\"",
              "rows + [row])\n"
@@ -2959,9 +2999,10 @@ def _register_saturation():
         return lambda: _break_live_code("poolhound/chemicals.py",
                                         "poolhound.chemicals", needle, replacement)
 
-    def rend(needle, replacement):
-        return lambda: _break_live_code("poolhound/render.py",
-                                        "poolhound.render", needle, replacement)
+    def rend(needle, replacement, module="render"):
+        # render.py was split; a breaker names the module that holds its text
+        return lambda: _break_live_code(f"poolhound/{module}.py",
+                                        f"poolhound.{module}", needle, replacement)
 
     PROVES.extend([
         (S.t_the_index_matches_the_handbooks_worked_examples,
@@ -2974,17 +3015,19 @@ def _register_saturation():
          "the flat third-of-the-CYA rule of thumb"),
         (S.t_a_missing_reading_is_named_not_guessed,
          rend("missing = [w for k, w in SAT_REQUIRED if ins[k] is None]",
-              "missing = []"),
+              "missing = []", module="saturation"),
          "a missing calcium reading passed over in silence"),
         (S.t_a_temperature_without_flow_is_not_the_waters,
-         rend("t = num(_c.flow_reading(s, col))", "t = num(s.get(col))"),
+         rend("t = num(_c.flow_reading(s, col))", "t = num(s.get(col))",
+              module="saturation"),
          "the pipe's temperature read as the water's with the pump off"),
         (S.t_the_oldest_reading_bounds_the_index,
-         rend("k, e = min(used, key=", "k, e = max(used, key="),
+         rend("k, e = min(used, key=", "k, e = max(used, key=",
+              module="saturation"),
          "the freshest input reported as the one that bounds the index"),
         (S.t_home_ranks_the_index_where_it_changes_the_advice,
          rend("if ca_card is None and s_now is not None and s_now < LO:",
-              "if False:"),
+              "if False:", module="actions"),
          "aggressive water with calcium in band left off Home"),
         (S.t_the_public_build_carries_no_household_index,
          lambda: _break_live_code(
@@ -3643,12 +3686,13 @@ def _register_deploy_ease():
         return _patch(G, "plan", no_keep)
 
     def lists_written_as_text():
-        server = importlib.import_module("poolhound.server")
-        real = server.toml_value
+        # edit_toml() lives in settings_write.py and calls toml_value() there
+        sw = importlib.import_module("poolhound.settings_write")
+        real = sw.toml_value
 
         def as_text(v):
             return real(str(v)) if isinstance(v, (list, tuple)) else real(v)
-        return _patch(server, "toml_value", as_text)
+        return _patch(sw, "toml_value", as_text)
 
     def volume_never_missing():
         render = importlib.import_module("poolhound.render")

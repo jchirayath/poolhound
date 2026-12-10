@@ -3158,8 +3158,18 @@ poolhound/
   chem.py               the command-line dose log
   pool_shape.py         THE volume arithmetic: outlines, slices, ledge, spa
   templates.py          stock pool shapes, as unit outlines
-  render.py             loaders, charts, the Home tab, and the page shell;
-                        the page itself is page/template.html, filled by fill()
+  render.py             the loaders, the build of both pages, and the Home
+                        tab; the page itself is page/template.html, filled by
+                        fill(). Re-exports every name below that it used to hold
+  values.py             parsing one value: numbers, timestamps, how old
+  bands.py              target bands, knowing the pool is on a salt cell, and
+                        the verdict a reading earns against them
+  saturation.py         the saturation index from the readings it is given
+  charts.py             the SVG charts, the day strip, tiles and range bar
+  power.py              what the equipment did each day, energy and cost
+  actions.py            Home's "what to do next", in order
+  pagecheck.py          tab order, sub-navigation, the public cut, and the
+                        assertions every build passes before it is written
   info.py               Poolhound info — the public landing page
   assistant.py          Ask — the context it sends, and the provider client
   collection.py         Collection — every fetch, and whether alerts landed
@@ -3205,7 +3215,15 @@ poolhound/
                         card, serves poolhound local's editors, syncs
   agent.py              runs on the Pi: pushes samples on a heartbeat AND
                         the moment the panel changes, executes commands
-  server.py             the write API and the two agent endpoints
+  server.py             the write API and the two agent endpoints: routing,
+                        identity, the queue and the panel's state. Re-exports
+                        every name below that it used to hold
+  settings_write.py     what each setting accepts, and the line-at-a-time
+                        TOML editor that keeps the rest of config.toml
+  doses.py              the dose and stock logs: log, find, edit, delete
+  shape_api.py          the Volume tab's compute (public) and save (gated)
+  manual_entry.py       readings, corrections and maintenance a person enters
+  export.py             downloads: one file, a slice, or everything as a zip
   headers.py            THE security headers, and the per-page CSP whose
                         digests are taken from the bytes being served
   access.py             THE policy: who may do what, once sign-in says who
@@ -3316,9 +3334,10 @@ something already existed and the two disagreed.
 - **`pool_shape.py` is the only place volume arithmetic exists** — the browser
   sends outlines and gets numbers back, so the figure on screen and the figure
   that gets saved cannot disagree.
-- **`render.py` owns the loaders** (`rows`, `num`, `when`, `ago`, `targets`,
-  `best_lab`, `verdict`), and every other panel imports them, so two tabs cannot
-  disagree about what the current alkalinity is.
+- **`render.py` owns the loaders** (`rows`, `best_lab`, and re-exported from
+  `values.py` and `bands.py`, `num`, `when`, `ago`, `targets`, `verdict`), and
+  every other panel imports them through `render`, so two tabs cannot disagree
+  about what the current alkalinity is.
 - **`commands.py` is the shared vocabulary** — the server and the agent both validate
   against it, so they cannot drift.
 

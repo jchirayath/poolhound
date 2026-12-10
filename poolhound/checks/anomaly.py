@@ -483,7 +483,7 @@ def _register():
          "a scene's light left on all night told nobody: one limit not applied"),
         (t_anything_still_running_past_the_set_hours_is_an_alert,
          lambda: __import__("poolhound.checks.structure", fromlist=["x"])._break_live_code(
-             "poolhound/server.py", "poolhound.server",
+             "poolhound/settings_write.py", "poolhound.settings_write",
              '            changed.add((".".join(k[:-1]), k[-1]) if len(k) >= 2 else k)',
              '            changed.add(k[-2:] if len(k) >= 2 else k)'),
          "Settings refused to save the hours: a nested table read as a stray key"),

@@ -360,9 +360,15 @@ anything. Same rule for volumes: `pool_shape.py` computes them and the browser
 sends outlines, so the figure on screen and the figure that gets saved cannot
 disagree.
 
-**`render.py` owns the loaders.** `rows`, `num`, `when`, `ago`, `targets`,
-`best_lab`, `verdict`. Other panels import them. Two tabs must not be able to
-disagree about what the current alkalinity is.
+**`render.py` owns the loaders.** `rows`, `best_lab` and `newest_in` read the
+files; the pure parsers `num`, `when` and `ago` live in `values.py` and
+`targets`/`verdict` in `bands.py`, and `render` re-exports all of them. Other
+panels import them through `render`. Two tabs must not be able to disagree
+about what the current alkalinity is. `render.py` and `server.py` were each
+split into smaller modules (README's layout lists them); each re-exports what
+it used to hold, so a test that swaps `render.NAME` still reaches a call made
+from `_build()` -- but one that swaps a name called from INSIDE a moved module
+must patch that module.
 
 **`commands.py` is the shared vocabulary.** the server and the agent both validate
 against it so they cannot drift. `Extra_Aux` is absent on purpose — it is the

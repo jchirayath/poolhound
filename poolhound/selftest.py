@@ -1632,7 +1632,9 @@ def t_latched_salt_is_not_a_measurement():
         # real writer, agent.py, is still scanned -- and is the thing this rule
         # exists for, because aqualink.py was the exception to append_row for
         # as long as nobody derived the list.
-        if m.ispkg or m.name == "selftest":
+        # export.py names samples.csv to offer it as a download and writes
+        # rows into that download, never into the file itself.
+        if m.ispkg or m.name in ("selftest", "export"):
             continue
         mod = importlib.import_module(f"poolhound.{m.name}")
         try:

@@ -138,18 +138,20 @@ SEAMS = [
     # and the gate reported zero copies. A seam that only recognises the fact
     # when it is spelled the owner's way cannot find the copy — which is the
     # entire job. Found by a reviewer, not by this.
-    ("the clock-skew tolerance", "render.py",
+    ("the clock-skew tolerance", "values.py",
      r"CLOCK_SKEW\s*=|timedelta\(\s*minutes\s*=\s*5\s*\)",
      {}),
 
-    # Parsing a stored timestamp. render.when() exists because this product
+    # Parsing a stored timestamp. values.when() (re-exported as render.when) exists because this product
     # writes local-with-offset and WaterGuru sends UTC 'Z', and a bare
     # fromisoformat handles one of those and returns an aware datetime that
     # cannot be compared with a naive now() — which is how POST /api/reading
     # answered 500 to the very format its own success response hands back.
-    ("parsing a stored timestamp", "render.py",
+    ("parsing a stored timestamp", "values.py",
      r"fromisoformat\(",
-     {"vault.py": "parses its own store, not pool data",
+     {"charts.py": "reads back the YYYY-MM-DD keys by_day() wrote",
+      "render.py": "reads back the YYYY-MM-DD keys by_day() wrote",
+      "vault.py": "parses its own store, not pool data",
       "agent.py": "parses the panel's payload on the Pi",
       "leslies.py": "parses the vendor's payload",
       "waterguru.py": "parses the vendor's payload",

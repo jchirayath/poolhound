@@ -811,7 +811,7 @@ def _register():
                                   "    key = (ident, None)\n"),
          "a cached file blind to corrections.csv"),
         (t_when_is_parsed_once_and_follows_the_zone,
-         lambda: _break_live_code("poolhound/render.py", "poolhound.render",
+         lambda: _break_live_code("poolhound/values.py", "poolhound.values",
                                   "    if time.tzname is not _WHEN_TZ:\n",
                                   "    if _WHEN_TZ is not None and False:\n"),
          "when()'s memo surviving a change of timezone"),

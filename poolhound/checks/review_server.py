@@ -854,7 +854,7 @@ def t_a_saved_pool_shape_keeps_only_what_a_shape_has():
     pool_shape.json is read back into the private page, so it holds what the
     tracer and the stock-design form send, typed, and nothing else.
     """
-    from .. import server as S, pool_shape, audit
+    from .. import server as S, pool_shape, audit, shape_api
     print("\n  review — a saved pool shape keeps only the fields a shape has")
     stored = []
     data = {"template": "rectangle", "length_ft": 30, "width_ft": 15,
@@ -864,7 +864,7 @@ def t_a_saved_pool_shape_keeps_only_what_a_shape_has():
                     "unit_feet": True, "note": "x" * 100000}}
     with _patched(pool_shape, save=lambda rec, cfg=None: stored.append(rec)), \
             _patched(audit, record=lambda *a, **k: None), \
-            _patched(S, edit_toml=lambda *a, **k: None):
+            _patched(shape_api, edit_toml=lambda *a, **k: None):
         got, err = S.save_pool_shape(data, {"_source": "/nonexistent", "pool": {}})
     check("the save succeeds", err, None)
     rec = stored[0] if stored else {}
@@ -1032,8 +1032,8 @@ def _register():
          "a negative Content-Length accepted again"),
         (t_a_photo_the_header_parser_cannot_read_is_not_a_crash,
          _ps("    if not wh or wh[0] is None or wh[1] is None:\n        return None\n"
-             "    if wh[0] * wh[1] <= MAX_PIXELS:\n",
-             "    if wh[0] * wh[1] <= MAX_PIXELS:\n"),
+             "    if wh[0] * wh[1] <= ceiling:\n",
+             "    if wh[0] * wh[1] <= ceiling:\n"),
          "(None, None) multiplied out of the header parser"),
         (t_the_pixel_ceiling_is_the_decoders_not_the_first_header,
          _ps("    if _PILImage is None:\n        return image_size(data), None\n",
@@ -1098,7 +1098,8 @@ def _register():
               "        if not _bucket_ok(_public_by, \"-\", PUBLIC_RATE, PUBLIC_WINDOW_S, now):\n"),
          "one public bucket for the whole internet"),
         (t_rate_limits_are_per_client_and_never_hold_an_off,
-         _srv('    return route == "/api/control" and isinstance(data, dict) and CMD.is_off(data)\n',
+         _srv('    return (route == "/api/control" and isinstance(data, dict)\n'
+              '            and (CMD.is_off(data) or data.get("action") == "scene_stop"))\n',
               "    return False\n"),
          "a heater OFF held back by the write budget"),
         (t_an_anonymous_agent_request_costs_no_credential_lookup,
@@ -1118,13 +1119,15 @@ def _register():
               '                         if isinstance(x, dict)), {})\n'),
          "the cassette read as the battery"),
         (t_a_saved_pool_shape_keeps_only_what_a_shape_has,
-         _srv("    data = clean_shape(data)\n    err = _validate_shape(data)\n"
+         _live("poolhound/shape_api.py", "poolhound.shape_api",
+               "    data = clean_shape(data)\n    err = _validate_shape(data)\n"
               "    if err:\n        return None, err\n    result, err = pool_shape.compute(data)\n",
               "    err = _validate_shape(data)\n"
               "    if err:\n        return None, err\n    result, err = pool_shape.compute(data)\n"),
          "a pool shape stored verbatim"),
         (t_an_export_cannot_carry_a_formula,
-         _srv("    return \"'\" + s if s.startswith(_FORMULA_LEAD) else s\n", "    return s\n"),
+         _live("poolhound/export.py", "poolhound.export",
+               "    return \"'\" + s if s.startswith(_FORMULA_LEAD) else s\n", "    return s\n"),
          "an exported cell a spreadsheet would run"),
         (t_health_tells_a_stranger_no_version,
          _srv('            body = {"ok": True, "api": 1,\n',
