@@ -371,16 +371,28 @@ def t_access():
     # And every write route the server actually dispatches is classified. A
     # route missing from NEEDS falls to the admin default, which is safe, but
     # "safe by omission" and "decided" are different states and only one of them
-    # survives the next person tidying the table. Read out of do_POST rather
-    # than kept as a second list that can drift.
+    # survives the next person tidying the table. Read out of what the server
+    # dispatches rather than kept as a second list that can drift.
+    #
+    # IT HAD BEEN READING NOTHING. This read `route == "..."` out of do_POST
+    # alone, and the write routes moved into _dispatch_write when do_POST was
+    # first split: from then on it found /api/photo (public, so excused) and
+    # the agent's routes (excluded), reported "(0 found)" and passed. The
+    # routes are a table now, and the table is what is read -- with any arm
+    # still written into do_POST or _dispatch_write themselves, and a floor,
+    # so an inventory that finds nothing fails rather than reporting it.
     import inspect
     import re as _re
-    from . import server as _srv
-    src = inspect.getsource(_srv.Handler.do_POST)
-    dispatched = {r for r in _re.findall(r'route == "(/api/[^"]+)"', src)
+    from . import server as _srv, routes_write
+    src = (inspect.getsource(_srv.Handler.do_POST)
+           + inspect.getsource(_srv.Handler._dispatch_write))
+    dispatched = ({r for r in _re.findall(r'route == "(/api/[^"]+)"', src)}
+                  | set(routes_write.WRITES) | set(routes_write.ANSWERS))
+    dispatched = {r for r in dispatched
                   if not r.startswith("/api/agent/")} - _srv.PUBLIC_POST
-    check(f"every write route server.py dispatches is classified "
-          f"({len(dispatched)} found)",
+    check(f"the write routes the server dispatches are visible here "
+          f"({len(dispatched)} found)", len(dispatched) >= 3, True)
+    check("every write route server.py dispatches is classified",
           sorted(dispatched - set(access.NEEDS)), [])
 
 
@@ -716,8 +728,13 @@ def t_not_a_person_sentinels():
     # distinction, which is why it was reaching for adjacency in the first
     # place.
     import ast
-    path = os.path.join(config.root(), "poolhound", "server.py")
-    tree = ast.parse(open(path, encoding="utf-8").read())
+    import glob
+    # The Handler, and every module its routes moved into: /api/health -- the
+    # route that issued the token to anybody -- lives in routes_read.py now.
+    pkg = os.path.join(config.root(), "poolhound")
+    paths = [os.path.join(pkg, "server.py")] + sorted(
+        glob.glob(os.path.join(pkg, "routes_*.py")))
+    trees = [ast.parse(open(p, encoding="utf-8").read()) for p in paths]
     ALLOWED = {"signed_in", "whoami"}
     offenders = []
 
@@ -743,9 +760,10 @@ def t_not_a_person_sentinels():
                                 f"{node.lineno}")
             self.generic_visit(node)
 
-    Walk().visit(tree)
+    for tree in trees:
+        Walk().visit(tree)
     check(f"no raw sentinel comparison outside signed_in()/whoami() "
-          f"({len(offenders)} found)", offenders, [])
+          f"({len(offenders)} found in {len(trees)} files)", offenders, [])
 
     # AND THE CHECK ITSELF IS CHECKED. A detector that silently matches nothing
     # is the failure being fixed here, so it is pointed at the outage's own code

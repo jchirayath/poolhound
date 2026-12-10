@@ -137,6 +137,11 @@ volume calculator off the air once.
 
 `do_GET`'s routes are inventoried too. They were not, and a read route added to
 `do_GET` and nothing else was live and unauthenticated with every gate green.
+The routes are declared in tables now (`routes_read.ROUTES`,
+`routes_write.WRITES` and `.ANSWERS`) and both inventories read the tables as
+well as the dispatchers' own source, each with a breaker that adds an unpriced
+route. The write inventory had been reading only `do_POST` and reporting
+"0 found" since `_dispatch_write` was split out of it; it has a floor now.
 
 Two public POSTs by design — `/api/pool-shape/compute` and `/api/photo` — both
 pure, both rate-limited per client (the right-most `X-Forwarded-For` entry,

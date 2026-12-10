@@ -150,7 +150,9 @@ SEAMS = [
     ("parsing a stored timestamp", "values.py",
      r"fromisoformat\(",
      {"charts.py": "reads back the YYYY-MM-DD keys by_day() wrote",
-      "render.py": "reads back the YYYY-MM-DD keys by_day() wrote",
+      "render.py": "reads back the YYYY-MM-DD keys weather.csv holds",
+      "home.py": "reads back the YYYY-MM-DD keys by_day() and "
+                 "weather_by_day() wrote",
       "vault.py": "parses its own store, not pool data",
       "agent.py": "parses the panel's payload on the Pi",
       "leslies.py": "parses the vendor's payload",

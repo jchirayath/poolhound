@@ -368,7 +368,17 @@ about what the current alkalinity is. `render.py` and `server.py` were each
 split into smaller modules (README's layout lists them); each re-exports what
 it used to hold, so a test that swaps `render.NAME` still reaches a call made
 from `_build()` -- but one that swaps a name called from INSIDE a moved module
-must patch that module.
+must patch that module. `home.py`, which builds the Home tab for `_build()`,
+calls every loader and chart as `R.NAME` (`render`) for exactly that reason; a
+name it imported directly would be a binding the swap never reaches. **The
+server's routes follow the same rule**: `server.Handler` keeps the guards and the order they run in, and what each
+route does lives in `routes_read.py`, `routes_write.py` and `routes_agent.py`,
+found through their route tables. Those modules reach every name `server.py`
+holds through `_server()` at call time — never a module-level import of it or
+of `QUEUE` — because tests swap `server.NAME` and one breaker re-imports
+`server.py` outright, after which a name bound at import is a different
+object from the one the test patched. A route added to a table is live behind
+every check in `do_GET`/`do_POST`, and both route inventories read the tables.
 
 **`commands.py` is the shared vocabulary.** the server and the agent both validate
 against it so they cannot drift. `Extra_Aux` is absent on purpose — it is the

@@ -311,10 +311,10 @@ def _break_the_version_reader():
 
 
 def _break_the_floor_detector():
-    """Put back the escape that kept render.py from parsing on 3.11."""
+    """Put back the escape that kept the day strip from parsing on 3.11."""
     from .structure import _break_source_file
     return _break_source_file(
-        "poolhound/render.py",
+        "poolhound/home.py",
         "f'water {d[\"temp\"]:.0f}°' if d[\"temp\"] is not None else \"\",",
         "f'water {d[\"temp\"]:.0f}\\u00b0' if d[\"temp\"] is not None else \"\",")
 
@@ -349,7 +349,7 @@ def _register():
         (t_the_pi_agent_needs_only_the_standard_library, _break_the_agents_imports,
          "a module-scope import of Pillow in the Pi agent's import graph"),
         (t_every_source_file_parses_on_the_oldest_python_it_claims, _break_the_floor_detector,
-         "render.py back to a backslash in an f-string's expression, which 3.11 refuses"),
+         "home.py back to a backslash in an f-string's expression, which 3.11 refuses"),
         (t_the_gates_run_on_what_the_image_ships, _break_the_version_reader,
          "a workstation Pillow that is not the image's"),
     ])

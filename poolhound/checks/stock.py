@@ -199,7 +199,7 @@ def t_low_stock_is_the_last_thing_on_home():
     as a water change -- and stock_actions() is appended after every other
     item, because Home is ordered by consequence and nothing is wrong with
     the water."""
-    from .. import render
+    from .. import home, render
     print("\n  stock — Home's least urgent item")
     stock = [_s(1, "stocktake", "acid", 0.25, "gal")]
     rows = S.summary(stock, [], _est("acid", "measured", 13.0), NOW, when, num,
@@ -209,9 +209,9 @@ def t_low_stock_is_the_last_thing_on_home():
     check("one action, keep an eye on, no dose",
           [(a["pri"], a["dose"]) for a in acts], [("watch", "")])
     import inspect
-    src = inspect.getsource(render._build)
+    src = inspect.getsource(home.next_actions)
     check("and it is added after actions() has ordered the rest",
-          src.index("ACTS = actions(") < src.index("ACTS += stock_actions("), True)
+          src.index("ACTS = R.actions(") < src.index("ACTS += R.stock_actions("), True)
 
 
 def t_stock_is_history_and_is_backed_up():

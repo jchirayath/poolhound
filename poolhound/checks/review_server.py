@@ -987,6 +987,14 @@ def _srv(needle, replacement):
     return _live("poolhound/server.py", "poolhound.server", needle, replacement)
 
 
+def _reads(needle, replacement):
+    return _live("poolhound/routes_read.py", "poolhound.routes_read", needle, replacement)
+
+
+def _writes(needle, replacement):
+    return _live("poolhound/routes_write.py", "poolhound.routes_write", needle, replacement)
+
+
 def _ps(needle, replacement):
     return _live("poolhound/pool_shape.py", "poolhound.pool_shape", needle, replacement)
 
@@ -1001,17 +1009,22 @@ def _register():
         (t_every_file_the_site_serves_has_a_named_type,
          _srv('".html": "text/html", ".webp": "image/webp",', '".html": "text/html",'),
          "every landing-page card served as application/octet-stream by Python 3.12"),
+        # The defect itself, not a symptom of it: the calculator moved from
+        # the table of routes that answer for themselves to the table whose
+        # routes fall through to the re-render.
         (t_a_public_calculator_press_renders_nothing,
-         _srv("            return self._json(400 if err else 200, {\"error\": err} if err else result)\n",
-              ""),
+         _writes('ANSWERS = {\n    "/api/pool-shape/compute": pool_shape_compute,\n',
+                 'WRITES["/api/pool-shape/compute"] = (\n'
+                 '    lambda h, data, cfg: _server().compute_pool_shape(data, cfg))\n'
+                 'ANSWERS = {\n'),
          "the public calculator re-rendering both pages on every press"),
         (t_bodies_are_bounded_before_they_are_read,
-         _srv("            if not _UPLOADS.acquire(blocking=False):\n",
-              "            if not (_UPLOADS.acquire(blocking=False) or True):\n"),
+         _srv("        if not _UPLOADS.acquire(blocking=False):\n",
+              "        if not (_UPLOADS.acquire(blocking=False) or True):\n"),
          "a photo body read with no upload place held"),
         (t_bodies_are_bounded_before_they_are_read,
-         _srv("            if not _UPLOADS.acquire(blocking=False):\n",
-              "            if not _PHOTO_SLOTS.acquire(blocking=False) or "
+         _srv("        if not _UPLOADS.acquire(blocking=False):\n",
+              "        if not _PHOTO_SLOTS.acquire(blocking=False) or "
               "not _UPLOADS.acquire(blocking=False):\n"),
          "a decode slot held while the body is still arriving"),
         (t_bodies_are_bounded_before_they_are_read,
@@ -1130,8 +1143,8 @@ def _register():
                "    return \"'\" + s if s.startswith(_FORMULA_LEAD) else s\n", "    return s\n"),
          "an exported cell a spreadsheet would run"),
         (t_health_tells_a_stranger_no_version,
-         _srv('            body = {"ok": True, "api": 1,\n',
-              '            body = {"ok": True, "api": 1, "version": ver,\n'),
+         _reads('    body = {"ok": True, "api": 1,\n',
+                '    body = {"ok": True, "api": 1, "version": ver,\n'),
          "the version handed to an anonymous caller"),
         (t_the_vhost_bounds_request_bodies,
          lambda: _break_source_file("deploy/poolhound.caddy",

@@ -1290,7 +1290,7 @@ STATE_DEVICE = dict(_CMD.COLUMN_DEVICE)
 # Which build is being rendered. data_table() needs it -- the reach control
 # calls a gated route, so offering it on the public page would be a button that
 # always 401s -- and threading a parameter through every call site is a lot of
-# churn for one boolean. Set once at the top of _build(), the same way reload()
+# churn for one boolean. Set once by _begin(), the first step of _build(), the way reload()
 # sets the config every helper reads.
 _PUBLIC = False
 
@@ -1630,7 +1630,31 @@ def _build(public=False, out_name=None):
     the private panels at all, and the proxy protects the path that serves the
     other one. A misconfigured rule then fails by showing too little rather than
     too much.
+
+    The steps, each its own function below:
+
+      _begin()                    the per-render state, and one config for all
+      _load()                     every CSV the page reads, through rows()
+      _shared()                   the figures more than one tab states
+      _fill_page()                every tab, into TEMPLATE; Home is home.fills()
+      _check_routes_are_governed  every gated route the script calls is dimmable
+      _cut_to_public()            public build only: excise, then assert
+      _finish()                   nav order, opening tab, wiring, the page checks
+      _write()                    atomically, then the landing page's cards
     """
+    _begin(public)
+    src = _load()
+    sh = _shared(src, public)
+    page = _fill_page(src, sh, public)
+    _check_routes_are_governed(page)
+    if public:
+        page = _cut_to_public(page)
+    page = _finish(page, public)
+    return _write(page, public, out_name)
+
+
+def _begin(public):
+    """Reset what one render must not inherit from the last, and reload config."""
     # Set before anything renders: data_table() reads it to decide whether to
     # offer a control that calls a route the public page may not call.
     global _PUBLIC
@@ -1669,22 +1693,38 @@ def _build(public=False, out_name=None):
         _panels.reload()
         _chem.reload()
 
-    samples  = rows("samples.csv")
-    # Corrections come from rows() itself now, so a dropped reading is gone from
-    # the tiles, the charts, the targets, the tables, Pool chemistry, Settings
-    # AND the notifier alike. Applying them per-caller guaranteed that one of
-    # them eventually forgot, and four of the five had.
-    readings = rows("readings.csv")
-    lab      = rows("lab.csv")          # WaterGuru — mailed-in sample
-    leslies  = rows("leslies.csv")      # Leslie's — bench photometer
-    manual   = rows("manual.csv")       # entered by hand: a kit, strips, another store
-    chems    = rows("chemicals.csv")
-    # Open-Meteo, per ended day. Optional: absent, every day row simply carries
-    # no weather text. Rendered only into Home, which is private.
-    from . import weather as _wx
-    weather_rows = rows(_wx.FILE)
-    WX = weather_by_day(weather_rows)
 
+def _load():
+    """Every CSV the page reads, once, as a namespace of row lists."""
+    from types import SimpleNamespace
+    from . import weather as _wx
+    return SimpleNamespace(
+        samples=rows("samples.csv"),
+        # Corrections come from rows() itself now, so a dropped reading is gone
+        # from the tiles, the charts, the targets, the tables, Pool chemistry,
+        # Settings AND the notifier alike. Applying them per-caller guaranteed
+        # that one of them eventually forgot, and four of the five had.
+        readings=rows("readings.csv"),
+        lab=rows("lab.csv"),            # WaterGuru — mailed-in sample
+        leslies=rows("leslies.csv"),    # Leslie's — bench photometer
+        manual=rows("manual.csv"),      # entered by hand: a kit, strips, another store
+        chems=rows("chemicals.csv"),
+        # Open-Meteo, per ended day. Optional: absent, every day row simply
+        # carries no weather text. Rendered only into Home, which is private.
+        weather_rows=rows(_wx.FILE),
+    )
+
+
+def _shared(src, public):
+    """The figures more than one part of the page states, worked out once.
+
+    Two tabs must not be able to disagree about what the current alkalinity
+    is, so the reconciled readings, the targets and the day rollup are
+    computed here and handed to every piece that states them.
+    """
+    from types import SimpleNamespace
+    samples, readings, lab, leslies, manual, chems = (
+        src.samples, src.readings, src.lab, src.leslies, src.manual, src.chems)
     # Newest MEASURED, not last appended. These were [-1], which is file order —
     # so any out-of-order append reordered reality, including the
     # `bin/wg-collect --from-file` workflow CLAUDE.md itself prescribes for
@@ -1712,640 +1752,45 @@ def _build(public=False, out_name=None):
                   key=lambda s: s[0].get("measured", ""))
     DISAGREE  = disagreements(pair[0][0], pair[1][0])
     TG        = targets(LAB, POOL.get("sanitiser"), photo.get("sanitizer", ""))
-    labcharts = "".join(
-        lab_chart(m, HIST[m], TG.get(m), "{:.2f}" if m in ("copper", "iron", "saturation_index") else "{:.0f}")
-        for m in ("ta", "ch", "cya", "salt", "phosphates", "copper", "iron",
-                  "saturation_index")
-        if HIST.get(m))
     # HOME IS NOT IN THE PUBLIC FILE, SO IT IS NOT COMPUTED FOR IT. The day
     # strip, the trend charts, the right-now strip, the power card and the
     # data tables all live in #tab-home, which the public build cuts whole --
     # and by_day() over the whole history was a third of a public render, spent
     # on a panel nobody would receive. The same `"" if public` guards the
-    # charts, the tables, the power card and the right-now strip below, and
-    # checks/review_perf holds that a public render calls none of them.
+    # charts, the tables, the power card and the right-now strip in home.py,
+    # and checks/review_perf holds that a public render calls none of them.
     days     = [] if public else by_day(samples, chems, readings)
-
-    fc_state, _ = verdict((DAILY.get("free_cl") or {}).get("value"), TG["free_cl"])
-    ph_state, _ = verdict((DAILY.get("ph") or {}).get("value"), TG["ph"])
-    overall, overall_word, overall_title = verdict_pill(latest)
-
-    # -- header ---------------------------------------------------------------
-    # "LAST READING" HAD ONE NUMBER AND TWO SOURCES BEHIND IT, AND IT NAMED
-    # NEITHER.
-    #
-    # This read the newest WaterGuru POD measurement and printed it, unqualified,
-    # at the top of every authenticated page. The pod is pulled once a day, so a
-    # perfectly healthy pool says "last reading 19 h ago" — while the Pi's agent
-    # had delivered a panel sample two minutes earlier.
-    #
-    # MEASURED: the live page said 19 hours against a newest sample of 07:58:23,
-    # rendered 07:58:26. The owner read it as the agent having stopped, which is
-    # the only sensible reading of an unqualified nineteen hours on a product
-    # whose own empty state promises a sample "every fifteen minutes".
-    #
-    # So the line names both, because there are two streams and one figure
-    # cannot answer for them: the panel every fifteen minutes, the chemistry
-    # once a day. Printing the fresher of the two would be worse than the bug —
-    # it would hide a dead agent behind a lab result.
-    #
-    # ago() rather than this function's own arithmetic. It had a second spelling
-    # of "how old is this" (`f"{hrs:.0f} h ago"`) sitting four lines from the
-    # loader that owns it, and the two disagreed in wording on every page:
-    # "19 h ago" in the masthead against "19 hours ago" in the tile below it.
-    panel_age = ago(newest(samples, "ts").get("ts")) if samples else ""
-    pod_age = ago(latest.get("measured")) if latest.get("measured") else ""
-    age = " · ".join(p for p in (f"panel {panel_age}" if panel_age else "",
-                                 f"pod {pod_age}" if pod_age else "") if p)
-
-    # -- tiles ----------------------------------------------------------------
-    cya = LAB.get("cya", {}).get("value")
-    cya_age = ago(LAB.get("cya", {}).get("measured", "")) if LAB.get("cya") else ""
-    pod_src = f"WaterGuru pod · {ago(latest.get('measured'))}" if latest else ""
-
-    # WaterGuru publishes its own acceptable range for free chlorine, and it is
-    # wider than the one derived here. Where the reading falls between the two,
-    # the page was saying "high" while the vendor had stopped alerting — which
-    # reads as the page being broken rather than as two defensible opinions. So
-    # the vendor's range is put on the tile whenever they disagree.
-    fc_note = f"target scales with CYA {cya:.0f}" if cya else "no CYA on file"
-    wg_t = rows("wg_targets.csv")
-    fc_now = (DAILY.get("free_cl") or {}).get("value")
-    if wg_t and fc_now is not None:
-        try:
-            import json as _json
-            raw = sorted(os.listdir(os.path.join(DATA, "raw")))
-            wgf = [f for f in raw if f.startswith("wg-")]
-            if wgf:
-                d = _json.load(open(os.path.join(DATA, "raw", wgf[-1])))
-                for m in d["waterBodies"][0]["measurements"]:
-                    if m.get("type") == "FREE_CL":
-                        fr = m["cfg"]["floatRanges"]
-                        lo, hi = fr["GREEN_MIN"], fr["GREEN_MAX"]
-                        if fc_now > TG["free_cl"][2] and fc_now <= hi:
-                            fc_note = (f"above the {TG['free_cl'][2]:.1f} this pool needs, "
-                                       f"still inside WaterGuru's {lo:g}–{hi:g}")
-                        break
-        except Exception:
-            pass
-    tiles = [
-        # No src= override: tile() derives the source and its age from the
-        # reconciled entry, so a reading that came from a test kit says so
-        # instead of being labelled as the pod's.
-        tile("Free chlorine", DAILY.get("free_cl"), " ppm", TG["free_cl"], fc_note,
-             help="free chlorine", measure="free_cl"),
-        tile("pH", DAILY.get("ph"), "", TG["ph"],
-             "acid lowers, cell and aeration raise", "{:.2f}"),
-        tile("Salt", LAB.get("salt"), " ppm", TG["salt"], "the cell's raw material", "{:.0f}",
-             measure="salt"),
-        tile("Alkalinity", LAB.get("ta"), " ppm", TG["ta"], "buffers pH swing", "{:.0f}",
-             help="alkalinity", measure="ta"),
-        tile("Cyanuric acid", LAB.get("cya"), " ppm", TG["cya"],
-             "UV shield for chlorine — it sets the chlorine target", "{:.0f}",
-             help="cya"),
-        tile("Calcium", LAB.get("ch"), " ppm", TG["ch"], "scale and plaster", "{:.0f}",
-             measure="ch"),
-    ]
-
     # Not even computed for the public build. Home is cut out of that page
     # whole, but "it is in a panel that gets removed" is the hidden-not-absent
     # argument this project refuses everywhere else: the computed index is a
     # fact about this household's water, so it never enters that assembly.
     SAT = None if public else current_saturation(samples)
-    if SAT is not None:
-        tiles.append(saturation_tile(SAT))
-
-    # -- charts ---------------------------------------------------------------
-    # EVERY SOURCE THAT REPORTS THIS MEASURE, not just the two that used to fit.
-    # The pod is the line; Leslie's and anything typed by hand are marks on the
-    # same axis, never joined to it. by-hand readings were accepted, validated,
-    # stored and audited, and drawn nowhere near these two.
-    def _trend(measure, band, fmt_, unit_, title_):
-        def build(since):
-            def take(rowset):
-                return [(r.get("measured"), num(r.get(measure))) for r in rowset
-                        if not since or (when(r.get("measured"))
-                                         and when(r.get("measured")) >= since)]
-            pod = take(readings)
-            ex = [(take(leslies), "Leslie's", "s-les"),
-                  (take(manual), "By hand", "s-man")]
-            if not any(v is not None for _, v in pod) and \
-               not any(v is not None for ser, _, _ in ex for _, v in ser):
-                return None          # nothing in this window; do not offer it
-            return line_chart(pod, band, fmt_, unit_, title=title_, extra=ex)
-        return ranged_chart(build)
-
-    fc_chart = "" if public else _trend("free_cl", TG["free_cl"], "{:.1f}", " ppm",
-                                       "Free chlorine over time")
-    ph_chart = "" if public else _trend("ph", TG["ph"], "{:.2f}", "", "pH over time")
-    # WATER TEMPERATURE HAS NO TARGET, so no band: line_chart() draws none
-    # rather than an invented comfort range. The pod's own reading, the one
-    # it takes with every chlorine and pH test.
-    temp_chart = "" if public else _trend("water_temp", None, "{:.0f}", "°F",
-                                         "Water temperature over time")
-
-    # -- weather --------------------------------------------------------------
     # Rain and air temperature from weather.csv, through the one loader the
     # fit reads, so a chart and a coefficient cannot disagree about a day.
-    # Two frames, never one: inches and degrees share nothing but the dates.
     WX = {} if public else weather_by_day()
+    return SimpleNamespace(latest=latest, LAB=LAB, DAILY=DAILY, HIST=HIST,
+                           pair=pair, DISAGREE=DISAGREE, TG=TG, days=days,
+                           SAT=SAT, WX=WX)
 
-    def _wx_days(since):
-        out = []
-        for k, day in WX.items():
-            try:
-                d = dt.date.fromisoformat(k)
-            except ValueError:
-                continue
-            if since is None or d >= since.date():
-                out.append((d, day))
-        return sorted(out, key=lambda p: p[0])
 
-    def _rain(since):
-        ds = _wx_days(since)
-        return rain_chart([(d, day.get("precip_in")) for d, day in ds]) if ds else None
+def _fill_page(src, sh, public):
+    """Every tab, filled into TEMPLATE, with Home's sub-navigation inserted.
 
-    def _air(since):
-        ds = [(dt.datetime.combine(d, dt.time(15)).isoformat(), day.get("air_max_f"))
-              for d, day in _wx_days(since) if day.get("air_max_f") is not None]
-        return (line_chart(ds, None, "{:.0f}", "°F", title="Air temperature, daily high",
-                           source="s-air") if ds else None)
-
-    rain_chart_html = "" if public or not WX else ranged_chart(_rain)
-    air_chart_html = "" if public or not WX else ranged_chart(_air)
-
-    # -- calcium and rain -----------------------------------------------------
-    # The owner's question, answered with a grade: see calcium.py for the model
-    # and for why only same-lab pairs count. chemicals.effects() is handed in so
-    # the dose arithmetic stays in the one module that owns it.
-    calcium_html = ""
-    if not public:
-        from . import calcium as _ca
-        from . import chemicals as CH
-
-        def _fx(chem, amount, unit, pct, gallons):
-            spec = CH.CHEMICALS.get(chem)
-            if spec is None:
-                return None
-            return CH.effects(chem, amount, unit,
-                              float(pct) if pct not in (None, "") else spec["default_pct"],
-                              gallons)
-        # Drains from the maintenance log, and the depth that makes inches a
-        # share of the water: the traced shape's average, the one figure the
-        # Volume tab already shows. No trace, no depth, and the page says so.
-        from . import equipment as _eqm, pool_shape as _ps
-        _drains = _eqm.drains(rows(_eqm.FILE), when)
-        _depth = None
-        try:
-            _shape = _ps.load()
-            if _shape and _shape.get("points"):
-                _v, _ = _ps.compute(_shape)
-                _depth = (_v or {}).get("average_depth_ft")
-        except Exception:                                # noqa: BLE001
-            _depth = None        # a shape that will not compute is no depth
-        if not _depth:
-            try:
-                _depth = float(POOL.get("average_depth_ft") or 0) or None
-            except (TypeError, ValueError):
-                _depth = None
-        CA_ROWS = _ca.intervals(HIST.get("ch", []), WX, chems, config.volume(CFG), _fx,
-                                when, drains=_drains, depth_ft=_depth)
-        CA_FIT = _ca.fit(CA_ROWS)
-        CA_HEAT = _ca.heat_link(CA_ROWS)
-        calcium_html = calcium_section(CA_ROWS, CA_FIT, CA_HEAT, bool(WX),
-                                       _ca.drain_note(CA_ROWS, _depth))
-
-    # -- day rows -------------------------------------------------------------
-    # Bounded at 30, and it SAYS SO. This is the same silent truncation
-    # data_table() exists to prevent — 92 days on file and 30 drawn, with
-    # nothing on the page admitting the other 62 were there. A reader cannot ask
-    # for what they cannot see is missing, and the rule was written for the
-    # tables and never applied to the strip beside them.
-    DAY_WINDOW = 30
-    shown_days, total_days = days[:DAY_WINDOW], len(days)
-
-    # WHICH DAYS THE DRILL-DOWN CAN ACTUALLY REACH.
-    #
-    # Every day row used to be a button labelled "Show the samples for 7
-    # September", and clicking it filtered the samples table to that date. But
-    # the samples table renders the newest MAX_RENDER rows, which at one sample
-    # per fifteen minutes is about four days — so twenty-five of the thirty days
-    # offered filtered the table to nothing and landed the reader on "Nothing
-    # matches that filter". A control advertised on thirty days worked on five.
-    #
-    # Raising the cap to cover the window would mean 2,880 sample rows in the
-    # page, which is the page-weight problem the cap exists for. So the promise
-    # is made to match the reach instead: the days the table holds are buttons,
-    # the rest are rows, and the strip says where the line falls. A row that
-    # cannot deliver is not a button.
-    #
-    # Same slice data_table() will render: reversed(samples) capped, which is
-    # the last MAX_RENDER rows of the file.
-    drillable = {(s.get("ts") or "")[:10] for s in list(reversed(samples))[:MAX_RENDER]}
-    drillable.discard("")
-
-    rowhtml = []
-    for d in shown_days:
-        date = dt.date.fromisoformat(d["date"])
-        r = d["reading"] or {}
-        chips = []
-        for key, lbl, f, band in (("free_cl", "FC", "{:.1f}", TG["free_cl"]),
-                                  ("ph", "pH", "{:.2f}", TG["ph"])):
-            v = num(r.get(key))
-            st, _ = verdict(v, band)
-            chips.append(f'<span class="chip c-{st}"><b>{lbl}</b>{f.format(v) if v is not None else "—"}</span>'
-                         if v is not None else f'<span class="chip c-none"><b>{lbl}</b>—</span>')
-        h = d["hours"]
-        can_drill = d["date"] in drillable
-        drill_attrs = (f' role="button" aria-label="Show the samples for {date:%-d %B}"'
-                       if can_drill else
-                       f' aria-label="{date:%-d %B} — its samples are older than '
-                       f'the rows in the table below"')
-        rowhtml.append(f'''<div class="drow{"" if can_drill else " drow-far"}" data-date="{d["date"]}"{drill_attrs}>
-      <div class="dwhen"><span class="dd">{date.strftime("%a")}</span><span class="dm">{date.strftime("%-d %b")}</span></div>
-      <div class="dstrip">{strip(d)}</div>
-      <div class="dmeta">
-        <span class="run" title="pump runtime"><i style="background:{C_PUMP}"></i>{h["pump"]:.1f}h</span>
-        <span class="run" title="spa runtime"><i style="background:{C_SPA}"></i>{h["spa"]:.1f}h</span>
-        <span class="run" title="sheer descent runtime"><i style="background:{C_SHEER}"></i>{h["sheer"]:.1f}h</span>
-        <!-- No colour swatch. The series palette is validated as a SET -- three
-             colours, checked for contrast on both surfaces and for separation
-             under three kinds of colour vision deficiency -- and adding a
-             fourth in passing would invalidate that check. Heater hours are
-             text, which is also the non-colour channel the other three lanes
-             are required to carry anyway. -->
-        <span class="run" title="pool heater runtime">heater {h["heat"]:.1f}h</span>
-        <!-- by_day() has computed a daily mean water temperature and a daily
-             mean salt reading for every day in the history since it was
-             written, and NOTHING displayed either. Meanwhile the Salt tile
-             showed a lab figure from a different instrument while the cell had
-             been measuring salt continuously the whole time. A computed value
-             with no reader is how the next person concludes the feature
-             exists. -->
-        <span class="swg">{" · ".join(x for x in (
-            f'cell {d["swg"]:.0f}%' if d["swg"] is not None else "",
-            f'water {d["temp"]:.0f}°' if d["temp"] is not None else "",
-            f'spa {d["spa_temp"]:.0f}°' if d["spa_temp"] is not None else "",
-            f'salt {d["salt"]:.0f}' if d["salt"] is not None else "") if x)}</span>
-        <!-- The day's weather, beside what the equipment did that day: the
-             causes the fit cannot see from inside the pool. Text only, and
-             absent rather than "—" on a day with none, so an install without
-             [weather] reads exactly as it did. -->
-        {(f'<span class="wx" title="weather that day, Open-Meteo">'
-          f'{html.escape(weather_line(WX.get(d["date"])))}</span>')
-         if weather_line(WX.get(d["date"])) else ""}
-      </div>
-      <div class="dchips">{"".join(chips)}</div>
-    </div>''')
-    if not rowhtml:
-        rowhtml = ['<p class="empty">No equipment samples yet — the sampler writes one every 15 minutes.</p>']
-    else:
-        say = []
-        if total_days > len(shown_days):
-            first = dt.date.fromisoformat(days[len(shown_days) - 1]["date"])
-            oldest = dt.date.fromisoformat(days[-1]["date"])
-            # "and in the tables below" was the second half of this sentence and
-            # it was not true: the samples table holds the newest few hundred
-            # rows, which is four days, not thirty. The CSV is where the rest is.
-            say.append(
-                f'Showing the most recent {len(shown_days)} of {total_days} days, '
-                f'back to {first:%-d %b}. {total_days - len(shown_days)} earlier '
-                f'days — to {oldest:%-d %b} — are on file, in samples.csv.')
-        n_drill = sum(1 for d in shown_days if d["date"] in drillable)
-        if n_drill and n_drill < len(shown_days):
-            edge = dt.date.fromisoformat(
-                min(d["date"] for d in shown_days if d["date"] in drillable))
-            say.append(
-                f'The {n_drill} day{"" if n_drill == 1 else "s"} back to '
-                f'{edge:%-d %b} can be opened in the samples table below — that '
-                f'is as far back as the {MAX_RENDER:,} rendered rows reach. '
-                f'Earlier rows are in the CSV rather than in this page, so those '
-                f'days are shown here but do not open.')
-        # CREDITED WHERE IT IS SHOWN. Open-Meteo's data is CC BY 4.0, which
-        # asks for attribution beside the use, and the reader is owed the two
-        # facts that qualify every figure: it is for a rounded location, not
-        # this garden, and "provisional" is a model's figure the archive has
-        # not yet replaced.
-        if any(d["date"] in WX for d in shown_days):
-            from . import weather as _wx
-            say.append(
-                f'Weather is Open-Meteo’s (CC BY 4.0) for the pool’s '
-                f'location rounded to {_wx.ROUND_DEG:g}°: sun is the '
-                f'day’s solar energy, air is the high and low. '
-                f'“Provisional” marks a forecast model’s figure '
-                f'that the archive has not yet replaced.')
-        if say:
-            rowhtml.append(f'<p class="dt-note">{" ".join(say)}</p>')
-
-    # -- what to do next ------------------------------------------------------
-    HEALTH = collector_health(samples, readings, leslies, weather_rows)
-    TRAJ = trajectory(readings, samples, "free_cl")
-    ACTS = actions(LAB, latest, TG, chems, HEALTH,
-                   config.volume(CFG),
-                   float(POOL.get("acid_pct", 31.45)), traj=TRAJ, DAILY=DAILY,
-                   public=public, sat=SAT)
-    # Equipment health: the filter, the cell, the heater. Private -- it is this
-    # household's equipment, and its one control writes. All of it lives in
-    # equipment.py; these lines only hand it what the loaders already read.
-    from . import equipment as _equipment, audit as _audit, fit as _cellfit
-    EQUIP = None if public else _equipment.assess(
-        samples, readings, chems, rows(_equipment.FILE), _audit.load(CFG),
-        dt.datetime.now(), when, num,
-        # fit.py's k_prod, window by window: the same estimator as "What
-        # moves this pool", so the cell's yield and that table's "chlorine
-        # the salt cell makes" cannot disagree about one coefficient.
-        fit=lambda r, s: _cellfit.cell_rate(
-            r, s, chems,
-            [(lab, "WaterGuru lab"), (leslies, "Leslie's"), (manual, "By hand")],
-            WX, config.volume(CFG)),
-        salt_low=(TG.get("salt") or (None,))[0], cfg=CFG, weather=WX)
-    ACTS += _equipment.actions(EQUIP)
-    # The WaterGuru cassette, forecast from its own count (cassette.py), and
-    # the vendor's dosing advice beside this page's (advice.py). Private: the
-    # household's device and the household's water. The pod's own "replace
-    # cassette" alert is folded INTO the forecast's item, so the page says one
-    # thing about the cassette rather than two; the public build keeps the
-    # alert-only item it always had.
-    from . import advice as _advice, cassette as _cassette
-    POD_FC = None if public else _cassette.forecast(
-        rows("pod.csv"), dt.datetime.now(), when, num)
-    if POD_FC:
-        _said = "; ".join(a["consumable"] for a in ACTS if a.get("consumable"))
-        ACTS = [a for a in ACTS if not a.get("consumable")] + \
-            _cassette.actions(POD_FC, _said)
-    if not public:
-        _now_t = {k: (DAILY.get(k) or LAB.get(k) or {}).get("measured")
-                  for k in set(_advice.MEASURE.values())}
-        ACTS += _advice.unmatched(_advice.attach(
-            ACTS, _advice.current(rows("wg_advice.csv"), _now_t, when)))
-    # Anomalies: what is wrong THIS hour -- a heater with no water through it,
-    # a spa too hot, a freezing night with the pump stopped. Private, like
-    # equipment health. watch.anomaly_inputs() is what bin/watch hands the
-    # same detector, so the alert and this list cannot disagree; long_runs is
-    # equipment's answer, handed through rather than computed twice.
-    from . import anomaly as _anomaly, watch as _watch
-    ANOM = None if public else _anomaly.detect(
-        samples, dt.datetime.now(), when, num, cfg=CFG,
-        long=(EQUIP or {}).get("long"),
-        **_watch.anomaly_inputs(CFG, samples))
-    _an_acts = _anomaly.actions(ANOM)
-    # An open serious anomaly goes FIRST: a heater firing with no water
-    # through it outranks any dose, and outranks a volume nobody has set.
-    ACTS = ([a for a in _an_acts if a["pri"] == "fix"] + ACTS
-            + [a for a in _an_acts if a["pri"] != "fix"])
-    # What keeping it balanced takes, by the week and the year. Private: it is
-    # this household's consumption, read off this household's record.
-    from . import upkeep as _upkeep
-    UPKEEP = None if public else _upkeep.estimate(
-        days, samples, chems, readings, config.volume(CFG), current_ta(),
-        float(POOL.get("acid_pct", 31.45)), (TG.get("cya") or (None,) * 3)[1],
-        dt.datetime.now(), when, num, prices=household_prices())
-    # What is on the shelf, and how long it lasts at that rate. Private for the
-    # reason the upkeep is: it is this household's cupboard.
-    STOCK = None if public else stock_now(UPKEEP)
-    ACTS += stock_actions(STOCK)
-    PRI = {"do": ("Do this", "act-do"), "fix": ("Fix", "act-fix"),
-           "watch": ("Keep an eye on", "act-watch")}
-    # The badge counts only what is actionable now. Counting "keep an eye on"
-    # items too would make the number permanent, and a badge that is always lit
-    # is a badge nobody reads.
-    n_now = len([a for a in ACTS if a["pri"] in ("do", "fix")])
-    badge = (f'<span class="badge" aria-label="{n_now} things to do">{n_now}</span>'
-             if n_now else "")
-    if ACTS:
-        # A RANKED LIST OF POURS IS A QUEUE, NOT A TO-DO LIST.
-        #
-        # The page states its own governing rule twice — one change at a time,
-        # give it a week — and then offered two "Do this" cards, each with a
-        # dose, with nothing between them saying which comes first or that the
-        # second should wait. A reader who is not the author does both on
-        # Saturday, and by this page's own argument neither can then be
-        # credited with whatever happens. The chemistry tab has the right answer
-        # ("Calcium first, then pH") and Home did not carry it.
-        #
-        # The ordering is already by consequence, so the first item that pours
-        # something IS the one to do; every later pour is labelled as next and
-        # says what it is waiting on. Items with no dose — a stale collector, a
-        # cassette to order, a volume nobody has set — are not water changes and
-        # are not queued behind one.
-        poured = 0
-        rows_ = []
-        for a in ACTS:
-            tag, cls = PRI[a["pri"]]
-            queued = ""
-            if a["dose"]:
-                poured += 1
-                if poured > 1:
-                    tag = "Then, once that has settled"
-                    queued = ('<p class="a-n">Wait for the change above to finish '
-                              'before adding this. Two adjustments in flight at once '
-                              'cannot be told apart afterwards, and the usual result '
-                              'is overshooting in the other direction.</p>')
-            rows_.append(
-                f'<li class="{cls}">'
-                f'<div class="a-h"><span class="a-tag">{html.escape(tag)}</span>'
-                f'<h3>{html.escape(a["title"])}</h3></div>'
-                f'<p class="a-d">{a["detail"]}</p>'
-                + (f'<p class="a-dose"><b>{html.escape(a["dose"])}</b></p>' if a["dose"] else "")
-                # The vendor's second opinion (advice.py), already escaped there.
-                + (f'<p class="a-n">{a["vendor"]}</p>' if a.get("vendor") else "")
-                + queued
-                + (f'<p class="a-n">{html.escape(a["note"])}</p>' if a["note"] else "")
-                # Where the number came from and how old it is. Prose that states
-                # a figure goes stale; a prescription that states one without
-                # saying when it was measured goes stale silently.
-                + (f'<p class="a-src">from {html.escape(a["src"])}</p>'
-                   if a.get("src") else "")
-                + action_link(a)
-                + '</li>')
-        acts_block = f'<ol class="actions">{"".join(rows_)}</ol>'
-    else:
-        acts_block = ('<div class="card"><p class="empty">Nothing needs doing. Every '
-                      'measure is inside its range and every source has reported '
-                      'recently.</p></div>')
-
-    # -- where the two instruments disagree -----------------------------------
-    # Ordered by relative gap, because the ordering IS the finding: it says which
-    # measures actually moved between the two samples and which held steady.
-    if DISAGREE:
-        cmp_rows = "".join(
-            f'<tr><td>{html.escape(MEASURE_NAMES.get(d["m"], d["m"]))}</td>'
-            f'<td class="n">{d["a"]:g}</td>'
-            f'<td class="n">{d["b"]:g}</td>'
-            f'<td class="n gap-{"wide" if d["material"] else "ok"}">'
-            f'{d["diff"]:+g}<span class="rel">{d["rel"]*100:.0f}%</span></td>'
-            f'<td>{"moved, or the labs read differently" if d["material"] else ("too small to read into" if d["rel"] > 0.2 else "steady")}</td>'
-            f'</tr>' for d in DISAGREE)
-        material = [d for d in DISAGREE if d["material"]]
-        gap_days = ""
-        d0, d1 = when(pair[0][0].get("measured")), when(pair[1][0].get("measured"))
-        if d0 and d1: gap_days = f"{abs((d1 - d0).days)} days"
-        if material:
-            names = ", ".join(MEASURE_NAMES.get(d["m"], d["m"]).lower() for d in material)
-            verdict_line = (f'Over the {gap_days} between them, <b>{html.escape(names)}</b> '
-                            f'moved by more than that. Whether the pool changed or the labs '
-                            f'differ is not decidable from this table — the chemical log is '
-                            f'what settles it, since one dose of acid takes this pool\'s '
-                            f'alkalinity down by about that much.')
-        else:
-            verdict_line = (f'Nothing moved materially in the {gap_days} between them, which '
-                            f'is the strongest evidence available that both labs are '
-                            f'measuring the same pool.')
-        cmp_html = f'''<div class="card">
-      <div class="scroll"><table>
-        <thead><tr><th>Measure</th>
-        <th>{html.escape(pair[0][1])}<br><span class="th2">{html.escape(pair[0][0].get("measured","")[:10])}</span></th>
-        <th>{html.escape(pair[1][1])}<br><span class="th2">{html.escape(pair[1][0].get("measured","")[:10])}</span></th>
-        <th>Change</th><th></th></tr></thead>
-        <tbody>{cmp_rows}</tbody></table></div>
-      <p class="sub" style="margin:14px 0 0">Neither column is averaged into the
-      other — a mean would erase the only thing this table is for. A gap counts as
-      real only when it is both proportionally large and big enough in absolute
-      terms to change what you would do; copper at 0.1 against 0.2 is half the
-      value and still the same conclusion. {verdict_line}</p>
-    </div>'''
-    else:
-        cmp_html = ('<p class="empty">Only one lab source so far — nothing to '
-                    'cross-check against yet.</p>')
-
-    # -- model readiness ------------------------------------------------------
-    # WHAT A PAIRED DAY IS, COUNTED ONCE.
-    #
-    # Three things were wrong in one sentence. It counted CSV ROWS, and both
-    # labs return their whole history on every pull — nine rows for six
-    # readings, a 50% overstatement, with collect_wg.py carrying a comment
-    # saying exactly this. It counted READINGS while promising PAIRED DAYS, and
-    # printed the day count beside them, so the binding constraint was on screen
-    # and not in the arithmetic. And the countdown ran on the reading count, so
-    # the page and the Pool chemistry tab stated two different numbers for the
-    # same quantity.
-    #
-    # A paired day is a day that has BOTH a chemistry reading and equipment
-    # runtime, which is what fitting a coefficient actually needs. Distinct
-    # measurement timestamps, the same dedup key the collectors use.
-    # [:16] is the key chemistry.what_the_data_supports() and trajectory()
-    # already dedup on, so all three agree on how many readings there are.
-    n_read = len({(r.get("measured") or "")[:16] for r in readings if r.get("measured")})
-    n_days = len(days)
-    paired = [d for d in days if d["reading"] and sum(d["hours"].values()) > 0]
-    n_pair = len(paired)
-    # THE COUNTDOWN IS GONE BECAUSE THE FIT EXISTS. This sentence used to end
-    # "needs about 30 paired days; N more to go. Until then this page is a
-    # record, not a model" -- a promise about a fit nothing performed. The fit
-    # now says for itself, per coefficient, how many days it used and what
-    # would settle the rest, so a second, rounder threshold here would be a
-    # second answer to the same question.
-    model = (f'<p class="sub" style="margin:0 0 12px"><b>{n_read}</b> chemistry '
-             f'reading{"s" if n_read != 1 else ""} against <b>{n_days}</b> '
-             f'day{"s" if n_days != 1 else ""} of equipment runtime, which pair up '
-             f'on <b>{n_pair}</b> day{"s" if n_pair != 1 else ""}.</p>')
-
-    # -- what moves this pool --------------------------------------------------
-    # THEORY.md's coefficient table, fitted. Private for the reason the
-    # saturation index is: every figure is this household's water. Not even
-    # computed for the public build -- "it is in a panel that gets cut" is the
-    # hidden-not-absent argument, and HOUSEHOLD_FIT_MARK on the leak list is
-    # what says so if that ever stops being true.
-    #
-    # A FIT THAT RAISES DOES NOT TAKE THE PAGE WITH IT. It reads every file the
-    # household has and runs a regression over them, and a render that dies
-    # takes Pool control with it. The failure is printed where the fit would
-    # have been, by name, so it is not quiet either.
-    FIT_HTML = ""
-    if not public:
-        from . import fit as _fit
-        try:
-            FIT = _fit.analyse(
-                samples, readings, manual, chems,
-                [(lab, "WaterGuru lab"), (leslies, "Leslie's"), (manual, "By hand")],
-                WX, config.volume(CFG), float(POOL.get("acid_pct", 31.45)))
-            FIT_HTML = _fit.block(FIT)
-        except Exception as e:                       # noqa: BLE001
-            print(f"  the coefficient fit failed: {type(e).__name__}: {e}",
-                  file=sys.stderr)
-            FIT_HTML = (f'<div class="card" data-fit="household"><p class="empty">'
-                        f'The fit could not run on this record '
-                        f'({html.escape(type(e).__name__)}). Everything else on '
-                        f'this page is unaffected.</p></div>')
-
-    # -- raw tables (the non-colour route to every number on this page) --------
-    # Only the authenticated build carries download links. The route is gated
-    # anyway, so a link in the public file would merely be a 401 the reader
-    # cannot act on — and the public build's rule is that private things are NOT
-    # IN THE FILE rather than hidden in it.
-    def src(name):
-        return None if public else name
-
-    tables = "" if public else (data_table("WaterGuru pod readings", readings,
-                    ["measured", "free_cl", "ph", "water_temp", "skimmer_flow", "status", "alerts"],
-                    source=src("readings.csv"))
-              + data_table("WaterGuru lab (mailed-in sample)", lab,
-                      ["measured", "ta", "ch", "cya", "salt", "phosphates",
-                       "copper", "iron", "saturation_index"], source=src("lab.csv"))
-              + data_table("Leslie's in-store tests", leslies,
-                      ["measured", "score", "free_cl", "total_cl", "ph", "ta", "ch",
-                       "cya", "iron", "copper", "phosphates", "salt", "issues"],
-                      source=src("leslies.csv"))
-              # EVERY column the form accepts. Five of the eleven measures it
-              # stores -- total_cl, phosphates, copper, iron, saturation_index --
-              # were absent here, and the row-detail dialog reads its field names
-              # off this header, so it inherited the same blind spot. Somebody
-              # who typed a saturation index had no way to confirm it was kept
-              # short of the export. data_table already scrolls wide tables.
-              + data_table("Entered by hand", manual,
-                      ["measured", "source", "ph", "free_cl", "total_cl", "ta",
-                       "ch", "cya", "salt", "phosphates", "copper", "iron",
-                       "saturation_index", "note", "by"], source=src("manual.csv"),
-                      # WHERE THEY WERE RECORDED IS ONLY SAYABLE WHERE THAT
-                      # SCREEN EXISTS. This named the Settings tab
-                      # unconditionally, and this table is in BOTH builds — so
-                      # the public-prose assertion added a few commits ago
-                      # refused the render outright the moment manual.csv held
-                      # a single row. Recording one hand reading through the UI
-                      # broke bin/render, and with it cron's six-hourly render.
-                      # Latent only because this household has no manual.csv.
-                      #
-                      # The assertion was right and the prose was wrong, which
-                      # is the direction to prefer — but a build that fails on
-                      # ordinary data is still a defect, and this one was found
-                      # by two review lanes hitting it while doing other work
-                      # rather than by anything here.
-                      note=("Test-kit and strip results"
-                            + ("" if public else " recorded on the Settings tab")
-                            + ". Reconciled with the pod and both labs the same "
-                            "way they are with each other: most recent wins per "
-                            "measure, never averaged. That now includes pH and "
-                            "free chlorine, which used to reach the page only "
-                            "from a WaterGuru pod."))
-              # The five equipment columns that had no historical view anywhere:
-              # not the day strip, not this table, and so not the row detail
-              # either. The notifier mails about every heater edge and there was
-              # nowhere in the product to look up when the heater ran.
-              + data_table("AqualinkD controller samples", samples,
-                      ["ts", "pump", "pump_rpm", "pump_watts", "swg_pct", "salt_ppm",
-                       "pool_temp", "air_temp", "spa", "sheer",
-                       "pool_light", "spa_light", "pool_heat", "spa_heat",
-                       "solar_valve", "freeze", "pool_set", "spa_set", "freeze_set"],
-                      source=src("samples.csv"),
-                      note="One row every fifteen minutes, so this is the table that "
-                           "grows. Filtering and sorting act on the rows in the page, "
-                           "which is the most recent window rather than the whole file "
-                           "\u2014 a date older than that is in the CSV, not here. "
-                           "Click any row to see it in full; click a day in "
-                           "\u201cWhat the pool did\u201d to jump to that day, if "
-                           "that day is one of the ones this window reaches."))
-
-    alerts = latest.get("alerts") or ""
-    alert_html = (f'<div class="alerts" style="margin:14px 0 0">'
-                  f'<b>WaterGuru, in its own words</b> {html.escape(alerts)}</div>'
-                  if alerts else "")
-
+    Each panel comes from the module that owns it (SITE.md, "Where each panel
+    lives"); Home's placeholders come from home.fills(). A private panel is
+    "" for the public build -- not computed and then cut, but never drawn.
+    """
     from . import chemistry, panels     # imported here: both read render's loaders
     from . import markup as _markup
     from . import collection as _collection
     from . import info as _info
     from . import policies as _policies
     from . import assistant as _assistant
+    from . import equipment as _equipment, anomaly as _anomaly
+    from . import home as _home
+
+    samples = src.samples
+    home, found = _home.fills(src, sh, public)
 
     # Shown to a reader whose role is `view`, on the three tabs that can act.
     # Rendered for everybody and revealed by the page script, because the page
@@ -2373,8 +1818,6 @@ def _build(public=False, out_name=None):
     page = fill(TEMPLATE,
         css=style.CSS, extra_css=(chemistry.EXTRA_CSS + _equipment.EXTRA_CSS
                                   + _anomaly.EXTRA_CSS),
-        anomalies=_anomaly.section(ANOM, CFG, has_samples=bool(samples)),
-        equipment=_equipment.section(EQUIP, name_svg),
         equipment_js=_equipment.JS,
         chemistry_panel=wrap(chemistry.panel(public=public), "chem"),
         # THE PRIVATE PANELS ARE NOT COMPUTED FOR THE PUBLIC BUILD. They were
@@ -2407,7 +1850,7 @@ def _build(public=False, out_name=None):
                    f'href="{html.escape(_signout_url(), quote=True)}">Sign out</a>'
                    if _signout_url() else
                    '<span class="signout dim">Sign out is not '
-                   'configured \u2014 set [site] proxy_host and host</span>')
+                   'configured — set [site] proxy_host and host</span>')
                 + '</span></span>'),
         icon_volume=icon("shapes", 15),
         # Both filled from [site]; with nothing configured the notice says
@@ -2419,37 +1862,6 @@ def _build(public=False, out_name=None):
         # is URL-encoded by the page, where the URL is assembled.
         signout_scope=_markup.script_json(_signout_domain()),
         signout_host=_markup.script_json(_site("host")),
-        # THE MASTHEAD SAID HOW THE POOL WAS DOING, ON THE PAGE THAT NO LONGER
-        # DOES. Moving Home behind the sign-in was a decision about whose
-        # readings these are -- and then the header above it went on telling
-        # every anonymous visitor "NEEDS ATTENTION" and "last reading 8 days
-        # ago", which is the headline of the dashboard that had just been taken
-        # away, printed in larger type. Half a privacy change is a privacy
-        # change that reads as one.
-        #
-        # Emitted as whole elements rather than as blanked-out contents, so the
-        # public masthead has no empty pill sitting in it waiting to be noticed.
-        # AND IT HAS TO READ AS A SENTENCE IN BOTH STATES. "last reading " was
-        # a fixed prefix with the age appended, so an install with nothing in
-        # it yet said "last reading no reading yet" — the empty case written as
-        # if it were the ordinary one with a hole in it. An install with no
-        # readings is the first thing a new deployment sees.
-        # NO "last reading " PREFIX ANY MORE. The age now names its own source
-        # — "panel 2 minutes ago · pod 19 hours ago" — so the prefix would read
-        # "last reading panel 2 minutes ago", and the prefix was the half of
-        # the sentence doing the misleading: one source, unqualified, standing
-        # for the whole product. The empty case still has to read as a
-        # sentence, which is why it is a whole alternative rather than this one
-        # with a hole in it: an install with nothing in it yet once said "last
-        # reading no reading yet".
-        freshness=("" if public else
-                   f'<span class="age">'
-                   f'{html.escape(age) if age else "no readings yet"}'
-                   f'</span>'),
-        verdict=("" if public else
-                 f'<span class="grade {html.escape(overall)}" '
-                 f'title="{html.escape(overall_title)}">'
-                 f'{html.escape(overall_word)}</span>'),
         # What this is, and then the three things it does. The same block in
         # both builds — the public page and the signed-in page are the same
         # product.
@@ -2471,7 +1883,7 @@ def _build(public=False, out_name=None):
         policies_panel=wrap(_policies.panel(public=public), "policies"),
         policy_links=_policies.footer_links(),
         chemicals_panel=("" if public else
-                         wrap(panels.chemicals_panel(UPKEEP, STOCK), "dose",
+                         wrap(panels.chemicals_panel(found.UPKEEP, found.STOCK), "dose",
                               role_note=True)),
         collection_panel=("" if public else
                           wrap(_collection.panel(public=public), "col")),
@@ -2499,27 +1911,6 @@ def _build(public=False, out_name=None):
         refill_units=panels.refill_units_json(),
         spa_templates=panels.spa_templates_json(),
         generated=dt.datetime.now().strftime("%a %-d %b %Y, %H:%M"),
-        alert_html=alert_html, tiles="".join(tiles),
-        setup="" if public else setup_card(setup_missing(
-            config.volume(CFG), bool(readings or lab or leslies or manual),
-            bool(WX) or _wx_configured(), bool(samples))),
-        fc_chart=fc_chart, ph_chart=ph_chart, temp_chart=temp_chart,
-        rain_chart=rain_chart_html, air_chart=air_chart_html,
-        calcium=calcium_html,
-        fc_state=fc_state, ph_state=ph_state,
-        rows="".join(rowhtml), model=model, fit=FIT_HTML, tables=tables,
-        power="" if public else power_block(
-            energy(days, samples, rated=config.pump_watts(CFG),
-                   cost=config.kwh_cost(CFG)),
-            config.pump_watts(CFG), config.kwh_cost(CFG),
-            traj=TRAJ,
-            # The midpoint of this pool's own band, which knows about the salt
-            # cell and the cyanuric acid, rather than a generic 3 ppm.
-            fc_target=(TG.get("free_cl") or [None, None, None])[1]),
-        nowstrip="" if public else now_strip(samples),
-        cmp_html=cmp_html, trend_range=range_bar(),
-        actions=acts_block, badge=badge,
-        labcharts=labcharts or '<p class="empty">No lab results yet.</p>',
         c_pump=C_PUMP, c_spa=C_SPA, c_sheer=C_SHEER,
         sheer_label=html.escape(_lanes()[2][2]),
         nsamples=len(samples), source=html.escape(CFG.get("_source", "")),
@@ -2539,28 +1930,40 @@ def _build(public=False, out_name=None):
         schedule_js=_schedule_ui.SCRIPT,
         programs_js=_programs_ui.script(),
         scenes_js=_scenes_ui.SCRIPT,
+        **home,
     )
-    # Home's sections live in the template itself, so its nav is inserted after
-    # the page is assembled rather than around a pre-built string.
+    return _insert_home_subnav(page)
+
+
+def _insert_home_subnav(page):
+    """Home's jump list, which cannot be wrapped around a pre-built string.
+
+    Home's sections live in the template itself, so its nav is inserted after
+    the page is assembled rather than around a pre-built string.
+    """
     m = re.search(r'<div class="panel" id="tab-home" role="tabpanel"[^>]*>(.*?)</div><!-- /home -->',
                   page, re.S)
     if m:
         body, nav = with_subnav(m.group(1), "home")
         page = page[:m.start(1)] + nav + body + page[m.end(1):]
+    return page
 
-    # EVERY GATED ROUTE THE SCRIPT CALLS HAS A CONTROL, OR SAYS IT HAS NONE.
-    #
-    # The page dims what this reader may not use, from access.ROLE_UI. A route
-    # that reaches the script without an entry there is a live button for
-    # somebody who will be refused when they press it -- which is how the
-    # Refresh control, the lab-correction form and the calculator's two Save
-    # buttons each stayed enabled for a `view` reader. Checked against the
-    # rendered page rather than against a list, so adding a fetch() is what
-    # trips it.
-    #
-    # Both builds, and the check runs on the full page BEFORE the excision: the
-    # public build has the private script cut out of it, so running this after
-    # would pass by having nothing left to check.
+
+def _check_routes_are_governed(page):
+    """EVERY GATED ROUTE THE SCRIPT CALLS HAS A CONTROL, OR SAYS IT HAS NONE.
+
+    The page dims what this reader may not use, from access.ROLE_UI. A route
+    that reaches the script without an entry there is a live button for
+    somebody who will be refused when they press it -- which is how the
+    Refresh control, the lab-correction form and the calculator's two Save
+    buttons each stayed enabled for a `view` reader. Checked against the
+    rendered page rather than against a list, so adding a fetch() is what
+    trips it.
+
+    Both builds, and the check runs on the full page BEFORE the excision: the
+    public build has the private script cut out of it, so running this after
+    would pass by having nothing left to check.
+    """
     _called = set(re.findall(r"fetch\(\s*'(/api/[a-z0-9/-]+)'", page))
     _ungoverned = sorted(r for r in _called
                          if r in _access.NEEDS and r not in _access.ROLE_UI)
@@ -2572,247 +1975,264 @@ def _build(public=False, out_name=None):
             f"an empty string, which says deliberately that there is nothing to "
             f"dim.")
 
-    if public:
-        # What the page weighed before anything was cut out of it, for the size
-        # floor below. Measured here rather than guessed, so the invariant is
-        # about THIS render rather than about a number somebody typed in 2026.
-        size_before = len(page)
-        # Remove the private panels and their tabs outright, then assert they are
-        # gone. An assertion rather than a comment because this is the line
-        # between "chemistry nerds can look" and "anybody can read my address and
-        # turn on my heater", and it should fail loudly rather than drift.
-        # Anything marked private is operator detail that happens to sit
-        # outside a panel — the config path in the footer, the refresh control
-        # that spends API calls. Stripped by class rather than by listing every
-        # one, so a future addition is covered by marking it rather than by
-        # remembering to update a regex here.
-        page = strip_elements(page, r'<span[^>]*\sclass="[^"]*\bpriv\b[^"]*"[^>]*>', "span")
-        page = strip_elements(page, r'<div[^>]*\sclass="[^"]*\bpriv\b[^"]*"[^>]*>', "div")
-        page = strip_elements(page, r'<div class="refresh-wrap">', "div")
-        # Script is stripped by the same principle as markup. A control handler
-        # that survives into the public page is dead code rather than a hole —
-        # it finds no buttons and returns — but it still reads as an oversight
-        # to anybody who views source, and the next one might not be inert.
-        page = re.sub(r"/\* priv:start \*/.*?/\* priv:end \*/", "", page, flags=re.S)
 
-        # EVERY TAB IS CLASSIFIED, OR THE BUILD STOPS.
-        #
-        # The excision below is a DENYLIST: it removes the three tabs named in
-        # PRIVATE_TABS and leaves everything else standing. So a tab added to
-        # the template is public by default, and is public SILENTLY -- it is in
-        # neither tuple, no check here mentions it, and the leak list only
-        # catches it if its markup happens to contain a route or an address.
-        # That is the wrong default for this project: the entire reason the
-        # builds are two files rather than one page with things hidden is that
-        # a mistake should "fail by showing too little". A denylist fails by
-        # showing too much.
-        #
-        # Deriving the private set from the tabs that are actually present
-        # instead -- everything not declared public -- would close it, but
-        # silently in the other direction: a new private tab would vanish from
-        # the public page with nobody told it had been classified. So the build
-        # refuses to guess. A tab goes in one tuple or the other, deliberately.
-        seen = declared_tabs(page)
-        unclassified = sorted(seen - set(PUBLIC_TABS) - set(PRIVATE_TABS))
-        if unclassified:
+def _cut_to_public(page):
+    """The public build: cut every private thing out, then prove it is gone."""
+    # What the page weighed before anything was cut out of it, for the size
+    # floor below. Measured here rather than guessed, so the invariant is
+    # about THIS render rather than about a number somebody typed in 2026.
+    size_before = len(page)
+    page = _excise_private(page)
+    _assert_public_is_clean(page, size_before)
+    return page
+
+
+def _excise_private(page):
+    """Remove the private panels, their tabs and every `priv` element."""
+    # Remove the private panels and their tabs outright, then assert they are
+    # gone. An assertion rather than a comment because this is the line
+    # between "chemistry nerds can look" and "anybody can read my address and
+    # turn on my heater", and it should fail loudly rather than drift.
+    # Anything marked private is operator detail that happens to sit
+    # outside a panel — the config path in the footer, the refresh control
+    # that spends API calls. Stripped by class rather than by listing every
+    # one, so a future addition is covered by marking it rather than by
+    # remembering to update a regex here.
+    page = strip_elements(page, r'<span[^>]*\sclass="[^"]*\bpriv\b[^"]*"[^>]*>', "span")
+    page = strip_elements(page, r'<div[^>]*\sclass="[^"]*\bpriv\b[^"]*"[^>]*>', "div")
+    page = strip_elements(page, r'<div class="refresh-wrap">', "div")
+    # Script is stripped by the same principle as markup. A control handler
+    # that survives into the public page is dead code rather than a hole —
+    # it finds no buttons and returns — but it still reads as an oversight
+    # to anybody who views source, and the next one might not be inert.
+    page = re.sub(r"/\* priv:start \*/.*?/\* priv:end \*/", "", page, flags=re.S)
+
+    # EVERY TAB IS CLASSIFIED, OR THE BUILD STOPS.
+    #
+    # The excision below is a DENYLIST: it removes the three tabs named in
+    # PRIVATE_TABS and leaves everything else standing. So a tab added to
+    # the template is public by default, and is public SILENTLY -- it is in
+    # neither tuple, no check here mentions it, and the leak list only
+    # catches it if its markup happens to contain a route or an address.
+    # That is the wrong default for this project: the entire reason the
+    # builds are two files rather than one page with things hidden is that
+    # a mistake should "fail by showing too little". A denylist fails by
+    # showing too much.
+    #
+    # Deriving the private set from the tabs that are actually present
+    # instead -- everything not declared public -- would close it, but
+    # silently in the other direction: a new private tab would vanish from
+    # the public page with nobody told it had been classified. So the build
+    # refuses to guess. A tab goes in one tuple or the other, deliberately.
+    seen = declared_tabs(page)
+    unclassified = sorted(seen - set(PUBLIC_TABS) - set(PRIVATE_TABS))
+    if unclassified:
+        raise ValueError(
+            f"tab(s) {unclassified} are in the page and in neither PUBLIC_TABS "
+            f"nor PRIVATE_TABS. The public build strips what PRIVATE_TABS "
+            f"names and keeps the rest, so an unclassified tab ships to "
+            f"anonymous visitors. Add it to one of the two tuples in "
+            f"render.py -- whichever is right -- rather than letting the "
+            f"default decide.")
+    # And the other direction: a tuple naming a tab the page does not have
+    # is a rule protecting nothing, which is how a renamed tab becomes an
+    # exposure. Checked against the authenticated page, where all of them
+    # are still present.
+    declared = set(PUBLIC_TABS) | set(PRIVATE_TABS)
+    if declared - seen:
+        raise ValueError(
+            f"PUBLIC_TABS/PRIVATE_TABS name tab(s) {sorted(declared - seen)} "
+            f"that are not in the page. If one was renamed, the tuple still "
+            f"guards the old spelling and the new one falls through to "
+            f"public.")
+
+    # EVERY PANEL IS CUT AT ITS OWN END MARKER, and nothing is cut any
+    # other way. There used to be a fallback here that ran to "the next
+    # panel or the end of <main>" for the four panels that carried no
+    # terminator -- and a lazy match with a lookahead is exactly the
+    # pattern that removes one element too many when the markup moves,
+    # which is the failure the size check downstream was invented to
+    # notice AFTER the fact. All nine panels now carry `<!-- /tab -->`,
+    # the delimited form is the only form, and a panel whose marker is
+    # missing stops the build instead of being swept up by its neighbour.
+    for tab in PRIVATE_TABS:
+        page, n = re.subn(
+            rf'<div class="panel" id="tab-{tab}".*?</div><!-- /{tab} -->\n?',
+            "", page, flags=re.S)
+        if n != 1:
             raise ValueError(
-                f"tab(s) {unclassified} are in the page and in neither PUBLIC_TABS "
-                f"nor PRIVATE_TABS. The public build strips what PRIVATE_TABS "
-                f"names and keeps the rest, so an unclassified tab ships to "
-                f"anonymous visitors. Add it to one of the two tuples in "
-                f"render.py -- whichever is right -- rather than letting the "
-                f"default decide.")
-        # And the other direction: a tuple naming a tab the page does not have
-        # is a rule protecting nothing, which is how a renamed tab becomes an
-        # exposure. Checked against the authenticated page, where all of them
-        # are still present.
-        declared = set(PUBLIC_TABS) | set(PRIVATE_TABS)
-        if declared - seen:
+                f"the {tab} panel was matched {n} time(s) by its end marker "
+                f"`<!-- /{tab} -->`. A private panel that cannot be cut "
+                f"exactly is a private panel that ships, or a cut that runs "
+                f"into the next one.")
+        page, n = re.subn(rf'<button role="tab" data-tab="{tab}".*?</button>\n?',
+                          "", page, flags=re.S)
+        if n != 1:
             raise ValueError(
-                f"PUBLIC_TABS/PRIVATE_TABS name tab(s) {sorted(declared - seen)} "
-                f"that are not in the page. If one was renamed, the tuple still "
-                f"guards the old spelling and the new one falls through to "
-                f"public.")
+                f"the {tab} nav button was matched {n} time(s); its panel is "
+                f"gone and the button that reaches it is not.")
+    return page
 
-        # EVERY PANEL IS CUT AT ITS OWN END MARKER, and nothing is cut any
-        # other way. There used to be a fallback here that ran to "the next
-        # panel or the end of <main>" for the four panels that carried no
-        # terminator -- and a lazy match with a lookahead is exactly the
-        # pattern that removes one element too many when the markup moves,
-        # which is the failure the size check downstream was invented to
-        # notice AFTER the fact. All nine panels now carry `<!-- /tab -->`,
-        # the delimited form is the only form, and a panel whose marker is
-        # missing stops the build instead of being swept up by its neighbour.
-        for tab in PRIVATE_TABS:
-            page, n = re.subn(
-                rf'<div class="panel" id="tab-{tab}".*?</div><!-- /{tab} -->\n?',
-                "", page, flags=re.S)
-            if n != 1:
-                raise ValueError(
-                    f"the {tab} panel was matched {n} time(s) by its end marker "
-                    f"`<!-- /{tab} -->`. A private panel that cannot be cut "
-                    f"exactly is a private panel that ships, or a cut that runs "
-                    f"into the next one.")
-            page, n = re.subn(rf'<button role="tab" data-tab="{tab}".*?</button>\n?',
-                              "", page, flags=re.S)
-            if n != 1:
-                raise ValueError(
-                    f"the {tab} nav button was matched {n} time(s); its panel is "
-                    f"gone and the button that reaches it is not.")
-        # The generic patterns live here; the household-specific ones come from
-        # config.toml, which is not in this repository.
-        #
-        # The street name used to be on this list, which meant the check that
-        # existed to keep the address out of the public page was itself
-        # publishing it to everybody who read the source. A guard that has to
-        # name the secret cannot live in the open — hence never_publish.
-        # Every endpoint that writes, reads a credential, or spends an API call.
-        # The markup for these panels was already stripped, but the SCRIPT that
-        # drives them was not, and the assertion did not name them — so nine
-        # write endpoints sat in the public page, inert but legible to anyone
-        # who viewed source. Listing them is what stops that recurring.
-        #
-        # DERIVED, NOT TYPED. This list was hand-written, and a hand-written
-        # list of "every private route" is wrong the moment somebody adds one:
-        # /api/export — admin-only, hands out the whole history — was never on
-        # it, so a fetch of it in the public script passed the build. The routes
-        # are already enumerated, once, in access.NEEDS, which is the file that
-        # decides who may call them; taking the list from there means a new
-        # route is covered by existing rather than by remembering. A route
-        # missing from NEEDS already requires admin, so it fails there instead.
-        #
-        # A route that is a PREFIX of a public one is matched quoted, so
-        # /api/pool-shape cannot match the /api/pool-shape/compute the
-        # calculator needs and which stays.
-        from . import server as _server
-        _private = set(_access.NEEDS) - set(_server.PUBLIC_POST) - {"/api/health"}
-        _routes = []
-        for r in sorted(_private):
-            if any(pub.startswith(r + "/") for pub in _server.PUBLIC_POST):
-                _routes.append("'" + re.escape(r) + "'")
-            else:
-                _routes.append(re.escape(r))
-        # The legacy credential FILE PATHS. One of these — ~/.waterguru — shipped
-        # in the public build inside a "what to do next" instruction, in the
-        # build whose premise is that no token path survives into it. The three
-        # are enumerated in vault.SERVICES; taken from there so a fourth service
-        # is covered by existing rather than by remembering.
-        from . import vault as _vault
-        _legacy = [re.escape(str(spec["legacy"]))
-                   for spec in _vault.SERVICES.values() if spec.get("legacy")]
-        # data-lsi="household" is chemistry.saturation_household()'s marker:
-        # this pool's computed saturation index, at this household's water and
-        # spa temperatures. Pool chemistry is public and that card sits inside
-        # it, so nothing about the tab excision removes it -- the card is not
-        # rendered for the public build at all, and this is what says so if
-        # that ever stops being true.
-        patterns = [r"192\.168\.\d+\.\d+", r"/Users/", r"smtp_credentials",
-                    r"agent\.token", r"ctl-circuits", r"ctl-hist",
-                    r"priv:start", HOUSEHOLD_LSI_MARK, HOUSEHOLD_FIT_MARK,
-                    UPDATE_NOTICE_MARK] + _legacy + _routes
-        patterns += [re.escape(str(s)) for s in
-                     (CFG.get("site", {}).get("never_publish") or [])]
-        # And the other direction. The excision above removes markup and script
-        # by pattern, and nothing checked that it stopped where it was meant to:
-        # the leak list catches a private thing SURVIVING, and nothing caught
-        # public machinery being DESTROYED. A regex that reached one element too
-        # far would have taken the calculator with it and still passed every
-        # check here, because "the page does not contain a control endpoint" is
-        # equally true of a page with nothing on it.
-        missing = [m for m in PUBLIC_MUST_SURVIVE if not re.search(m, page)]
-        if missing:
-            raise ValueError(f"the public build LOST {missing} — the excision took "
-                             f"machinery the public page needs; refusing to write it")
 
-        thin = [(pat, n, len(re.findall(pat, page)))
-                for pat, n in PUBLIC_MUST_SURVIVE_COUNTS
-                if len(re.findall(pat, page)) < n]
-        if thin:
+def _assert_public_is_clean(page, size_before):
+    """Refuse a public page that leaks the house or lost what it must keep."""
+    # The generic patterns live here; the household-specific ones come from
+    # config.toml, which is not in this repository.
+    #
+    # The street name used to be on this list, which meant the check that
+    # existed to keep the address out of the public page was itself
+    # publishing it to everybody who read the source. A guard that has to
+    # name the secret cannot live in the open — hence never_publish.
+    # Every endpoint that writes, reads a credential, or spends an API call.
+    # The markup for these panels was already stripped, but the SCRIPT that
+    # drives them was not, and the assertion did not name them — so nine
+    # write endpoints sat in the public page, inert but legible to anyone
+    # who viewed source. Listing them is what stops that recurring.
+    #
+    # DERIVED, NOT TYPED. This list was hand-written, and a hand-written
+    # list of "every private route" is wrong the moment somebody adds one:
+    # /api/export — admin-only, hands out the whole history — was never on
+    # it, so a fetch of it in the public script passed the build. The routes
+    # are already enumerated, once, in access.NEEDS, which is the file that
+    # decides who may call them; taking the list from there means a new
+    # route is covered by existing rather than by remembering. A route
+    # missing from NEEDS already requires admin, so it fails there instead.
+    #
+    # A route that is a PREFIX of a public one is matched quoted, so
+    # /api/pool-shape cannot match the /api/pool-shape/compute the
+    # calculator needs and which stays.
+    from . import server as _server
+    _private = set(_access.NEEDS) - set(_server.PUBLIC_POST) - {"/api/health"}
+    _routes = []
+    for r in sorted(_private):
+        if any(pub.startswith(r + "/") for pub in _server.PUBLIC_POST):
+            _routes.append("'" + re.escape(r) + "'")
+        else:
+            _routes.append(re.escape(r))
+    # The legacy credential FILE PATHS. One of these — ~/.waterguru — shipped
+    # in the public build inside a "what to do next" instruction, in the
+    # build whose premise is that no token path survives into it. The three
+    # are enumerated in vault.SERVICES; taken from there so a fourth service
+    # is covered by existing rather than by remembering.
+    from . import vault as _vault
+    _legacy = [re.escape(str(spec["legacy"]))
+               for spec in _vault.SERVICES.values() if spec.get("legacy")]
+    # data-lsi="household" is chemistry.saturation_household()'s marker:
+    # this pool's computed saturation index, at this household's water and
+    # spa temperatures. Pool chemistry is public and that card sits inside
+    # it, so nothing about the tab excision removes it -- the card is not
+    # rendered for the public build at all, and this is what says so if
+    # that ever stops being true.
+    patterns = [r"192\.168\.\d+\.\d+", r"/Users/", r"smtp_credentials",
+                r"agent\.token", r"ctl-circuits", r"ctl-hist",
+                r"priv:start", HOUSEHOLD_LSI_MARK, HOUSEHOLD_FIT_MARK,
+                UPDATE_NOTICE_MARK] + _legacy + _routes
+    patterns += [re.escape(str(s)) for s in
+                 (CFG.get("site", {}).get("never_publish") or [])]
+    # And the other direction. The excision above removes markup and script
+    # by pattern, and nothing checked that it stopped where it was meant to:
+    # the leak list catches a private thing SURVIVING, and nothing caught
+    # public machinery being DESTROYED. A regex that reached one element too
+    # far would have taken the calculator with it and still passed every
+    # check here, because "the page does not contain a control endpoint" is
+    # equally true of a page with nothing on it.
+    missing = [m for m in PUBLIC_MUST_SURVIVE if not re.search(m, page)]
+    if missing:
+        raise ValueError(f"the public build LOST {missing} — the excision took "
+                         f"machinery the public page needs; refusing to write it")
+
+    thin = [(pat, n, len(re.findall(pat, page)))
+            for pat, n in PUBLIC_MUST_SURVIVE_COUNTS
+            if len(re.findall(pat, page)) < n]
+    if thin:
+        raise ValueError(
+            "the public build has been HOLLOWED OUT: " +
+            "; ".join(f"{pat} appears {got} times, at least {n} expected"
+                      for pat, n, got in thin) +
+            ". The tabs are there and their contents are not, which every "
+            "other check here reads as success.")
+
+    if len(page) < PUBLIC_MIN_BYTES:
+        raise ValueError(
+            f"the public build is {len(page):,} bytes, cut from {size_before:,}, "
+            f"and the floor is {PUBLIC_MIN_BYTES:,}. The public page is an "
+            f"explanation, a chemistry reference, a calculator and a help "
+            f"document — none of which grows or shrinks with the pool — so a "
+            f"page this small is one the excision took a panel out of. "
+            f"Refusing to write it.")
+
+    # A link the public reader cannot follow. Help points at other tabs on
+    # purpose -- that was the missing half of "if you do not understand this
+    # tab, read Help" -- and _tablink() names a private tab in plain text
+    # instead of linking it. That was verified once by hand and then
+    # regressed the moment a sentence was added without the helper, which is
+    # what an invariant checked by a person rather than by the build always
+    # does. Dead tab links now fail the build.
+    dead = sorted(set(re.findall(
+        r'data-tab-link="(' + "|".join(PRIVATE_TABS) + r')"', page)))
+    if dead:
+        raise ValueError(
+            f"the public build links to private tab(s) {dead} — a reader "
+            f"following one lands nowhere. Use help._tablink(..., public), "
+            f"which names the tab in plain text instead.")
+
+    # AND PROSE THAT NAMES ONE. The assertion above catches a LINK; six
+    # instructions shipped as plain text — "Log it on the Chemicals tab",
+    # "Record one on Settings" — telling anonymous readers to use screens
+    # that are not in their file. One of them named a credential path.
+    # "<Tab> tab" is how an instruction reads, and it is specific enough not
+    # to catch the ordinary words: the chemistry prose says "chemicals" and
+    # "settings" constantly and means neither screen.
+    #
+    # Help is exempt: it points at private tabs ON PURPOSE and routes every
+    # one through _tablink(), which renders them as plain text with "(needs
+    # sign-in — not on this page)" beside them.
+    _help_panel = re.search(r'<div class="panel" id="tab-help".*?</div><!-- /help -->',
+                            page, re.S)
+    _outside_help = (page.replace(_help_panel.group(0), "")
+                     if _help_panel else page)
+    _named = sorted({m for lbl in ("Control", "Pool control", "Chemicals", "Settings")
+                     for m in re.findall(rf"\b{lbl} tab\b", _outside_help)})
+    if _named:
+        raise ValueError(
+            f"the public build tells its reader to use {_named} — screens "
+            f"that are not in this file. The diagnosis is public; the "
+            f"remedy is not. Gate the sentence on `public`, or route it "
+            f"through help._tablink().")
+
+    leaked = [pat for pat in patterns if re.search(pat, page)]
+    if leaked:
+        raise ValueError(f"the public build still contains {leaked} — refusing to "
+                         f"write a page that leaks the house")
+
+    # AND THE ALLOWLIST, because a substring search over the page is only as
+    # good as the substrings. `fetch('/api/con' + 'trol')` defeats every
+    # pattern above at once, and so does a template literal or a variable —
+    # the routes were checked by NAME, and a name is exactly the thing an
+    # author can spell differently. So the public page's calls are checked
+    # from the other side: every fetch() in it must name a literal string,
+    # and that string must be one of the three routes an anonymous visitor
+    # is allowed to reach. A computed target is refused whatever it computes
+    # to, which is the only way to be sure without running the script.
+    allowed = set(_server.PUBLIC_POST) | {"/api/health"}
+    for call in re.findall(r"fetch\(\s*([^,)]*)", page):
+        call = call.strip()
+        lit = re.fullmatch(r"'([^']*)'", call) or re.fullmatch(r'"([^"]*)"', call)
+        if not lit:
             raise ValueError(
-                "the public build has been HOLLOWED OUT: " +
-                "; ".join(f"{pat} appears {got} times, at least {n} expected"
-                          for pat, n, got in thin) +
-                ". The tabs are there and their contents are not, which every "
-                "other check here reads as success.")
-
-        if len(page) < PUBLIC_MIN_BYTES:
+                f"the public build calls fetch({call!r}) — a target that is not "
+                f"a plain string literal cannot be checked against the public "
+                f"routes, so it is refused. Wrap the handler in priv:start / "
+                f"priv:end, or call one of {sorted(allowed)} directly.")
+        if lit.group(1) not in allowed:
             raise ValueError(
-                f"the public build is {len(page):,} bytes, cut from {size_before:,}, "
-                f"and the floor is {PUBLIC_MIN_BYTES:,}. The public page is an "
-                f"explanation, a chemistry reference, a calculator and a help "
-                f"document — none of which grows or shrinks with the pool — so a "
-                f"page this small is one the excision took a panel out of. "
-                f"Refusing to write it.")
+                f"the public build calls {lit.group(1)}, which is not one of the "
+                f"routes an anonymous visitor may reach ({sorted(allowed)}). "
+                f"Wrap the handler in priv:start / priv:end.")
 
-        # A link the public reader cannot follow. Help points at other tabs on
-        # purpose -- that was the missing half of "if you do not understand this
-        # tab, read Help" -- and _tablink() names a private tab in plain text
-        # instead of linking it. That was verified once by hand and then
-        # regressed the moment a sentence was added without the helper, which is
-        # what an invariant checked by a person rather than by the build always
-        # does. Dead tab links now fail the build.
-        dead = sorted(set(re.findall(
-            r'data-tab-link="(' + "|".join(PRIVATE_TABS) + r')"', page)))
-        if dead:
-            raise ValueError(
-                f"the public build links to private tab(s) {dead} — a reader "
-                f"following one lands nowhere. Use help._tablink(..., public), "
-                f"which names the tab in plain text instead.")
 
-        # AND PROSE THAT NAMES ONE. The assertion above catches a LINK; six
-        # instructions shipped as plain text — "Log it on the Chemicals tab",
-        # "Record one on Settings" — telling anonymous readers to use screens
-        # that are not in their file. One of them named a credential path.
-        # "<Tab> tab" is how an instruction reads, and it is specific enough not
-        # to catch the ordinary words: the chemistry prose says "chemicals" and
-        # "settings" constantly and means neither screen.
-        #
-        # Help is exempt: it points at private tabs ON PURPOSE and routes every
-        # one through _tablink(), which renders them as plain text with "(needs
-        # sign-in — not on this page)" beside them.
-        _help_panel = re.search(r'<div class="panel" id="tab-help".*?</div><!-- /help -->',
-                                page, re.S)
-        _outside_help = (page.replace(_help_panel.group(0), "")
-                         if _help_panel else page)
-        _named = sorted({m for lbl in ("Control", "Pool control", "Chemicals", "Settings")
-                         for m in re.findall(rf"\b{lbl} tab\b", _outside_help)})
-        if _named:
-            raise ValueError(
-                f"the public build tells its reader to use {_named} — screens "
-                f"that are not in this file. The diagnosis is public; the "
-                f"remedy is not. Gate the sentence on `public`, or route it "
-                f"through help._tablink().")
-
-        leaked = [pat for pat in patterns if re.search(pat, page)]
-        if leaked:
-            raise ValueError(f"the public build still contains {leaked} — refusing to "
-                             f"write a page that leaks the house")
-
-        # AND THE ALLOWLIST, because a substring search over the page is only as
-        # good as the substrings. `fetch('/api/con' + 'trol')` defeats every
-        # pattern above at once, and so does a template literal or a variable —
-        # the routes were checked by NAME, and a name is exactly the thing an
-        # author can spell differently. So the public page's calls are checked
-        # from the other side: every fetch() in it must name a literal string,
-        # and that string must be one of the three routes an anonymous visitor
-        # is allowed to reach. A computed target is refused whatever it computes
-        # to, which is the only way to be sure without running the script.
-        allowed = set(_server.PUBLIC_POST) | {"/api/health"}
-        for call in re.findall(r"fetch\(\s*([^,)]*)", page):
-            call = call.strip()
-            lit = re.fullmatch(r"'([^']*)'", call) or re.fullmatch(r'"([^"]*)"', call)
-            if not lit:
-                raise ValueError(
-                    f"the public build calls fetch({call!r}) — a target that is not "
-                    f"a plain string literal cannot be checked against the public "
-                    f"routes, so it is refused. Wrap the handler in priv:start / "
-                    f"priv:end, or call one of {sorted(allowed)} directly.")
-            if lit.group(1) not in allowed:
-                raise ValueError(
-                    f"the public build calls {lit.group(1)}, which is not one of the "
-                    f"routes an anonymous visitor may reach ({sorted(allowed)}). "
-                    f"Wrap the handler in priv:start / priv:end.")
-
+def _finish(page, public):
+    """Nav order, opening tab, accessibility wiring, and the page-wide checks."""
     # THE NAV ORDER AND THE OPENING TAB, after the excision and before anything
     # measures the page. Both builds go through both calls: the authenticated
     # one is not "the template as written" any more than the public one is, and
@@ -2849,6 +2269,11 @@ def _build(public=False, out_name=None):
     if public:
         # Only the public build: the authenticated one always has a token.
         check_public_is_usable(page)
+    return page
+
+
+def _write(page, public, out_name):
+    """Write the page atomically, copy the cards, and return (path, size)."""
     out = os.path.join(SITE, out_name or ("index.html" if public else "admin.html"))
     # Atomically. The site directory is served straight off disk by
     # SimpleHTTPRequestHandler, one open() per request, and a render fires on

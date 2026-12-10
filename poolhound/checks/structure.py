@@ -2253,7 +2253,6 @@ UNPROVEN_TODAY = {
     "checks.a11y.t_section_icon_fallback_is_a_measured_number",
     "checks.a11y.t_status_messages_and_tabs_are_wired",
     "checks.a11y.t_the_attention_dot_is_not_colour_alone",
-    "checks.gates.t_every_get_route_is_classified",
     "checks.gates.t_role_ui_selectors_name_real_elements",
     "checks.gates.t_the_collector_roster_is_declared_by_cron",
     "checks.gates.t_the_public_routes_are_not_gated",
@@ -3114,7 +3113,7 @@ def _register_fit():
          "the fit left out of what the model is told"),
         (F.t_the_public_build_carries_no_household_fit,
          code("            FIT_HTML = _fit.block(FIT)", '            FIT_HTML = ""',
-              "poolhound/render.py", "poolhound.render"),
+              "poolhound/home.py", "poolhound.home"),
          "the fit missing from the build that should carry it"),
     ])
 
@@ -3487,9 +3486,9 @@ def _register_sync():
               ' or _parse((r or {}).get("started"))', ''),
          "every restart of the Pi shown as a dead scheduler for half an hour"),
         (K.t_an_edit_on_the_website_tells_the_pi_at_once,
-         live("poolhound/server.py", "poolhound.server",
-              "                QUEUE.nudge()          # the Pi holds the scenes too: sync now\n",
-              "                pass\n"),
+         live("poolhound/routes_write.py", "poolhound.routes_write",
+              "    _server().QUEUE.nudge()          # the Pi holds the scenes too: sync now\n",
+              "    pass\n"),
          "a scene changed on the website waiting for the Pi's next restart"),
         (K.t_a_nudge_reaches_the_agent_as_a_sync_not_a_command,
          live("poolhound/queue_.py", "poolhound.queue_",
@@ -3503,6 +3502,76 @@ def _register_sync():
 
 
 _register_sync()
+
+
+def _register_route_inventories():
+    """Breakers for the two route inventories: a route nobody priced.
+
+    The routes are declared in tables (routes_read.ROUTES, routes_write.WRITES
+    and .ANSWERS), so the defect each inventory exists for -- the measured
+    `/api/all-rows`, live and unauthenticated with every gate green -- is one
+    line added to a table and to nothing else. Each is also proved against an
+    arm written straight into the dispatcher, the way every route used to be
+    declared, and the write inventory against finding nothing at all, which is
+    what it did, silently, from the day _dispatch_write was split out of
+    do_POST until the day it was given a floor.
+    """
+    from . import gates as G
+    from .. import selftest as T
+
+    def unpriced(table_of, path):
+        def breaker():
+            table = table_of()
+            table[path] = next(iter(table.values()))
+            return lambda: table.pop(path, None)
+        return breaker
+
+    def emptied():
+        from .. import routes_write as W
+        real = (dict(W.WRITES), dict(W.ANSWERS))
+        W.WRITES.clear()
+        W.ANSWERS.clear()
+
+        def undo():
+            W.WRITES.update(real[0])
+            W.ANSWERS.update(real[1])
+        return undo
+
+    def reads():
+        from .. import routes_read
+        return routes_read.ROUTES
+
+    def writes():
+        from .. import routes_write
+        return routes_write.WRITES
+
+    PROVES.extend([
+        (G.t_every_get_route_is_classified,
+         unpriced(reads, "/api/all-rows"),
+         "a read route added to the route table and to nothing else"),
+        (G.t_every_get_route_is_classified,
+         lambda: _break_source_claim(
+             "server", "        answer = routes_read.ROUTES.get(",
+             '        if self.path == "/api/all-rows":\n'
+             '            return self._json(200, {})\n'
+             "        answer = routes_read.ROUTES.get("),
+         "a read route written straight into do_GET"),
+        (T.t_access,
+         unpriced(writes, "/api/wipe"),
+         "a write route added to the route table and to nothing else"),
+        (T.t_access,
+         lambda: _break_source_claim(
+             "server", "        answer = routes_write.ANSWERS.get(route)",
+             '        if route == "/api/wipe":\n'
+             '            return self._json(200, {})\n'
+             "        answer = routes_write.ANSWERS.get(route)"),
+         "a write route written straight into _dispatch_write"),
+        (T.t_access, emptied,
+         "a write-route inventory that finds nothing and passes"),
+    ])
+
+
+_register_route_inventories()
 
 
 def _register_agent_stream_auth():

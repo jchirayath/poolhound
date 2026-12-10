@@ -161,7 +161,7 @@ explanation and a handbook example pool, labelled as nobody's.
 2. Add the panel to the template (`poolhound/page/template.html`) as
    `<div class="panel" id="tab-<name>" role="tabpanel" hidden>@@<name>_panel@@</div><!-- /<name> -->`
    (the closing marker is where the public build cuts a private tab out), and
-   fill the placeholder in `render._build()`'s `fill()` call with
+   fill the placeholder in `render._fill_page()`'s `fill()` call with
    `wrap(<module>.panel(public=public), "<prefix>")`, which adds the panel's
    jump list from its headings.
 3. Add a `<button role="tab" data-tab="<name>">` to the nav, labelled with the
@@ -183,21 +183,26 @@ explanation and a handbook example pool, labelled as nobody's.
 bin/render
   └─ render.build(public=…)          one at a time; it rebinds module globals
       └─ _build()
-          reload()                   CFG / DATA / SITE / POOL, and panels' copies
-          loaders                    rows, num, when, ago, targets, best_lab, verdict
-          fill(TEMPLATE, **panels)   @@token@@ substitution; raises on an unfilled one
-          with_subnav()              per-panel jump list, derived from the headings
-          ── public build only ──
-          strip priv:start/end       the script that drives private panels
-          classify + excise          per-tab, at the end marker
-          leak list / fetch allowlist / dead links / prose check
+          _begin()                   reload(): CFG / DATA / SITE / POOL, and panels' copies
+          _load()                    every CSV, through rows()
+          _shared()                  best_lab, targets, by_day: what two tabs both state
+          _fill_page()               fill(TEMPLATE, …): each panel from its module,
+                                     Home's placeholders from home.fills();
+                                     raises on an unfilled @@token@@
+            with_subnav()            per-panel jump list, derived from the headings
+          _check_routes_are_governed every gated fetch() has a control to dim
+          ── public build only: _cut_to_public() ──
+          _excise_private()          priv elements and script; classify; cut per tab
+          _assert_public_is_clean()  leak list / fetch allowlist / dead links / prose
           ───────────────────────
-          order_tabs()               nav laid out from the tuple, divider inserted
-          set_default_tab()          one selected button, one visible panel
-          a11y_wiring()              tabs to panels, status regions
-          check_page(), check_svg_styles()
-          replace_atomically()       the served file is never half-written
-          copy_cards()               the landing page's screenshots
+          _finish()
+            order_tabs()             nav laid out from the tuple, divider inserted
+            set_default_tab()        one selected button, one visible panel
+            a11y_wiring()            tabs to panels, status regions
+            check_page(), check_svg_styles()
+          _write()
+            replace_atomically()     the served file is never half-written
+            copy_cards()             the landing page's screenshots
 ```
 
 **One render at a time, on one thread.** `_build()` rebinds this module's
@@ -271,7 +276,10 @@ page. Every embedded JSON block is validated always.
 ## Where each panel lives
 
 ```
-render.py       the page shell, the loaders, the charts, and the Home panel
+render.py       the page shell, the loaders, and the build's steps
+home.py         Home: the tiles, the trend and weather charts, the day strip,
+                what to do next, the lab cross-check, the fit, the tables,
+                and the masthead's freshness line and verdict
 equipment.py    Home's Equipment health section, its form and its script
 anomaly.py      Home's Anomalies section, just above it, and the open
                 serious ones that lead "What to do next"; no script

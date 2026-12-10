@@ -113,10 +113,11 @@ def t_rows_honours_the_parameters_it_reports():
     are no rows" to a question the route never understood.
     """
     import inspect
-    from .. import server
+    from .. import routes_read
     print("\n  /api/rows — the parameters it reports, it reads")
 
-    src = inspect.getsource(server.Handler.do_GET)
+    # The function the route table sends /api/rows to, not a name typed here.
+    src = inspect.getsource(routes_read.ROUTES["/api/rows"])
     check("limit is read from the query", 'q.get("limit")' in src, True)
     check("and clamped to the cap", "ROWS_MAX)" in src, True)
     check("a malformed date is refused rather than answered",

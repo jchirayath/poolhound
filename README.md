@@ -3158,9 +3158,12 @@ poolhound/
   chem.py               the command-line dose log
   pool_shape.py         THE volume arithmetic: outlines, slices, ledge, spa
   templates.py          stock pool shapes, as unit outlines
-  render.py             the loaders, the build of both pages, and the Home
-                        tab; the page itself is page/template.html, filled by
-                        fill(). Re-exports every name below that it used to hold
+  render.py             the loaders, and the build of both pages as a short
+                        sequence of steps (_build); the page itself is
+                        page/template.html, filled by fill(). Re-exports every
+                        name below that it used to hold
+  home.py               the Home tab: tiles, trends, the day strip, what to
+                        do next, the lab cross-check, the fit and the tables
   values.py             parsing one value: numbers, timestamps, how old
   bands.py              target bands, knowing the pool is on a salt cell, and
                         the verdict a reading earns against them
@@ -3215,9 +3218,15 @@ poolhound/
                         card, serves poolhound local's editors, syncs
   agent.py              runs on the Pi: pushes samples on a heartbeat AND
                         the moment the panel changes, executes commands
-  server.py             the write API and the two agent endpoints: routing,
-                        identity, the queue and the panel's state. Re-exports
-                        every name below that it used to hold
+  server.py             the API's guards and dispatch: Host, Origin, token,
+                        identity, roles, rate limits and body bounds, in the
+                        order do_GET/do_POST run them; the queue and the
+                        panel's state. Re-exports every name below that it
+                        used to hold
+  routes_read.py        what each GET under /api/ answers, in a route table
+  routes_write.py       what each admitted write does: the routes that re-render
+                        (WRITES) and the ones that answer for themselves (ANSWERS)
+  routes_agent.py       what each POST from the Pi's agent does with its body
   settings_write.py     what each setting accepts, and the line-at-a-time
                         TOML editor that keeps the rest of config.toml
   doses.py              the dose and stock logs: log, find, edit, delete

@@ -67,7 +67,6 @@ from . import locking
 from . import audit
 from . import aqualink
 from . import headers as HDR
-from . import switchlog
 from . import weather
 
 # These lived in this file until it was split for readability. Each is
@@ -92,6 +91,12 @@ from .export import (  # noqa: F401
     EXPORTABLE, FILE_NEEDS, ROWS_MAX, export_one, export_zip,
     rows_slice,
 )
+
+# What each route answers, by method. The Handler below keeps the guards and
+# the order they run in; these modules keep the routes, each in a function of
+# its own, found through a table. They reach this module's names at call time,
+# so swapping `server.NAME` in a test still reaches them.
+from . import routes_agent, routes_read, routes_write
 
 # The page retries a write once, with a fresh token, when a refusal says this;
 # checks/review_integration holds the page's pattern to the wording here.
@@ -1896,18 +1901,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return HDR.BASELINE_CSP
 
     def do_GET(self):
+        """Which read this is, and whether it may be answered at all.
+
+        The order is the boundary: the Host check first, then the agent's two
+        routes (each authenticated by a token of its own, never a person),
+        then the private build's sign-in gate and the signed-in redirect, and
+        only then a route. What each route answers is in routes_read.
+        """
         if not self.host_ok():
             return self._json(421, {"error": "unrecognised Host"})
         if self.path.split("?")[0] == "/api/agent/commands":
             return self.stream_commands()
         if self.path.split("?")[0] == "/api/agent/pod":
-            # Its own read-only token, never the agent's: see vault.POD_READ_SECRET.
-            if not self.pod_read_ok():
-                return self._json(401, {"error": "a valid pod read token is required"})
-            got = pod_status()
-            if got is None:
-                return self._json(404, {"error": "no WaterGuru pull has been saved yet"})
-            return self._json(200, got)
+            return self.agent_pod()
         # The authenticated page is never served without an identity, whatever
         # the proxy did with the path — including how it spelled it.
         #
@@ -1948,360 +1954,27 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             return
 
+        # The export is matched on the RESOLVED path, as a prefix; every other
+        # route on the path as sent. Both as they always were.
         route = self.decided_path()
-        if route == "/api/export" or route.startswith("/api/export/"):
-            # Somebody's whole pool history. Same gate as the authenticated
-            # page: a signed-in person only, and never an anonymous caller on a
-            # public host. The Caddy @private list carries these paths too, so
-            # this is the second of two locks rather than the only one.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            # AND the role. access.NEEDS says this route is admin, and it said so
-            # while nothing consulted it: the authorization check lives in
-            # do_POST and the export is a GET, so a `view` account could download
-            # every reading, every dose, every settings change and audit.csv
-            # itself — the record of who did what. A table that declares a
-            # permission nothing enforces is worse than no table, because the
-            # next person reads it and believes it.
-            ok, need, have = self.may("/api/export", config.load())
-            if not ok:
-                return self._json(403, {"error": f"this needs {need} access and "
-                                                 f"you have {have}",
-                                        "need": need, "have": have})
-            if route == "/api/export":
-                blob = export_zip(config.load())
-                stamp = dt.datetime.now().strftime("%Y%m%d")
-                return self._download(blob, f"poolhound-{stamp}.zip",
-                                      "application/zip")
-            name = route[len("/api/export/"):]
-            blob = export_one(name, config.load())
-            if blob is None:
-                return self._json(404, {"error": "no such export"})
-            return self._download(blob, name, "text/csv; charset=utf-8")
-
-        if self.path.split("?")[0] == "/api/health":
-            if not self.origin_ok():
-                return self._json(403, {"error": "cross-origin request refused"})
-            from . import __version__ as ver
-            who = self.whoami()
-            # The session token is what unlocks writing, so a public visitor
-            # does not get one. The page then renders read-only by itself
-            # rather than offering buttons that would be refused.
-            # signed_in IS SENT, so the page does not have to re-derive it.
-            # This was the SIXTH call site of the sentinel bug and the only one
-            # outside Python: the page tested `j.user !== 'local'`, which is
-            # true of "anonymous", so every anonymous visitor to the public site
-            # had their name rendered as the literal "anonymous" and was shown a
-            # SIGN-OUT control -- the exact thing the comment beside that line
-            # warns against, "a sign-out shown to somebody who is not signed in
-            # is a dead control that makes the page look broken".
-            #
-            # The fix for the other five was one predicate; shipping its ANSWER
-            # rather than its inputs is the same fix, applied across the wire.
-            # A seventh sentinel would now change nothing on the page.
-            # SAYS WHETHER THE TRUST BOUNDARY IS PROVEN, rather than leaving
-            # it to be inferred. False means identity is being accepted on
-            # docker network position alone -- see PROXY_SECRET. It is a
-            # boolean about configuration, never the secret itself.
-            # THE VERSION, THE START TIME AND proxy_auth ARE NOT FOR STRANGERS.
-            # They went to every anonymous caller: the exact build to match
-            # against an advisory, when the process last restarted, and whether
-            # identity is currently believed on network position alone -- which
-            # is a description of the weakness, handed to whoever asks. The
-            # public page reads none of them. Moved into the private half below.
-            body = {"ok": True, "api": 1,
-                    "user": who, "public": bool(PUBLIC_HOST),
-                    "signed_in": self.signed_in()}
-            # THE SAME SENTINEL BUG AS THE REDIRECT, in the one response that
-            # hands out the CSRF token. `who != "local"` meant "a person signed
-            # in", and the moment whoami() gained a second not-a-person answer
-            # every anonymous visitor to the public site was issued a session
-            # token AND the private half of this body -- role, whether an agent
-            # is connected, what is pending, and the panel's current equipment
-            # states, which is operational detail about somebody's home.
-            #
-            # signed_in() covers both sentinels. Writes were still refused at the
-            # proxy throughout, but the token is what makes the Origin/Host pair
-            # meaningful and it is not something to hand to anybody who asks.
-            if not PUBLIC_HOST or self.signed_in():
-                body["token"] = TOKEN
-                body.update({"version": ver, "started": STARTED,
-                             "proxy_auth": bool(PROXY_SECRET)})
-                # Answered by the process that actually holds the SSE
-                # connections, which is the only one that knows. Withheld from
-                # anonymous callers: whether the house is currently reachable is
-                # operational detail about somebody's home, not a public stat.
-                # So the page can dim what this reader cannot use. The refusal
-                # above is the boundary; this is courtesy, and the page is one
-                # file for everybody so it has to be asked for at runtime.
-                _cfg = config.load()
-                # The roles the identity provider presented, read the same
-                # way every gate reads them, and RECORDED here -- every open
-                # page polls this route -- so a schedule firing with nobody
-                # present is judged by what the directory last said
-                # (access.remembered). Only for a person: the console and
-                # anonymous hold no roles to remember.
-                _roles = self.roles()
-                if self.signed_in():
-                    access.remember(who, _roles, _cfg)
-                body["role"] = access.role(who, _cfg, _roles)
-                body["roles"] = [r for r in _roles
-                                 if r.strip().lower() in access.role_map(_cfg)]
-                body["access_policy"] = access.configured(_cfg)
-                body["agents"] = QUEUE.agents_connected
-                body["agent_revision"] = getattr(QUEUE, "agent_revision", None)
-                # Why the agent routes are closed, when they are closed for a
-                # reason other than nobody having configured a token. Read from
-                # the last attempt rather than by asking the credential store
-                # again: a failing Key Vault lookup is not cached, and this
-                # endpoint is polled every few seconds.
-                body["agent_token_error"] = _agent_token_error[0]
-                # WHETHER A ROTATION IS HALF DONE. The step people do not take
-                # is the last one — retiring the outgoing token — and until
-                # somebody takes it this install is accepting two credentials.
-                # Both halves are reported because they are different facts: a
-                # second slot exists at all, and the Pi is still presenting it.
-                # Never the token or its fingerprint; a deadline and a boolean.
-                _prev = vault.agent_token_previous()
-                body["agent_token_rotating"] = (
-                    _prev[1].isoformat() if _prev else None)
-                body["agent_on_previous_token"] = bool(_on_previous_token[0])
-                # What has been asked for but not yet seen in a reading...
-                body["pending"] = pending_devices()
-                # ...and what the panel currently says, so the page can correct
-                # itself without a full reload. Relying on location.reload() to
-                # deliver the confirmed state made the whole mechanism depend on
-                # a page load landing and being fresh — and a browser holding
-                # the pre-command render would show "waiting" indefinitely with
-                # nothing wrong on the server at all.
-                body["states"] = current_states()
-                # Whether the thread that fires schedules and auto-offs is
-                # alive, answered by the process that owns it. Nothing inside
-                # a process can report the process's absence -- bin/watch
-                # reads the file's alive_at for that -- but a thread that died
-                # inside a live server is exactly what this can see.
-                from . import schedule as _sched
-                body["scheduler"] = _sched.health()
-                # Whether the pages are current, and the last render that
-                # failed. Renders happen on a thread now, after the request
-                # that caused them has answered, so this is where a failure
-                # that nobody was waiting for is said.
-                from . import renderer as _renderer
-                body["render"] = _renderer.status()
-            return self._json(200, body)
-        if self.path.split("?")[0] == "/api/rows":
-            # Gated like the export it slices: this is the household's own
-            # history, and the whole point is that it reaches further back than
-            # the page does.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/rows", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            name = (q.get("file") or [""])[0]
-            # The file's own price, on top of the route's. Without this a view
-            # account reached audit.csv here that /api/export refuses them.
-            need_file = FILE_NEEDS.get(name, "admin")
-            if name in EXPORTABLE and not access.allows(have, need_file):
-                return self._json(403, {
-                    "error": f"{name} needs {need_file} access and you have {have}",
-                    "needs": need_file, "have": have})
-            # A PARAMETER THE RESPONSE REPORTS BACK IS ONE THE ROUTE ACCEPTS.
-            #
-            # `limit` was never read from the query and the response echoed
-            # "limit": 500 as though it were the caller's, so ?limit=1 returned
-            # 387 rows and said 500. And an unparseable date answered
-            # {"matched": 0} — an authoritative "there are no rows" for a
-            # question the route never understood, which is worse than an
-            # error because the caller believes it.
-            since = (q.get("since") or [""])[0][:32]
-            until = (q.get("until") or [""])[0][:32]
-            for label, v in (("since", since), ("until", until)):
-                if v and not re.fullmatch(r"\d{4}-\d{2}(-\d{2}([T ].*)?)?", v):
-                    return self._json(400, {
-                        "error": f"{label}={v!r} is not a date. Use YYYY-MM-DD, "
-                                 f"or a full timestamp."})
-            raw_limit = (q.get("limit") or [""])[0]
-            limit = ROWS_MAX
-            if raw_limit:
-                try:
-                    limit = int(raw_limit)
-                except ValueError:
-                    return self._json(400, {
-                        "error": f"limit={raw_limit!r} is not a whole number."})
-                if limit < 1:
-                    return self._json(400, {"error": "limit has to be at least 1."})
-                limit = min(limit, ROWS_MAX)
-            got = rows_slice(name, _cfg, since=since, until=until, limit=limit)
-            if got is None:
-                return self._json(404, {"error": f"no readable file named {name!r}",
-                                        "available": sorted(n for n in EXPORTABLE
-                                                            if n.endswith(".csv"))})
-            return self._json(200, got)
-        if self.path.split("?", 1)[0] == "/api/schedules":
-            # LIVE, so fetched: a render happens in a different process and
-            # its idea of "next due" is stale the moment it is written.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/schedules", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            from . import schedule as _sched
-            return self._json(200, _sched.listing(_cfg))
-        if self.path.split("?", 1)[0] == "/api/notify-pause":
-            # Whether email is paused, and until when. Fetched, because a
-            # pause ends on its own and the page was rendered before it did.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/notify-pause", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            return self._json(200, pause_status(_cfg))
-        if self.path.split("?", 1)[0] == "/api/scenes":
-            # The household's scenes, for the Control tab and the schedule
-            # form. Fetched, for the reason everything live is.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/scenes", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            from . import scenes as _SC, schedule as _S
-            # The panel's newest reading says which scenes are on. A small
-            # tail: only the last row is read, and this is the CIFS share.
-            return self._json(200, _SC.listing(_cfg, _S.recent_samples(tail=16 * 1024)))
-        if self.path.split("?", 1)[0] == "/api/panel-schedules":
-            # The panel's own programs and AqualinkD's cron schedules, as the
-            # Pi last pushed them. Fetched for the same reason as the route
-            # above; NOT /api/schedules, which is this server's own scheduler.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/panel-schedules", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            from . import programs as _prog
-            return self._json(200, _prog.listing(_cfg))
-        if self.path.split("?", 1)[0] == "/api/commands":
-            # The control tab's history was BAKED INTO THE RENDER. Cron renders
-            # every six hours through `docker compose exec`, which is a
-            # different process with an empty queue -- so twice a day the page
-            # erased the command history and asserted "Nothing issued yet this
-            # session. ... it starts empty after a restart", a restart that had
-            # not happened, while the serving process still held the commands.
-            # That is the defect README records as fixed for the offline banner
-            # and left unfixed for the table beside it.
-            #
-            # Two halves, because they answer different questions. `session` is
-            # this process's ring: what was issued and what the agent said back.
-            # `durable` is audit.csv on the share, which survives a restart --
-            # and which the page has been pointing readers at while giving them
-            # no way to read it. audit.load() had zero callers.
-            # The same door /api/export uses: behind a proxy, an identity the
-            # proxy vouched for. "local" reaching a PUBLIC_HOST process means no
-            # proxy header arrived, which is an anonymous caller, not the owner
-            # at the console.
-            if PUBLIC_HOST and not self.signed_in():
-                return self._json(401, {"error": "sign-in required"})
-            _cfg = config.load()
-            ok, need, have = self.may("/api/commands", _cfg)
-            if not ok:
-                return self._json(403, {
-                    "error": f"this needs {need} access and you have {have}",
-                    "needs": need, "have": have})
-            try:
-                # dict(r): audit.load() hands out shared, read-only rows, and
-                # this list is annotated below.
-                durable = [dict(r) for r in audit.load(_cfg, limit=200)
-                           if (r.get("action") or "").startswith("control")]
-                # The same sentence the session half renders, rebuilt from what
-                # the row kept, so the table reads identically before and after
-                # a restart. Without it the durable half showed the DEVICE in
-                # the command column and the value asked for in the result
-                # column, which is not what either column is for.
-                for r in durable:
-                    if r.get("action") == "control" and not r.get("what"):
-                        # CMD.from_detail, not a split here. This built the
-                        # value as a STRING, and describe() asks whether it is
-                        # truthy -- so "0" was true and every switch-OFF in
-                        # this half of the table rendered as ON, which is the
-                        # half that survives a restart.
-                        r["what"] = CMD.describe(
-                            CMD.from_detail(r.get("object", ""),
-                                            r.get("detail") or ""), _cfg)
-            except Exception:
-                durable = []
-            # AND WHAT WAS SWITCHED WITHOUT US, which is most of it. Derived
-            # from the samples rather than from any log, because the panel
-            # keeps none — see switchlog.py. Served here rather than rendered
-            # for the same reason the two halves above are: a render can happen
-            # in a different process from the one serving, and this table has
-            # already been erased twice a day once.
-            #
-            # The whole audit is passed, not `durable`: that list is filtered to
-            # 200 rows and sliced to 50 for display, and an attribution that
-            # depended on a display limit would credit a person's command to the
-            # panel as soon as the table got long enough.
-            try:
-                # Through the loader cache, like every other reader: this
-                # parsed the whole of samples.csv on every request.
-                from . import render as _render
-                _samples = _render.rows("samples.csv", data=config.data_dir(_cfg))
-                # SUMMARISED OVER THE WHOLE RECORD, PAGINATED AFTERWARDS.
-                # Built from the sliced list, the sentence read "120 change(s)
-                # in the record" when the record held 272 -- the limit reported
-                # as the total, which is the truncation that says nothing about
-                # itself.
-                _audit = audit.load(_cfg, limit=10 ** 6)
-                # THE FILTERS ARE APPLIED TO THE WHOLE OF IT, in one place, by
-                # a pure function the suite can give a record to. Filtering in
-                # the page would have searched whatever slice the page happened
-                # to hold and reported a count for the rest.
-                q = urllib.parse.parse_qs(
-                    urllib.parse.urlparse(self.path).query)
-                # The switching derived from the samples is remembered
-                # against the identities of the three files it comes from, so
-                # a request with nothing new behind it does not walk a year of
-                # samples again. The session half is this process's memory and
-                # is merged fresh every time.
-                from . import csvcache as _cc
-                _dd = config.data_dir(_cfg)
-                _key = (_cc.identity(os.path.join(_dd, "samples.csv")),
-                        _cc.identity(audit.path(_cfg)),
-                        _cc.identity(_cfg.get("_source") or ""))
-                act = switchlog.activity(
-                    _samples, _audit, QUEUE.history(200), _cfg, events_key=_key,
-                    device=(q.get("device") or [""])[0],
-                    how=(q.get("how") or [""])[0],
-                    days=(q.get("days") or [""])[0] or None,
-                    page=(q.get("page") or ["1"])[0],
-                )
-            except Exception:
-                act = {"rows": [], "matched": 0, "total": 0, "page": 1,
-                       "pages": 1, "per": switchlog.PER_PAGE, "note": "",
-                       "from": 0, "to": 0}
-            return self._json(200, {"session": QUEUE.history(20),
-                                    "held": len(QUEUE.history(10 ** 9)),
-                                    "durable": durable[:50],
-                                    "durable_total": len(durable),
-                                    "activity": act})
+        if route == routes_read.EXPORT or route.startswith(routes_read.EXPORT + "/"):
+            return routes_read.export(self, route)
+        answer = routes_read.ROUTES.get(self.path.split("?")[0])
+        if answer is not None:
+            return answer(self)
         if self.path.startswith("/api/"):
             return self._json(404, {"error": "no such endpoint"})
         return self._serve_static()
+
+    def agent_pod(self):
+        """GET /api/agent/pod: the newest WaterGuru pull, for the pod reader."""
+        # Its own read-only token, never the agent's: see vault.POD_READ_SECRET.
+        if not self.pod_read_ok():
+            return self._json(401, {"error": "a valid pod read token is required"})
+        got = pod_status()
+        if got is None:
+            return self._json(404, {"error": "no WaterGuru pull has been saved yet"})
+        return self._json(200, got)
 
     def stream_commands(self):
         """Hold the connection open and write commands as they are issued.
@@ -2377,6 +2050,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self._json(405, {"error": "not allowed"})
 
     def do_POST(self):
+        """Every check a write must pass, in the order they run, then its route.
+
+        The order is the boundary, which is why it is all here and not spread
+        across the routes: Host; the agent's routes, on its Bearer token;
+        Origin; the session token, or for the two public routes their own rate
+        limit; a signed-in identity behind a proxy; access.may(); and only
+        then the body -- bounded, deadlined, an object -- and the per-person
+        write budget. routes_write says what each route then does.
+        """
         route = self.path.split("?")[0]
         if not self.host_ok():
             return self._json(421, {"error": "unrecognised Host"})
@@ -2384,96 +2066,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # Agent routes authenticate with a bearer token instead of the session
         # token and origin pair, because a daemon has no page to load one from.
         if route.startswith("/api/agent/"):
-            ok, unavailable = self.agent_ok()
-            if not ok:
-                # 503, not 403, when this server could not find out what the
-                # token is. The agent retries a 503 and an operator reading the
-                # Pi's log is told to look at the server rather than at the
-                # token they just copied; a 403 said "your credential is wrong"
-                # about a credential that was never checked.
-                if unavailable:
-                    return self._json(503, {
-                        "error": "this server cannot check agent credentials right "
-                                 "now — its own credential store did not answer. "
-                                 "The reason is in the server log.",
-                        "retry": True})
-                return self._json(403, {"error": "agent authentication failed"})
-            n, bad = self.content_length(256_000)
-            if bad:
-                return self._json(bad[0], {"error": bad[1]})
-            try:
-                raw = self.read_body(n, 30)
-                if raw is None:
-                    raise ValueError("the body did not arrive")
-                body = json.loads(raw or b"{}")
-                # THE GUARD NAMED THE CASE IT COULD NOT CATCH. This wrapped
-                # json.loads alone, so a body that PARSES but is not an object —
-                # `[1,2]`, `"hello"`, `42` — sailed past it and raised
-                # AttributeError on the next `.get`, and the caller got no HTTP
-                # status at all. To the Pi's agent that is indistinguishable
-                # from the link dropping, and each one wrote a traceback into
-                # the server's log. The sibling check on the ordinary write path has
-                # had this isinstance test all along.
-                if not isinstance(body, dict):
-                    raise ValueError("not an object")
-            except Exception:
-                return self._json(400, {"error": "expected a JSON object"})
-            if route == "/api/agent/sample":
-                # ingest_sample marks the pages dirty on a stored sample only;
-                # renderer.py renders them. This used to render here as well,
-                # so every stored sample rendered admin.html twice.
-                r, e = ingest_sample(body, config.load())
-            elif route == "/api/agent/note":
-                r, e = record_panel_change(body, config.load())
-            elif route == "/api/agent/sync":
-                # Scenes and schedules, kept in step with the Pi, which runs
-                # them. Only when something changed (docs/LOCAL-AND-SYNC.md).
-                from . import sync as _sync
-                r, e = _sync.exchange(body, config.load())
-            elif route == "/api/agent/schedules":
-                # Both kinds of equipment schedule as the Pi read them. A
-                # snapshot, replaced whole each time, so it is a JSON file and
-                # not a CSV: nothing here is history.
-                from . import programs as _prog
-                r, e = _prog.ingest(body, config.load())
-            elif route == "/api/agent/ack":
-                # AN ACK NAMES A COMMAND, OR IT IS NOT AN ACK.
-                #
-                # Nothing was validated: an absent id became "", a JSON null
-                # became the literal string "None", and an id that was never
-                # issued was accepted — each one writing a PERMANENT
-                # control.ack row to audit.csv on the share, and each rendered
-                # in the Pool control log as a command whose name is blank or
-                # the word "None". The queue forgets on restart; audit.csv does
-                # not.
-                cmd_id = str(body.get("id") or "")[:64]
-                if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", cmd_id):
-                    return self._json(400, {"error": "an ack needs the id of the "
-                                                     "command it answers"})
-                outcome = {k: v for k, v in body.items() if k != "id"}
-                # An id this process never issued is not refused — the server may
-                # have restarted since, and the agent is right to report what it
-                # did — but it must not be written to the permanent record as a
-                # command, because nothing can ever pair it with one.
-                known = QUEUE.knows(cmd_id)
-                QUEUE.ack(cmd_id, outcome)
-                # THE OTHER HALF OF A CONTROL ROW. "control" is recorded when a
-                # command is issued and the answer was kept only in this
-                # process's ring, which a restart or a second process empties --
-                # so the durable trail said the spa heater had been ASKED for
-                # and never whether the panel did it. One row per command, not
-                # per sample: /api/agent/sample fires every fifteen minutes and
-                # auditing that would be 35,000 rows a year of "a reading
-                # arrived", which is what samples.csv already is.
-                if known:
-                    audit.record("control.ack", cmd_id,
-                                 ", ".join(f"{k}={v}" for k, v in sorted(outcome.items()))[:400]
-                                 or "no result reported",
-                                 by="agent", cfg=config.load(), id=cmd_id)
-                r, e = {"ok": True}, None
-            else:
-                return self._json(404, {"error": "no such endpoint"})
-            return self._json(400, {"error": e}) if e else self._json(200, r)
+            return self._post_agent(route)
         if not self.origin_ok():
             return self._json(403, {"error": "cross-origin request refused"})
 
@@ -2522,72 +2115,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # A photograph is megabytes; everything else is a form. One limit for
         # both would either reject photos or let a stray request allocate megabytes.
         if route == "/api/photo":
-            n, bad = self.content_length(PHOTO_MAX_BYTES)
-            if bad:
-                return self._json(bad[0], {"error": f"image larger than {PHOTO_MAX_BYTES >> 20} MB"
-                                           if bad[0] == 413 else bad[1]})
-            # THE READ AND THE DECODE ARE BOUNDED SEPARATELY. See _UPLOADS.
-            # First a place to read into -- a few at once, within a byte
-            # budget, at a minimum rate -- and only once the body is whole,
-            # the decode slot. A slow upload holds an upload,
-            # never the tracer.
-            if not _UPLOADS.acquire(blocking=False):
-                return self._json(503, {
-                    "error": "too many photos are uploading; try again in a moment",
-                    "retry": True})
-            if not reserve_upload(n):
-                _UPLOADS.release()
-                return self._json(503, {
-                    "error": "too many photos are uploading; try again in a moment",
-                    "retry": True})
-            try:
-                try:
-                    try:
-                        raw = self.read_body(n, PHOTO_READ_DEADLINE_S,
-                                             min_rate=UPLOAD_MIN_RATE)
-                    except OSError:
-                        raw = None
-                finally:
-                    _UPLOADS.release()
-                if raw is None:
-                    return self._json(400, {"error": "could not read the upload"})
-                # BOUNDED, because the rate limiter counts arrivals and not
-                # work in flight: thirty merely-large photos decoding at once
-                # is the same OOM the pixel ceiling closes for one. A queue of
-                # two and a 503 for the rest is backpressure, not a dead
-                # container.
-                if not _PHOTO_SLOTS.acquire(blocking=False):
-                    return self._json(503, {
-                        "error": "the photo tracer is busy; try again in a moment",
-                        "retry": True})
-                try:
-                    result, err = pool_shape.prepare_photo_bounded(raw)
-                except Exception:                         # noqa: BLE001
-                    # A public route: the reason goes to the log, not to a
-                    # stranger. See the generic 500 below.
-                    traceback.print_exc()
-                    result, err = None, ("that image could not be read. JPEG, "
-                                         "PNG or HEIC from a phone works best.")
-                finally:
-                    _PHOTO_SLOTS.release()
-            finally:
-                release_upload(n)
-            if err:
-                return self._json(400, {"error": err})
-            return self._json(200, result)
+            return self._post_photo()
 
-        n, bad = self.content_length(64_000)
-        if bad:
-            return self._json(bad[0], {"error": bad[1]})
-        try:
-            raw = self.read_body(n, 30)
-            if raw is None:
-                raise ValueError("the body did not arrive")
-            data = json.loads(raw or b"{}")
-            if not isinstance(data, dict):
-                raise ValueError
-        except Exception:
-            return self._json(400, {"error": "expected a JSON object"})
+        data, refused = self._json_body(64_000)
+        if data is None:
+            return refused
 
         # Per identity, and after the body is read so an OFF can be told
         # apart: see exempt_from_write_limit.
@@ -2621,6 +2153,119 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                                                  "that input", "retry": False})
             return self._write_failed(e)
 
+    def _json_body(self, limit):
+        """(the body as a dict, None), or (None, the refusal already sent).
+
+        Bounded before it is read (content_length refuses a negative or
+        oversized length) and while it is read (a 30s deadline), and it must
+        be a JSON OBJECT.
+        """
+        n, bad = self.content_length(limit)
+        if bad:
+            return None, self._json(bad[0], {"error": bad[1]})
+        try:
+            raw = self.read_body(n, 30)
+            if raw is None:
+                raise ValueError("the body did not arrive")
+            body = json.loads(raw or b"{}")
+            # THE GUARD NAMED THE CASE IT COULD NOT CATCH. On the agent's
+            # routes this wrapped json.loads alone, so a body that PARSES but
+            # is not an object — `[1,2]`, `"hello"`, `42` — sailed past it and
+            # raised AttributeError on the next `.get`, and the caller got no
+            # HTTP status at all. To the Pi's agent that is indistinguishable
+            # from the link dropping, and each one wrote a traceback into the
+            # server's log. The write path had this isinstance test all along;
+            # the two read their bodies here now, so neither can lose it.
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
+        except Exception:
+            return None, self._json(400, {"error": "expected a JSON object"})
+        return body, None
+
+    def _post_agent(self, route):
+        """POST /api/agent/*: the Pi's Bearer token, its body, then its route."""
+        ok, unavailable = self.agent_ok()
+        if not ok:
+            # 503, not 403, when this server could not find out what the
+            # token is. The agent retries a 503 and an operator reading the
+            # Pi's log is told to look at the server rather than at the
+            # token they just copied; a 403 said "your credential is wrong"
+            # about a credential that was never checked.
+            if unavailable:
+                return self._json(503, {
+                    "error": "this server cannot check agent credentials right "
+                             "now — its own credential store did not answer. "
+                             "The reason is in the server log.",
+                    "retry": True})
+            return self._json(403, {"error": "agent authentication failed"})
+        body, refused = self._json_body(256_000)
+        if body is None:
+            return refused
+        handle = routes_agent.ROUTES.get(route)
+        if handle is None:
+            return self._json(404, {"error": "no such endpoint"})
+        r, e = handle(self, body)
+        return self._json(400, {"error": e}) if e else self._json(200, r)
+
+    def _post_photo(self):
+        """POST /api/photo: the public tracer. Its own bounds, all of them.
+
+        Reached from do_POST after the Origin check and the public rate limit.
+        """
+        n, bad = self.content_length(PHOTO_MAX_BYTES)
+        if bad:
+            return self._json(bad[0], {"error": f"image larger than {PHOTO_MAX_BYTES >> 20} MB"
+                                       if bad[0] == 413 else bad[1]})
+        # THE READ AND THE DECODE ARE BOUNDED SEPARATELY. See _UPLOADS.
+        # First a place to read into -- a few at once, within a byte
+        # budget, at a minimum rate -- and only once the body is whole,
+        # the decode slot. A slow upload holds an upload,
+        # never the tracer.
+        if not _UPLOADS.acquire(blocking=False):
+            return self._json(503, {
+                "error": "too many photos are uploading; try again in a moment",
+                "retry": True})
+        if not reserve_upload(n):
+            _UPLOADS.release()
+            return self._json(503, {
+                "error": "too many photos are uploading; try again in a moment",
+                "retry": True})
+        try:
+            try:
+                try:
+                    raw = self.read_body(n, PHOTO_READ_DEADLINE_S,
+                                         min_rate=UPLOAD_MIN_RATE)
+                except OSError:
+                    raw = None
+            finally:
+                _UPLOADS.release()
+            if raw is None:
+                return self._json(400, {"error": "could not read the upload"})
+            # BOUNDED, because the rate limiter counts arrivals and not
+            # work in flight: thirty merely-large photos decoding at once
+            # is the same OOM the pixel ceiling closes for one. A queue of
+            # two and a 503 for the rest is backpressure, not a dead
+            # container.
+            if not _PHOTO_SLOTS.acquire(blocking=False):
+                return self._json(503, {
+                    "error": "the photo tracer is busy; try again in a moment",
+                    "retry": True})
+            try:
+                result, err = pool_shape.prepare_photo_bounded(raw)
+            except Exception:                         # noqa: BLE001
+                # A public route: the reason goes to the log, not to a
+                # stranger. See the generic 500 in do_POST.
+                traceback.print_exc()
+                result, err = None, ("that image could not be read. JPEG, "
+                                     "PNG or HEIC from a phone works best.")
+            finally:
+                _PHOTO_SLOTS.release()
+        finally:
+            release_upload(n)
+        if err:
+            return self._json(400, {"error": err})
+        return self._json(200, result)
+
     def _write_failed(self, e):
         """The answer to a gated write that raised. See do_POST."""
         if isinstance(e, locking.LockTimeout):
@@ -2647,117 +2292,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             "retry": False})
 
     def _dispatch_write(self, route, data, cfg):
-        if route == "/api/chemical":
-            result, err = log_chemical(data, cfg, self.whoami())
-        elif route == "/api/chemical/edit":
-            result, err = edit_chemical(data, cfg, self.whoami())
-        elif route == "/api/chemical/delete":
-            result, err = delete_chemical(data, cfg, self.whoami())
-        # Under /api/chemical/ on purpose: the vhost's private matcher already
-        # carries /api/chemical/*, so these are gated at the proxy by the line
-        # that gates the dose routes rather than by one somebody must remember.
-        elif route == "/api/chemical/stock":
-            result, err = log_stock(data, cfg, self.whoami())
-        elif route == "/api/chemical/stock/edit":
-            result, err = edit_stock(data, cfg, self.whoami())
-        elif route == "/api/chemical/stock/delete":
-            result, err = delete_stock(data, cfg, self.whoami())
-        elif route == "/api/pool-shape":
-            result, err = save_pool_shape(data, cfg, self.whoami())
-        elif route == "/api/pool-shape/compute":
-            # ANSWERED HERE, NOT RENDERED. This fell through to the re-render
-            # at the bottom, so every anonymous calculator press -- 30 a minute
-            # per client, from anyone -- rebuilt BOTH pages from every CSV. It
-            # changes nothing a page shows; it is a pure function.
-            result, err = compute_pool_shape(data, cfg)
-            return self._json(400 if err else 200, {"error": err} if err else result)
-        elif route == "/api/notify-test":
-            result, err = send_test_notification(data, cfg, self.whoami())
-        elif route == "/api/notify-pause":
-            result, err = pause_email(data, cfg, self.whoami())
-        elif route == "/api/refresh":
-            result, err = refresh_sources(data, cfg, self.whoami())
-        elif route == "/api/credential":
-            result, err = save_credential(data, cfg)
-            if not err:
-                audit.record("credential",
-                             _s(data.get("service"))[:40],
-                             "forgotten" if data.get("forget") else "set",
-                             by=self.whoami(), cfg=cfg)
-        elif route == "/api/credential/import":
-            result, err = import_credentials(data, cfg, self.whoami())
-        elif route == "/api/control":
-            # command() issues AND audits -- the one path a schedule takes too.
-            # Keys starting "_" are the server's own (a scene's off-after);
-            # a request does not get to set them.
-            data = {k: v for k, v in data.items() if not str(k).startswith("_")}
-            result, err = command(data, cfg, self.whoami())
-        elif route in ("/api/scene", "/api/scene/delete"):
-            from . import scenes as _SC
-            fn = _SC.save if route == "/api/scene" else _SC.delete
-            result, err = fn(data, self.whoami(), cfg)
-            if not err:
-                audit.record(route.replace("/api/", "").replace("/", "."),
-                             (result or {}).get("name") or (result or {}).get("id", ""),
-                             (_SC.describe(result, cfg)[:360] if route == "/api/scene"
-                              else "deleted"),
-                             by=self.whoami(), cfg=cfg, id=(result or {}).get("id", ""))
-                QUEUE.nudge()          # the Pi holds the scenes too: sync now
-                return self._json(200, result)
-        elif route in ("/api/schedule", "/api/schedule/delete"):
-            from . import schedule
-            fn = schedule.create if route == "/api/schedule" else schedule.cancel
-            result, err = fn(data, self.whoami(), cfg)
-            if not err:
-                # Who arranged for the pool to be told something later, on
-                # the same durable record as who told it something now.
-                audit.record(route.replace("/api/", "").replace("/", "."),
-                             (result or {}).get("device") or (result or {}).get("id", ""),
-                             (f"{result.get('action')}={result.get('value')} "
-                              f"{schedule.describe_when(result)}"
-                              if route == "/api/schedule" else "cancelled"),
-                             by=self.whoami(), cfg=cfg, id=(result or {}).get("id", ""))
-                QUEUE.nudge()          # the Pi runs the schedules: sync now
-                # Nothing on the rendered page depends on a schedule, and a
-                # render is the slow part of a write: answered now.
-                return self._json(200, result)
-        elif route == "/api/reading":
-            result, err = save_reading(data, cfg, self.whoami())
-        elif route == "/api/ask":
-            # The provider call blocks for as long as the model takes, on a
-            # threaded server whose other handlers are short. That is acceptable
-            # here and nowhere else: this is one request, made by a person who
-            # pressed a button and is watching a spinner, and assistant.ask()
-            # carries its own timeout so the thread cannot be held for ever.
-            from . import assistant
-            answer, err = assistant.ask(_s(data.get("question")), cfg)
-            # Nothing on either page depends on a question, and the render is
-            # the slow part of a write: answered now.
-            if err:
-                return self._json(400, {"error": err})
-            return self._json(200, {"answer": answer,
-                                    "left": assistant.budget_left()})
-        elif route == "/api/lab-correction":
-            result, err = save_correction(data, cfg, self.whoami())
-        elif route == "/api/maintenance":
-            result, err = save_maintenance(data, cfg, self.whoami())
-        elif route == "/api/settings":
-            result, err = save_settings(data, cfg)
-            if not err:
-                # WITH THE VALUES. Every other audited action records what it
-                # did; settings recorded only which keys were touched, so the
-                # pool volume -- "the input every dose calculation multiplies
-                # through" -- could go from 12,800 to 5,000 and the permanent
-                # record said "volume_gallons". Six months later, when the doses
-                # stopped working, the audit could not say what it had been. The
-                # saved map holds no secrets by construction: a credential is
-                # not a SETTABLE key.
-                _saved = (result or {}).get("saved", {})
-                audit.record("settings", ",".join(sorted(_saved)),
-                             ", ".join(f"{k}={v}" for k, v in sorted(_saved.items())),
-                             by=self.whoami(), cfg=cfg)
-        else:
+        """Hand an admitted write to its route, and re-render if it wrote.
+
+        Called by do_POST only, after every check. routes_write says what each
+        route does; this says what happens after.
+        """
+        answer = routes_write.ANSWERS.get(route)
+        if answer is not None:
+            return answer(self, data, cfg)
+        write = routes_write.WRITES.get(route)
+        if write is None:
             return self._json(404, {"error": "no such endpoint"})
+        result, err = write(self, data, cfg)
 
         if err:
             return self._json(400, {"error": err})
@@ -2767,7 +2313,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # page shows -- a CSV, config.toml, or at least a row in audit.csv,
         # which the private build's audit panel renders. The ones that change
         # nothing on a page (the calculator, the assistant, scenes, schedules)
-        # answer above and never get this far.
+        # are routes_write.ANSWERS and never get this far.
         # BOTH builds: the public page is derived from the same CSVs, and
         # rendering only the authenticated one leaves anonymous visitors looking
         # at figures that silently stopped updating the day this deployment

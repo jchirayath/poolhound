@@ -252,16 +252,24 @@ _NOT_A_ROUTE = {
 
 
 def get_routes():
-    """Every /api path do_GET dispatches, read out of do_GET itself.
+    """Every /api path do_GET dispatches: its route table, and do_GET itself.
 
     Derived, because a second list is a list that drifts: the write half of
     this inventory was derived from do_POST and correct, and the read half did
     not exist at all.
+
+    BOTH HALVES, because do_GET can answer a path two ways: through
+    routes_read.ROUTES (and the export prefix), which is how every read route
+    is declared, and through an arm written into do_GET's own body, which is
+    how they all used to be and how the next one might be. Reading only the
+    table would miss the second; reading only the source would see nothing
+    but the agent's two routes, which is what this read the day the routes
+    moved into a table.
     """
     import inspect
-    from .. import server as _srv
+    from .. import server as _srv, routes_read
+    found = set(routes_read.ROUTES) | {routes_read.EXPORT}
     src = inspect.getsource(_srv.Handler.do_GET)
-    found = set()
     for raw in re.findall(r'"(/api/[A-Za-z0-9/_-]*)"', src):
         if raw in _NOT_A_ROUTE or raw.startswith("/api/agent/"):
             continue
@@ -1352,17 +1360,23 @@ def t_agent_ok_is_never_read_as_a_boolean():
     sentence about the bug is not mistaken for the bug.
     """
     print("\n  gates — agent_ok() is unpacked everywhere, never tested for truth")
-    import io, os, re, tokenize
+    import glob, io, os, re, tokenize
     from .. import config
-    path = os.path.join(config.root(), "poolhound", "server.py")
-    src = open(path, encoding="utf-8").read()
+    # The Handler and every module its routes live in: a route function takes
+    # the handler as `h`, and a call made there is a call all the same.
+    pkg = os.path.join(config.root(), "poolhound")
+    paths = [os.path.join(pkg, "server.py")] + sorted(
+        glob.glob(os.path.join(pkg, "routes_*.py")))
     code = []
-    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-        if tok.type not in (tokenize.COMMENT, tokenize.STRING):
-            code.append(tok.string)
+    for path in paths:
+        src = open(path, encoding="utf-8").read()
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type not in (tokenize.COMMENT, tokenize.STRING):
+                code.append(tok.string)
+        code.append("\n")
     text = " ".join(code)
     calls = len(re.findall(r"\bagent_ok \( \)", text))
-    unpacked = len(re.findall(r"\w+ , \w+ = self \. agent_ok \( \)", text))
+    unpacked = len(re.findall(r"\w+ , \w+ = (?:self|h) \. agent_ok \( \)", text))
     check("every call to agent_ok() unpacks its pair",
           (calls, unpacked), (calls, calls))
     check("and there is more than one, so the count above means something", calls >= 2, True)

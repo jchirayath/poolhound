@@ -492,12 +492,13 @@ def t_a_command_goes_one_way_whoever_sends_it():
     """The scheduler's default sender IS server.command, which /api/control uses."""
     print("\n  schedule — one command path")
     import inspect
-    from .. import server
+    from .. import server, routes_write
     check("the scheduler sends through server.command",
           "server.command(" in inspect.getsource(S._issue_default), True)
+    # Through the route table, so it is the function /api/control reaches.
     check("and /api/control does too",
-          "command(data, cfg, self.whoami())"
-          in inspect.getsource(server.Handler._dispatch_write), True)
+          "_server().command(data, cfg, h.whoami())"
+          in inspect.getsource(routes_write.WRITES["/api/control"]), True)
     r, err = server.command({"action": "set", "device": "Spa", "value": 1,
                              "off_after_h": 7}, {}, "someone@example.com")
     check("a bad off-after refuses the press before anything is issued",
