@@ -556,7 +556,7 @@ household's zone) only when neither names a real zone, so another install's
 pool counts its days in its own zone. On the Pi the zone goes in `POOLHOUND_TZ`
 and never `TZ`, because `agent.tz_mismatch` compares the system zone with it.
 `selftest.in_deploy_tz()` is how a case states the offset it is asserting about,
-and `checks_gates.t_the_deployment_pins_the_pools_timezone()` holds
+and `checks.gates.t_the_deployment_pins_the_pools_timezone()` holds
 `deploy/Dockerfile` and `compose.poolhound.yml` to `DEFAULT_TZ` in both
 directions —
 unset leaves the container on UTC, and set to something else is worse, because
@@ -776,7 +776,7 @@ compressed, passes that cap, and expands to ~675 MB of RGB in a container with
 `mem_limit 512m` — one request, one OOM kill, from anyone on the internet, and
 Pillow's own bomb check only WARNS below 179 Mpx. `pool_shape.MAX_PIXELS`
 refuses it from the file HEADER, before any decoder runs: `image_size()` is a
-stdlib PRE-FILTER, and Pillow's header (`decoded_size()`) is the authority,
+stdlib PRE-FILTER, and Pillow's header (`decoded_size_and_format()`) is the authority,
 because `image_size()` reports the first SOF and a decoy one passed a
 9000x8800 JPEG as 16x16. Pillow raises only above TWICE `MAX_IMAGE_PIXELS`, so
 it is set to `MAX_PIXELS // 2`. And because a rate limiter counts arrivals
@@ -972,7 +972,7 @@ inventoried at all, so a read route added to it and nothing else was live and
 unauthenticated with every gate green. Register the pair — what exists, what
 the list claims — and the check compares them in both directions.
 
-**Every detector proves it fires — `poolhound/checks_structure.py`.** This is
+**Every detector proves it fires — `poolhound/checks/structure.py`.** This is
 the one the others needed. At least nine checks here have passed while
 measuring nothing: `selftest` and `contrast` with no `__main__`, so `python -m`
 imported them, ran nothing and exited 0; a sentinel regex requiring `whoami()`
@@ -1073,11 +1073,11 @@ question, because the workstation IS the assumption.
 
 **`python -m poolhound.selftest` is not `bin/selftest`, and for a while it was
 not a gate either.** `-m` runs the file as `__main__`, which is a SECOND module
-object: every `checks_*.py` does `from .selftest import FAILURES, check` and so
+object: every `checks/*.py` does `from .selftest import FAILURES, check` and so
 appends to `poolhound.selftest.FAILURES`, while the `main()` running under `-m`
 read the empty `__main__.FAILURES` beside it. It printed nine FAIL lines, then
 "all checks pass", and exited 0. The Dockerfile's build gate is that exact
-command, so no failure in any `checks_*.py` module could fail an
+command, so no failure in any `checks/*.py` module could fail an
 image build — and `bin/selftest`, which imports normally, was unaffected, which
 is why every workstation run looked right. The `__main__` block now DELEGATES to
 the package module. This is the same defect as the one it was written to fix,

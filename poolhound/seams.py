@@ -56,8 +56,8 @@ SEAMS = [
 
     ("the series palette", "style.py",
      r"#2a78d6|#eb6834|#1baf7a",
-     {"contrast.py": "measures them", "checks_a11y.py": "asserts them",
-      "checks_gates.py": "asserts them"}),
+     {"contrast.py": "measures them", "checks/a11y.py": "asserts them",
+      "checks/gates.py": "asserts them"}),
 
     # THE SECURITY HEADERS. Written twice for as long as there were two things
     # sending them: server.py's end_headers() and the Caddy vhost, which is not
@@ -70,7 +70,7 @@ SEAMS = [
     ("the security headers", "headers.py",
      r"X-Content-Type-Options|X-Frame-Options|Referrer-Policy|"
      r"Permissions-Policy|Content-Security-Policy|Cross-Origin-Opener-Policy",
-     {"checks_gates.py": "holds the vhost's copy to it",
+     {"checks/gates.py": "holds the vhost's copy to it",
       "help.py": "draws what the deployment sends"}),
 
     # AND HOW LONG ANYTHING MAY BE KEPT. Every response used to say no-store,
@@ -86,7 +86,7 @@ SEAMS = [
     ("the not-a-person sentinels", "server.py",
      r"""["'](?:local|anonymous)["']""",
      {"access.py": "decides what each may do",
-      "checks_vault.py": "asserts the boundary",
+      "checks/vault.py": "asserts the boundary",
       "selftest.py": "asserts the predicate",
       "render.py": "shows who the proxy says you are"}),
 
@@ -169,7 +169,7 @@ SEAMS = [
     ("the panel's no-flow sentinel", "commands.py",
      r"-999\b",
      {"selftest.py": "asserts it is refused",
-      "checks_gates.py": "asserts it is refused"}),
+      "checks/gates.py": "asserts it is refused"}),
 
     # The mark was drawn twice — help.py's diagram table and the masthead —
     # with the paths retyped, which is how a logo comes to have two versions.
@@ -245,7 +245,7 @@ SEAMS = [
 # Files that may hold any fact, and why.
 #
 # seams.py IS the table of patterns, so it necessarily contains all of them.
-# The checks_*.py modules build fixtures — a test for "a future timestamp is
+# The checks/*.py modules build fixtures — a test for "a future timestamp is
 # refused" has to contain a future timestamp — and a test that could not name
 # the value it is about would be a test of nothing.
 #
@@ -255,7 +255,9 @@ NEVER_SCANNED = {"__init__.py", "seams.py"}
 
 
 def _exempt_file(name):
-    return name in NEVER_SCANNED or name.startswith("checks_")
+    # poolhound/checks/ is a directory, so _modules() never lists it; this
+    # names the exemption rather than leaving it to os.listdir.
+    return name in NEVER_SCANNED or name == "checks"
 
 
 def _modules(root):

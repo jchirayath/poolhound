@@ -537,7 +537,7 @@ still unrecorded.
 **The cell and spillover pH terms are collinear** unless SWG% is varied
 independently of pump hours. Left at a fixed dial, they can only be reported
 together as a combined per-pump-hour figure — see the aeration section. The
-fit does exactly that, and `checks_fit.py` holds it to it: a simulated pool
+fit does exactly that, and `checks/fit.py` holds it to it: a simulated pool
 with the dial fixed at 45% must come back with one spillover figure equal to
 `k_spill + 0.45·k_cell`, never two.
 

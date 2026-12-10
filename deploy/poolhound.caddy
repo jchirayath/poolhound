@@ -270,7 +270,7 @@
 	# Content-Security-Policy entirely -- so a Caddy-generated error page,
 	# which never reaches poolhound, was served with no policy at all.
 	#
-	# checks_gates.t_the_vhost_sends_the_same_headers_the_server_does
+	# checks.gates.t_the_vhost_sends_the_same_headers_the_server_does
 	# compares the two in both directions.
 	header {
 		# The one header the vhost owns alone. TLS terminates here; sent from

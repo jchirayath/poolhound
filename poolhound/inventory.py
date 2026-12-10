@@ -249,8 +249,13 @@ def _bin_entry_points():
 def _package_modules():
     from . import config
     d = os.path.join(config.root(), "poolhound")
-    return {f for f in os.listdir(d)
-            if f.endswith(".py") and f != "__init__.py"}
+    found = {f for f in os.listdir(d)
+             if f.endswith(".py") and f != "__init__.py"}
+    # The suite's cases live one folder down and README lists them as
+    # checks/NAME.py, so they are inventoried under that spelling.
+    found |= {"checks/" + f for f in os.listdir(os.path.join(d, "checks"))
+              if f.endswith(".py") and f != "__init__.py"}
+    return found
 
 
 # FILES THE RUNBOOK MUST DOCUMENT AND A CHECKOUT MUST NOT CONTAIN.

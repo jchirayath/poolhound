@@ -448,7 +448,7 @@ cp config/config.example.toml config/config.toml   # every gate needs a config
 
 The Pi is different: its agent runs on the OS's own `/usr/bin/python3`, which must
 be **Python 3.11+**, with no venv and no packages, so the agent loads from the standard
-library alone. `checks_parity.py` holds it to that, and `deploy/update-pi.sh`
+library alone. `checks/parity.py` holds it to that, and `deploy/update-pi.sh`
 refuses a Pi whose Python is below the floor. [SITE.md](SITE.md) explains how
 the site is built and how to add a tab; [CLAUDE.md](CLAUDE.md) is the
 contributor's orientation and the rules the gates enforce.
@@ -1683,7 +1683,7 @@ ran), or **not yet**, with what would settle it: "about 40 more days with the
 sheer descent running", "a few weeks at a different dial setting". With the
 dial left alone, the cell and the spillover are one figure, exactly as THEORY.md
 says they must be. Ask AI is sent the same table as a fixed section.
-`checks_fit.py` holds the fit to a simulated pool whose coefficients are
+`checks/fit.py` holds the fit to a simulated pool whose coefficients are
 planted, and the demo pool's chemistry is now that simulation rather than a
 pair of sine waves.
 
@@ -1854,7 +1854,7 @@ that was actually wrong at some point:
 
 ```bash
 bin/selftest     # the pure functions, where a bug is a wrong ANSWER,
-                 # plus every checks_*.py beside it — discovered, not listed
+                 # plus every checks/*.py beside it — discovered, not listed
 bin/render       # unfilled tokens, broken JSON and broken JS all raise
 bin/contrast     # WCAG on all four palettes, and the CVD separation check
 bin/drive        # both builds in a real browser, at phone width
@@ -1919,7 +1919,7 @@ packages in the image. Every one of them is pinned in
 Three of those cases are about the suite rather than the product, and they are
 the ones that make the rest mean anything: `seams.py` asserts no fact is held in
 two places, `inventory.py` compares every "this is all of them" list against
-what it lists, and `checks_structure.py` breaks each detector on purpose and
+what it lists, and `checks/structure.py` breaks each detector on purpose and
 asserts it goes red. A green line is evidence only if the same code can be shown
 to fail.
 
@@ -3232,65 +3232,65 @@ poolhound/
 
   seams.py              which module owns which fact, checked not asserted
   inventory.py          every "this is all of them" list, against what is
-  checks_structure.py   the three gates above, and the meta-check that
+  checks/structure.py   the three gates above, and the meta-check that
                         proves each detector can actually go red
-  checks_a11y.py        names, focus, contrast of the rendered pages
-  checks_agent.py       the Pi's interlocks, and what a restart keeps
-  checks_assistant.py   what Ask sends, and what it refuses to send
-  checks_catalogue.py   the chemical catalogue's own invariants
-  checks_charts.py      the charts, and the non-colour fallbacks
-  checks_chrome.py      the masthead, nav, theme and mark
-  checks_collection.py  the Collection tab and the run log behind it
-  checks_fit.py         a simulated pool with planted coefficients: the fit
+  checks/a11y.py        names, focus, contrast of the rendered pages
+  checks/agent.py       the Pi's interlocks, and what a restart keeps
+  checks/assistant.py   what Ask sends, and what it refuses to send
+  checks/catalogue.py   the chemical catalogue's own invariants
+  checks/charts.py      the charts, and the non-colour fallbacks
+  checks/chrome.py      the masthead, nav, theme and mark
+  checks/collection.py  the Collection tab and the run log behind it
+  checks/fit.py         a simulated pool with planted coefficients: the fit
                         must recover them, and report a fixed dial combined
-  checks_gates.py       routes, roles, Caddy, and the two builds' boundary
-  checks_lowsev.py      the long tail, each one a defect that shipped
-  checks_mail.py        the alert email: both renderings, and no palette
-  checks_parity.py      the gates against the machines: the image's Python, pins
+  checks/gates.py       routes, roles, Caddy, and the two builds' boundary
+  checks/lowsev.py      the long tail, each one a defect that shipped
+  checks/mail.py        the alert email: both renderings, and no palette
+  checks/parity.py      the gates against the machines: the image's Python, pins
                         and Node, the Pi agent on the standard library alone,
                         and the oldest Python the README promises
-  checks_photo.py       the tracer, EXIF, HEIC and what is stripped
-  checks_render_data.py the loaders, against data shaped to break them
-  checks_review_deploy.py  the deploy, the lockfile, backups, vault and cadence
-  checks_saturation.py  the saturation index against the handbook, and the
+  checks/photo.py       the tracer, EXIF, HEIC and what is stripped
+  checks/render_data.py the loaders, against data shaped to break them
+  checks/review_deploy.py  the deploy, the lockfile, backups, vault and cadence
+  checks/saturation.py  the saturation index against the handbook, and the
                         household figure kept off the public page
-  checks_switchlog.py   who switched what, and the ways that goes wrong
-  checks_schedule.py    daylight saving, missed runs, auto-off, the net
-  checks_programs.py    the panel-programs snapshot: shape, refusal, words
-  checks_heaters.py     a heater's own switch, and a temperature that arrives
-  checks_pumpspeed.py   pump speed: shown, not set, on a PDA panel; a stopped pump's
+  checks/switchlog.py   who switched what, and the ways that goes wrong
+  checks/schedule.py    daylight saving, missed runs, auto-off, the net
+  checks/programs.py    the panel-programs snapshot: shape, refusal, words
+  checks/heaters.py     a heater's own switch, and a temperature that arrives
+  checks/pumpspeed.py   pump speed: shown, not set, on a PDA panel; a stopped pump's
                         0, not an event, and the card that says the current speed
-  checks_local_page.py  poolhound local: the salt cell's Set, reloading the page,
+  checks/local_page.py  poolhound local: the salt cell's Set, reloading the page,
                         and the Pi serving the same page these checks read
-  checks_scenes.py      scenes: their order, refusals, the pump, stopping short
-  checks_cron.py        saving AqualinkD's schedules: rebuilt fields, stale pages, read-back
-  checks_sync.py        poolhound local and poolhound in step: merge, one runner, the card
-  checks_review_pi.py   the Pi's review findings: offs never held, everything off,
+  checks/scenes.py      scenes: their order, refusals, the pump, stopping short
+  checks/cron.py        saving AqualinkD's schedules: rebuilt fields, stale pages, read-back
+  checks/sync.py        poolhound local and poolhound in step: merge, one runner, the card
+  checks/review_pi.py   the Pi's review findings: offs never held, everything off,
                         hand-overs rebuilt, the unit, the patch, the local page
-  checks_upkeep.py      the acid balance, the salt trend, what follows
-  checks_review_page.py the page review: one inline script, the public build's
+  checks/upkeep.py      the acid balance, the salt trend, what follows
+  checks/review_page.py the page review: one inline script, the public build's
                         figures, the saved shape, escaping, the page script
-  checks_equipment.py   the filter, cell and heater estimators, and refusal
-  checks_anomaly.py     each anomaly rule fires on its fault and not on an
+  checks/equipment.py   the filter, cell and heater estimators, and refusal
+  checks/anomaly.py     each anomaly rule fires on its fault and not on an
                         ordinary pool; said once, and once when it ends
-  checks_stock.py       on hand across counts, purchases and doses
-  checks_wguru.py       the cassette count and vendor advice kept, the
+  checks/stock.py       on hand across counts, purchases and doses
+  checks/wguru.py       the cassette count and vendor advice kept, the
                         forecast's basis, advice only while current
-  checks_vault.py       the credential store, and its isolation
-  checks_deploy_ease.py roles from the shell, the setup card on a fresh install
-  checks_offsite.py     the off-site pull over plain ssh: what a copy must
+  checks/vault.py       the credential store, and its isolation
+  checks/deploy_ease.py roles from the shell, the setup card on a fresh install
+  checks/offsite.py     the off-site pull over plain ssh: what a copy must
                         hold, the backup key's only command, --check's line
-  checks_weather_home.py  calcium against rain, same lab only; a postal code
+  checks/weather_home.py  calcium against rain, same lab only; a postal code
                         moves the pool only to the place that holds it
-  checks_updates.py     the update notice: newer only when decidable, the link
+  checks/updates.py     the update notice: newer only when decidable, the link
                         held to GitHub, silent unconfigured, private only
-  checks_weather.py     what weather sends, which day is a day, which source
+  checks/weather.py     what weather sends, which day is a day, which source
                         wins — against the synthetic responses in fixtures/
-  checks_review_server.py  the exposed edges: public routes, body caps,
+  checks/review_server.py  the exposed edges: public routes, body caps,
                         secrets, budgets, exports
-  checks_review_integration.py  where the review's streams met: an OFF never
+  checks/review_integration.py  where the review's streams met: an OFF never
                         held by an ON flood, the stale-token wording
-  checks_review_perf.py the performance review: each file parsed once and read
+  checks/review_perf.py the performance review: each file parsed once and read
                         fresh after a write, renders off the request path
 
 config/

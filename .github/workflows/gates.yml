@@ -87,7 +87,7 @@ jobs:
         run: python bin/selftest
 
       # NOT THE SAME COMMAND, and that is the point. `-m` runs the file as
-      # __main__, a second module object, and for a while every checks_*.py
+      # __main__, a second module object, and for a while every checks/*.py
       # appended its failures to the other one: nine FAIL lines, then "all
       # checks pass", exit 0. This is the Dockerfile's build gate, so it is
       # run here as well as the bin/ form.

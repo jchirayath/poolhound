@@ -42,7 +42,7 @@ permissions:
 # gates.yml is about EVENT fields (a branch name, a commit message) reaching a
 # shell. GITHUB_TOKEN reaches a step's environment only through an expression,
 # and the attestation action takes the image's name and digest only as inputs.
-# checks_review_deploy.t_ci_interpolates_nothing_but_its_own_token allows
+# checks.review_deploy.t_ci_interpolates_nothing_but_its_own_token allows
 # exactly those forms: the token as an env value, and this workflow's own step
 # outputs as an action's `with:` value, which the action reads as data and no
 # shell ever parses. The build step validates both outputs before writing them.

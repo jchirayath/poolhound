@@ -31,7 +31,7 @@ the CSP entirely — so a Caddy-generated error page, which never reaches
 poolhound, was served with no policy at all. That is the `seams.py` defect in
 its textbook form: two copies of one fact, the quieter copy wrong. `STATIC` and
 `BASELINE_CSP` are the one statement of it now, `server.py` sends them, and
-`checks_gates.t_the_vhost_sends_the_same_headers_the_server_does` holds the
+`checks.gates.t_the_vhost_sends_the_same_headers_the_server_does` holds the
 vhost to them.
 
 HOW THE HASHES STAY RIGHT

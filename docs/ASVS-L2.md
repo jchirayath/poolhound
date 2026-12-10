@@ -24,7 +24,7 @@ afternoon.
 
 **The verdicts are evidence-weighted and the evidence differs.** Some are
 checked by `bin/selftest` on every push and have a breaker in
-`checks_structure.py` proving the check can go red. Some were verified in a
+`checks/structure.py` proving the check can go red. Some were verified in a
 browser. Some are a reading of the code. The table says which, because "we
 assert this" and "a gate fails if this stops being true" are not the same claim
 and this project has a file about what happens when they are confused.
@@ -368,7 +368,7 @@ further than L2 asks.
 - **Every inventory is compared with what it inventories** (`inventory.py`): a
   list used as "every X" is a promise, and ten defects were promises maintained
   by hand.
-- **Every detector proves it fires** (`checks_structure.py`): each check
+- **Every detector proves it fires** (`checks/structure.py`): each check
   declares an input that must break it, and a meta-check asserts it does. At
   least nine checks in this project have passed while measuring nothing.
 - **The page is driven, not read** (`bin/drive`): both builds in a real browser
@@ -457,7 +457,7 @@ the server.
 The assessment is a reading; what holds it up between readings is the gates.
 
 ```bash
-bin/selftest                  # 164 cases, every checks_*.py, and the meta-check
+bin/selftest                  # 164 cases, every checks/*.py, and the meta-check
 bin/drive                     # both builds, a real browser, 390px, light and dark
 bin/contrast                  # WCAG over all four palettes
 osv-scanner scan source --lockfile=requirements.txt:deploy/requirements.txt

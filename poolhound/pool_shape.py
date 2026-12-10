@@ -1309,7 +1309,8 @@ def image_size(data):
 
     A PRE-FILTER, NOT THE AUTHORITY. It returns the FIRST frame header it
     finds, and a JPEG can carry a small decoy SOF ahead of the real one: it
-    reported 16x16 for a file Pillow decoded at 9000x8800. decoded_size() asks
+    reported 16x16 for a file Pillow decoded at 9000x8800.
+    decoded_size_and_format() asks
     Pillow, which reads the header the decoder will actually use.
     """
     try:
@@ -1335,11 +1336,6 @@ def image_size(data):
     except Exception:
         pass
     return (None, None)
-
-
-def decoded_size(path, data):
-    """(w, h) as the DECODER will see them, or (None, None)."""
-    return decoded_size_and_format(path, data)[0]
 
 
 # Pillow's name for each format it decodes, as PIXEL_CEILINGS names it.
@@ -1384,7 +1380,7 @@ def decoded_size_and_format(path, data):
         return image_size(data), "unknown"
 
 
-# What decoded_size() answers when Pillow refused at open: over the ceiling, by
+# What decoded_size_and_format() answers when Pillow refused at open: over the ceiling, by
 # an amount Pillow did not say.
 _OVER_CEILING = ("over", "over")
 
@@ -1485,7 +1481,7 @@ def prepare_photo(data, max_px=1600):
     # WebP, GIF and BMP -- and `wh[0] * wh[1]` on that raised TypeError, so
     # every such upload was a 502. It can also be lied to: it reports the
     # FIRST frame header in a JPEG, and a small decoy one ahead of the real
-    # frame passed a 9000x8800 image as 16x16. decoded_size() then asks
+    # frame passed a 9000x8800 image as 16x16. decoded_size_and_format() then asks
     # Pillow, which reads the header its decoder will use and decodes nothing.
     wh = image_size(data)
     refused = _too_many_pixels(wh)

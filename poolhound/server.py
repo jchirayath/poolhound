@@ -71,7 +71,7 @@ from . import switchlog
 from . import weather
 
 # The page retries a write once, with a fresh token, when a refusal says this;
-# checks_review_integration holds the page's pattern to the wording here.
+# checks/review_integration holds the page's pattern to the wording here.
 BAD_TOKEN = "missing or bad token — reload the page"
 
 # Loopback by default, and the only way to change it is to say so explicitly.
@@ -3869,7 +3869,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # ": connected". Whoever connected was sent every command, who issued
         # it included, and counted as a connected agent, so the page could say
         # "sent" with the real agent gone. The POST routes had been updated and
-        # this one had not. checks_gates.t_agent_ok_is_never_read_as_a_boolean
+        # this one had not. checks.gates.t_agent_ok_is_never_read_as_a_boolean
         # now refuses the spelling.
         ok, unavailable = self.agent_ok()
         if not ok:

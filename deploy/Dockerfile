@@ -33,7 +33,7 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 #
 # NODE_MAJOR IS WHICHEVER NODE THIS BASE'S DEBIAN SHIPS, stated so it can be
 # compared. A workstation's newer Node accepts syntax this one refuses, so a
-# page could pass every local render and then fail to render here; checks_parity
+# page could pass every local render and then fail to render here; checks/parity
 # reads this line and says so when the two differ. The build refuses a base
 # whose Node is not this one, so the statement cannot go stale on a digest bump.
 ARG NODE_MAJOR=20
@@ -134,8 +134,8 @@ ENV POOLHOUND_DATA=/data POOLHOUND_SITE=/site POOLHOUND_PORT=8787
 #
 # THIS LINE WAS NOT A GATE FOR A WHILE. `python -m` runs selftest.py as
 # `__main__`, a second module object with its own empty FAILURES list, while
-# every checks_*.py appends to the package copy -- so this command printed FAIL
-# lines and exited 0, and no failure in any of the twelve checks_*.py modules
+# every checks/*.py appends to the package copy -- so this command printed FAIL
+# lines and exited 0, and no failure in any of the twelve checks/*.py modules
 # could fail a build. The __main__ block delegates now. Do not "simplify" it
 # back to sys.exit(main()). bin/contrast cannot run here, because it checks a RENDERED page against
 # the palette and there is no data in the image -- bootstrap runs that one

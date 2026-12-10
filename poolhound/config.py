@@ -16,7 +16,7 @@ import os, shutil, sys
 # and the server's image 3.12; a host whose python is older fails here with the
 # reason rather than later with an import traceback in a log nobody is reading.
 #
-# MIN_PYTHON IS THE PROMISE, and checks_parity holds every source file to it:
+# MIN_PYTHON IS THE PROMISE, and checks/parity holds every source file to it:
 # a 3.12 or newer interpreter compiles syntax 3.11 refuses without a word.
 MIN_PYTHON = (3, 11)
 try:
@@ -46,7 +46,7 @@ DEFAULTS = {
 #
 # The container therefore pins TZ, in deploy/Dockerfile and in
 # compose.poolhound.yml. This is the one place the zone is NAMED, and
-# checks_gates.t_the_deployment_pins_the_pools_timezone() asserts both of those
+# checks.gates.t_the_deployment_pins_the_pools_timezone() asserts both of those
 # files still agree with it — they cannot import this, so the copies are
 # checked rather than removed.
 #
@@ -62,7 +62,7 @@ DEFAULTS = {
 # POOLHOUND_TZ in the agent's environment (see _deploy_tz for why not TZ). A TZ that is not a zone name this Python knows
 # -- unset, a POSIX rule string, a typo -- falls back to the default, which is
 # what the Dockerfile and compose.poolhound.yml pin and what
-# checks_gates.t_the_deployment_pins_the_pools_timezone() holds them to.
+# checks.gates.t_the_deployment_pins_the_pools_timezone() holds them to.
 #
 # MEASURED: the first CI run — on a UTC runner — failed four cases that pass on
 # a Pacific workstation. The product was right both times; the suite was
@@ -438,7 +438,7 @@ DURABLE_FILES = HISTORY_FILES + (
 )
 
 # EVERY OTHER FILE A WRITER NAMES, AND WHY A BACKUP LEAVES IT OUT. Decided one
-# by one: checks_review_deploy compares the file names in the source with these
+# by one: checks/review_deploy compares the file names in the source with these
 # two lists, so a new file arrives with a decision rather than a gap.
 NOT_BACKED_UP = {
     "panel_schedules.json": "a snapshot of the panel's own programs; the Pi "

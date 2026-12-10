@@ -30,7 +30,7 @@ Three rules override everything else:
 the interactive half still is not. `bin/selftest` runs the pure functions, `bin/render`
 validates JSON and runs `node --check` on every inline script, `bin/contrast` measures
 every palette, and three structural gates — `seams.py`, `inventory.py` and the
-meta-check in `checks_structure.py` that proves each detector can go red — close the
+meta-check in `checks/structure.py` that proves each detector can go red — close the
 three classes that produced most of the defects to date. None of that reaches the
 browser. Every user-visible defect found in this codebase was found by driving the
 page: a confirmation dialog that warned about the opposite of the button pressed; a
@@ -110,7 +110,7 @@ Stack:          Python 3.12, standard library + 6 pinned packages (boto3, pycogn
                 pillow-heif so the public photo tracer can read an image).
                 No web framework. No database. No build step. No client framework.
                 47 modules, ~33,000 lines — a third of which is the check
-                suite (checks_*.py, selftest.py, contrast.py). Renders a
+                suite (checks/*.py, selftest.py, contrast.py). Renders a
                 static page; a small http.server write API; a Docker
                 container behind Caddy.
 Persistence:    CSV files on an Azure Files share at /mnt/poolhound. The rule: the
@@ -140,7 +140,7 @@ Newest, and therefore least reviewed by anyone but its author — weight your at
 here: `assistant.py` + the `ask` tab + `/api/ask` (the one route that spends money and
 sends data off the premises), `collection.py` + `runlog.py`, `info.py` (the public
 landing page), `pool_shape.py`'s camera-metadata half, `brand.py` + `bin/brand`, and
-the three structural gates `seams.py` / `inventory.py` / `checks_structure.py`.
+the three structural gates `seams.py` / `inventory.py` / `checks/structure.py`.
 
 Two builds, not one page with things hidden: `index.html` (public) and `admin.html`
 (authenticated). The private panels are **not in** the public file, and the build
@@ -167,7 +167,7 @@ asserts it. A finding that says "the public page exposes X" must name X in
 | Schema change | `locking.migrate_columns()` — additive only; refuses to drop a column, refuses a row longer than its header, and backs up first. It lived in `server.py`, which `aqualink.py` cannot import, and that is exactly how `aqualink.py` came to be the exception |
 | One fact, one owner | `seams.py` — name the fact and the module that owns it; the check finds every other copy |
 | A list that claims to be complete | `inventory.py` — register what exists and what claims to list it; compared in both directions |
-| A check that has never gone red | `checks_structure.py` — every detector declares the input that must break it |
+| A check that has never gone red | `checks/structure.py` — every detector declares the input that must break it |
 | Series palette | `style.SERIES` is the one place it is written down; `bin/contrast` holds the CSS to it |
 
 ### Config asymmetry — the finding generator
@@ -266,7 +266,7 @@ them is worth attacking rather than trusting:
 
 And three structural gates inside `bin/selftest`, which are the ones most worth
 breaking on purpose: `seams.py` (one fact, one owner), `inventory.py` (every list
-against what it lists) and `checks_structure.py` (every detector proves it fires).
+against what it lists) and `checks/structure.py` (every detector proves it fires).
 
 **A gate you have not watched fail is a gate you have not tested.** Every one of these
 was written after a defect it would have caught shipped anyway. `bin/selftest` found a

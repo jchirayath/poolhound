@@ -1622,17 +1622,17 @@ def t_latched_salt_is_not_a_measurement():
         # THE SUITE IS NOT A WRITER, and this is the second false positive this
         # heuristic has produced. It flagged help.py first, which only describes
         # samples.csv in prose; tightening it to "mentions the file AND has a
-        # write call" then flagged checks_collection.py, which compares against
+        # write call" then flagged checks/collection.py, which compares against
         # the NAME in one branch and appends a row to runs.csv in another. Both
         # times the module named was one that does not write this file.
         #
-        # checks_* modules are excluded for the reason seams.py excludes them
+        # checks/* modules are excluded for the reason seams.py excludes them
         # too: they legitimately hold the facts they assert on, and a fixture
         # that seeds a CSV is not a second writer of the product's data. The
         # real writer, agent.py, is still scanned -- and is the thing this rule
         # exists for, because aqualink.py was the exception to append_row for
         # as long as nobody derived the list.
-        if m.name.startswith("checks_") or m.name == "selftest":
+        if m.ispkg or m.name == "selftest":
             continue
         mod = importlib.import_module(f"poolhound.{m.name}")
         try:
@@ -2495,7 +2495,7 @@ def cases():
     import importlib, pkgutil, sys, poolhound
     found = [(__name__, f) for f in _from(sys.modules[__name__])]
 
-    # AND EVERY checks_*.py BESIDE THIS FILE.
+    # AND EVERY checks/*.py BESIDE THIS FILE.
     #
     # One file was a contention point the moment more than one person worked on
     # the suite at once: every new case lands at the same anchor, so two edits
@@ -2505,10 +2505,9 @@ def cases():
     # nothing and lets the suite grow in parallel.
     #
     # Ordered by module name then by line, so a run is reproducible.
-    for m in sorted(pkgutil.iter_modules(poolhound.__path__), key=lambda x: x.name):
-        if not m.name.startswith("checks_"):
-            continue
-        mod = importlib.import_module(f"poolhound.{m.name}")
+    import poolhound.checks
+    for m in sorted(pkgutil.iter_modules(poolhound.checks.__path__), key=lambda x: x.name):
+        mod = importlib.import_module(f"poolhound.checks.{m.name}")
         found += [(mod.__name__, f) for f in _from(mod)]
 
     return [f for _, f in
@@ -2526,7 +2525,7 @@ def cases():
 # output stating how many cases had run. A gate that cannot notice itself
 # shrinking is a gate anybody can turn off by deletion.
 #
-# The floor is this FILE's own cases. Sibling checks_*.py modules are
+# The floor is this FILE's own cases. Sibling checks/*.py modules are
 # discovered and may come and go with the work that wrote them — that is what
 # discovery is for — but the regression net itself is not something to lose a
 # strand of silently. Raise this when you add a case; lowering it is the edit
@@ -2605,12 +2604,12 @@ def main():
 # this file exist to catch. bin/selftest calls main() directly and was fine.
 #
 # AND THEN THE FIX GREW THE SAME BUG BACK, one layer down. `python -m` runs
-# this file as `__main__`, which is a SECOND module object: every checks_*.py
+# this file as `__main__`, which is a SECOND module object: every checks/*.py
 # module does `from .selftest import FAILURES, check` and so appends to
 # `poolhound.selftest.FAILURES`, while the main() running here read the empty
 # `__main__.FAILURES` beside it. The gate printed nine FAIL lines, then "all
 # checks pass", and exited 0 -- and the Dockerfile's build gate is this exact
-# command, so no failure in any of the twelve checks_*.py modules could fail an
+# command, so no failure in any of the twelve checks/*.py modules could fail an
 # image build. bin/selftest was unaffected, which is why every workstation run
 # looked right.
 #

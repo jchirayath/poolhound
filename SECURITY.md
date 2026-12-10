@@ -89,7 +89,7 @@ to go.
 Measured on 2026-10-07, before either was wired in: 9 packages and no
 advisories; 234 commits and 12.18 MB of working tree, no findings. Both gates
 start clean, which is the only state worth starting from — and worth saying
-plainly, because unlike every detector in `checks_structure.py` neither of them
+plainly, because unlike every detector in `checks/structure.py` neither of them
 can be shown to go red without a real finding.
 
 See `docs/THREAT_MODEL.md` for assets, trust boundaries and abuse cases,

@@ -3936,7 +3936,7 @@ def _build(public=False, out_name=None):
     # and by_day() over the whole history was a third of a public render, spent
     # on a panel nobody would receive. The same `"" if public` guards the
     # charts, the tables, the power card and the right-now strip below, and
-    # checks_review_perf holds that a public render calls none of them.
+    # checks/review_perf holds that a public render calls none of them.
     days     = [] if public else by_day(samples, chems, readings)
 
     fc_state, _ = verdict((DAILY.get("free_cl") or {}).get("value"), TG["free_cl"])

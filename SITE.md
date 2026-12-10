@@ -106,7 +106,7 @@ It is assembled from `info.PURPOSE` and not typed into the template, which is
 the entire reason it cannot drift from the landing page directly below it. That
 has been got wrong twice — the masthead named one purpose of three, was fixed,
 and the landing page's own opening section then made the identical cut a week
-later. `checks_chrome.t_the_page_and_the_masthead_describe_the_same_product`
+later. `checks.chrome.t_the_page_and_the_masthead_describe_the_same_product`
 asserts the arithmetic rather than the wording.
 
 ### Two tabs are private for different reasons
@@ -140,7 +140,7 @@ the factor cards, the dose table, the tension card and the browser's dose
 catalogue. It reads no CSV there at all. It used to read the labs on both
 builds and so published this household's latest calcium, alkalinity, lab date,
 volume, logged doses and the pod's free-chlorine trend to anybody;
-`checks_review_page` renders a fixture pool and asserts none of its figures
+`checks/review_page` renders a fixture pool and asserts none of its figures
 reaches `index.html` while all of them reach `admin.html`. The saved pool
 outline (`saved-shape`) is `null` on the public build for the same reason.
 

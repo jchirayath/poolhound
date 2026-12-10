@@ -342,7 +342,7 @@ def effects(chem, amount, unit, pct, gallons, ta=90.0):
 # reason this is a table rather than a sentence in each entry: "pH Up" is soda
 # ash and "Alkalinity Up" is bicarbonate, they move different measures, and a
 # picker that offered the same shelf name for both would hand somebody the
-# wrong coefficient with full confidence. checks_catalogue asserts the sets are
+# wrong coefficient with full confidence. checks/catalogue asserts the sets are
 # disjoint.
 # SPELLED AS A BAG SPELLS IT -- "Alkalinity Up", "pH Up" -- because this text
 # is shown to somebody comparing it with the thing in their hand. Matching is
