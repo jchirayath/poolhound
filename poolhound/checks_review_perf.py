@@ -467,7 +467,7 @@ def t_the_public_build_computes_nothing_for_home():
           sorted(n for n, c in calls.items() if not c), [])
 
 
-COLLECTORS = ("bin/wg-collect", "bin/leslies", "bin/weather")
+COLLECTORS = ("bin/wg-collect", "bin/leslies", "bin/weather", "bin/updates")
 
 
 def t_a_collector_renders_both_pages_and_only_after_a_change():

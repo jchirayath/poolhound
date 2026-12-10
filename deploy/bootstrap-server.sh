@@ -168,6 +168,25 @@ collector_gaps() {   # collector_gaps "<statuses blob>"
   done
 }
 
+# NOT DUE YET IS NOT ABSENT. not_due_yet TOOL STARTED NOW is true when TOOL
+# runs at a fixed daily HH:MM (UTC, as this host's cron means it) and that slot
+# has not come round since STARTED, the epoch the container last started. A
+# collector a deploy ADDS has had no chance to file anything, and calling it
+# absent made the very deploy that added it exit 1 -- MEASURED with `updates`,
+# whose 11:35 slot was four hours away. Only a fixed time qualifies: an hourly
+# or six-hourly job has had its chance within the hour, and stays a failure.
+not_due_yet() {
+  local tool="$1" started="$2" now="$3" m="" h="" slot
+  read -r m h < <(awk -v t="$tool" '
+      $0 ~ /^[[:space:]]*#/ { next }
+      $0 ~ ("collect\\.sh[[:space:]]+" t "([[:space:]]|$)") && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ \
+        { print $1, $2; exit }' "$SRC/deploy/poolhound-cron") || return 1
+  [[ "$m" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]] || return 1
+  slot=$(( now - now % 86400 + 10#$h * 3600 + 10#$m * 60 ))
+  (( slot > now )) && slot=$(( slot - 86400 ))
+  (( slot < started ))
+}
+
 CHECK=0
 [[ "${1:-}" == "--check" ]] && CHECK=1
 
@@ -1527,9 +1546,20 @@ else
   # the loudest thing a collector can do and it was the one thing not checked.
   missing_collectors=$(collector_gaps "$statuses")
   if [[ -n "$missing_collectors" ]]; then
-    warn "cron schedules collector(s) that filed NO status at all:$missing_collectors"
-    warn "  not late — absent. Check collect.sh runs for them, and can write the share."
-    fails=$((fails+1))
+    # Only an integer comes back from the host, and it is matched before use.
+    ph_started=$("${SSH[@]}" "$HOST_IP" \
+      "sudo docker inspect $PH_CTR --format '{{.State.StartedAt}}' | xargs -r date +%s -d" \
+      </dev/null 2>/dev/null | tr -dc '0-9' || true)
+    now_s=$(date +%s); absent=""; not_yet=""
+    for t in $missing_collectors; do
+      if not_due_yet "$t" "$ph_started" "$now_s"; then not_yet+=" $t"; else absent+=" $t"; fi
+    done
+    [[ -z "$not_yet" ]] || warn "not due since this container started, so nothing to read yet:$not_yet"
+    if [[ -n "$absent" ]]; then
+      warn "cron schedules collector(s) that filed NO status at all:$absent"
+      warn "  not late — absent. Check collect.sh runs for them, and can write the share."
+      fails=$((fails+1))
+    fi
   else
     ok "every collector deploy/poolhound-cron schedules filed a status"
   fi

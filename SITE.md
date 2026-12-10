@@ -290,8 +290,10 @@ programs_ui.py  Control's "Programmed on the panel" section and its
                 command to /api/control, like any other control; AqualinkD's
                 schedules are edited in the same section, each save one
                 `cron` command carrying the whole list
-collection.py   Collection — every fetch, whether alerts were delivered, and
-                the form that records a test result by hand
+collection.py   Collection — every fetch, whether alerts were delivered, the
+                one line saying a newer release is out (updates.py decides;
+                private build only, `data-update="notice"` on the leak list),
+                and the form that records a test result by hand
 assistant.py    Ask — the question, the context it sends, and the client
 help.py         Guide (tab id `help`), and the two architecture drawings
 policies.py     Safety & privacy — the disclaimer, what the site keeps and

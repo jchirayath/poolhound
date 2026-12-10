@@ -66,6 +66,25 @@ credentials = "~/.leslies"
 #
 # latitude  = 37.4
 # longitude = -122.1
+#
+# Or let Settings work these out: type the pool's postal code there and it is
+# looked up once, with the country below, through Open-Meteo's geocoder. The
+# place's centre (rounded as above) and its name are written here for you.
+# postal_code = "94041"
+# country     = "US"
+
+[updates]
+# WHETHER A NEWER POOLHOUND IS PUBLISHED. Empty by default, and empty means
+# nothing is ever asked. deploy/install.sh fills in `repo` from its checkout's
+# origin remote when that is a public github.com repository; bin/updates then
+# asks api.github.com once a day for that repository's newest release, and the
+# Collection tab names it when it is newer than the version running here.
+#
+# WHAT IT COSTS: GitHub sees this server's IP address once a day. Nothing about
+# the pool is sent. `check = false` (or the box in Settings) stops it.
+#
+# repo  = "owner/poolhound"
+# check = true
 
 [pool]
 # Used to convert a dose into an expected change. The WaterGuru API reports
@@ -87,6 +106,11 @@ acid_pct = 31.45          # muriatic: 31.45% (20 Baume) or 14.5%
 # the cost out rather than inventing a pump. Same rule as volume_gallons.
 #
 #   pump_watts = 1800
+# The pool's AVERAGE depth in feet, used only to turn a logged drain's inches
+# into the share of water replaced. A shape traced on the Volume tab measures
+# this and wins over it. Unset, a drain is shown in inches and nothing more.
+#
+#   average_depth_ft = 4.5
 # A spillover spa circulates with the pool, so every dose is diluted by both and
 # the chemistry uses the combined volume. A spa isolated behind a valve is a
 # separate body of water. The two figures are stored separately either way.
@@ -288,6 +312,28 @@ site = "site"             # generated dashboard; never committed
 # operators = ["partner@example.com"]
 # viewers   = ["guest@example.com"]
 # default   = "view"
+#
+# GROUPS OR ROLES FROM YOUR SIGN-IN, as well as or instead of the lists.
+# oauth2-proxy with `--set-xauthrequest` passes the groups in the sign-in token
+# as X-Auth-Request-Groups, and this maps each one to a level. With Entra ID
+# and oauth2-proxy's default claim that is SECURITY GROUPS, by object id
+# (Entra admin center -> Groups -> the group -> Object ID); with
+# `--oidc-groups-claim=roles` it is the app's App roles, by value. A person in
+# a list AND a mapped group gets the higher of the two. A map alone makes the
+# section live, like a list does. Name each id in a comment: the id is what
+# the token carries, and nobody can read it.
+#
+# To also turn away, at the proxy, anybody in none of these groups, set
+# POOLHOUND_ALLOWED_ROLES in caddy's environment (deploy/caddy/auth-forward.caddy).
+#
+# A schedule fires with nobody present, so the server records the groups each
+# person last presented and judges their schedules by that. The record lapses
+# after `roles_remembered_days` (30) without a visit, and schedules that stood
+# only on it are withdrawn, with an alert.
+#
+# [access.roles]
+# "00000000-0000-0000-0000-000000000001" = "admin"     # Poolhound Admins
+# "00000000-0000-0000-0000-000000000002" = "operate"   # Poolhound Operators
 
 # ------------------------------------------------------------------- schedule
 # SWITCHING THINGS OFF AGAIN. The Pool control tab can schedule a command for

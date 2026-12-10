@@ -29,10 +29,198 @@ LAB = {"TA": "ta", "CH": "ch", "CYA": "cya", "SALT": "salt",
        "PHOSPHATES": "phosphates", "COPPER": "copper", "IRON": "iron",
        "SATURATION_INDEX": "saturation_index"}
 
+# THE POD'S CONSUMABLE, AND THE VENDOR'S OWN ADVICE. Both were in every response
+# and both were dropped: the cassette was known only when WaterGuru's alert text
+# happened to say "Replace cassette", and its dosing advice not at all. Each
+# goes to its own file because each has its own cadence -- the cassette count
+# changes once per test, the advice once per out-of-range measurement -- and
+# because the raw JSON is not backed up and these are.
+#
+# pod.csv: one row when the cassette's state changes (dedup on the values,
+# like wg_targets.csv). auto_hrs is the pod's own test interval, which is the
+# forecast's fallback rate until there is history since the last refill.
+POD = "pod.csv"
+POD_COLS = ["fetched", "cassette_left", "cassette_max", "cassette_refilled", "auto_hrs"]
+# wg_advice.csv: one row per (measurement, analyte) the vendor advised a dose
+# for, keyed on both so a second pull of the same reading writes nothing.
+ADVICE = "wg_advice.csv"
+ADVICE_COLS = ["id", "measured", "source", "condition", "chemical", "amount",
+               "unit", "pct", "summary", "fetched"]
+
+
+def _cassette(pod_entry):
+    """The cassette refillable of one pods[] entry, or {}.
+
+    Found by its unit (pads) or its label rather than a type code: the
+    battery's type is BATT, and the cassette's has never been seen spelled.
+    """
+    for x in (pod_entry or {}).get("refillables") or []:
+        if not isinstance(x, dict):
+            continue
+        if str(x.get("unit") or "").lower() == "pad" or \
+                "cassette" in str(x.get("label") or "").lower():
+            return x
+    return {}
+
+
+def pod_row(d, fetched):
+    """The pod row for one response, or None when it carries no cassette."""
+    wb = ((d or {}).get("waterBodies") or [{}])[0] or {}
+    pods = wb.get("pods") or []
+    p = pods[0] if pods and isinstance(pods[0], dict) else {}
+    c = _cassette(p)
+    if not c or c.get("amountLeft") in (None, ""):
+        return None
+    return {"fetched": fetched,
+            "cassette_left": str(c.get("amountLeft")),
+            "cassette_max": str(c.get("maxAmount") or ""),
+            "cassette_refilled": str(c.get("refillTime") or ""),
+            "auto_hrs": str((p.get("pod") or {}).get("measAutoHrs") or "")}
+
+
+def advice_rows(d, fetched):
+    """The vendor's add-a-chemical advice, one row per measurement and analyte.
+
+    Taken from measurements[].alerts[], which carry the measurement's own time;
+    the water body's top-level alerts repeat the same advice without it. Only
+    the addChemical kind: a battery or cassette "advice" is a purchase, and
+    the cassette has its own file. The summary is the vendor's sentence,
+    carried as text and escaped wherever it is shown.
+    """
+    wb = ((d or {}).get("waterBodies") or [{}])[0] or {}
+    out = []
+    for m in wb.get("measurements") or []:
+        if not isinstance(m, dict):
+            continue
+        for a in m.get("alerts") or []:
+            act = ((a or {}).get("advice") or {}).get("action") or {}
+            add = act.get("addChemical") if isinstance(act, dict) else None
+            if not isinstance(add, dict):
+                continue
+            vol = add.get("asVolume") or add.get("asWeight") or {}
+            amt = (vol.get("amount") or {}).get("floatVal")
+            pct = (vol.get("concentrationPct") or {}).get("floatVal")
+            measured = str(m.get("measureTime") or "")
+            source = str(a.get("source") or m.get("type") or "")
+            if not measured or not source:
+                continue
+            out.append({"id": f"{measured}|{source}", "measured": measured,
+                        "source": source, "condition": str(a.get("condition") or ""),
+                        "chemical": str(add.get("chemical") or ""),
+                        "amount": "" if amt is None else str(amt),
+                        "unit": str(vol.get("unit") or ""),
+                        "pct": "" if pct is None else str(pct),
+                        "summary": str(act.get("summary") or "")[:300],
+                        "fetched": fetched})
+    return out
+
+
+def _append_if_changed(data, name, path, cols, row):
+    """Append `row` unless it matches the last row on every column but fetched.
+
+    Read-decide-append inside the lock, for the same reason append_if_new is.
+    """
+    with locking.exclusive(data, name):
+        if os.path.exists(path):
+            with open(path, newline="") as f:
+                rows = list(csv.DictReader(f))
+            if rows and all(str(rows[-1].get(c, "")) == str(row.get(c, ""))
+                            for c in cols if c != "fetched"):
+                return False
+        locking.append_locked(path, cols, row)
+        return True
+
+
+def record_pod_and_advice(d, fetched, data=None):
+    """(pod row written?, advice rows written) for one response."""
+    data = data or DATA
+    wrote_pod = False
+    row = pod_row(d, fetched)
+    if row:
+        wrote_pod = _append_if_changed(data, "pod", os.path.join(data, POD), POD_COLS, row)
+    n = 0
+    for r in advice_rows(d, fetched):
+        n += bool(locking.append_if_new(data, "wg_advice", os.path.join(data, ADVICE),
+                                        ADVICE_COLS, r, "id"))
+    return wrote_pod, n
+
+
+def backfill(raw_dir=None, data=None):
+    """Fill pod.csv and wg_advice.csv from every saved response, oldest first.
+
+    Touches ONLY those two files: replaying old responses through main() would
+    append old vendor targets after the current ones. `fetched` is the file
+    name's stamp (local time, as collect_wg writes it), so the cassette's
+    history is dated when it was seen, not when it was backfilled. Safe to run
+    twice -- both writers dedup.
+    """
+    import datetime as dt, glob, re
+    from zoneinfo import ZoneInfo
+    data = data or DATA
+    raw_dir = raw_dir or os.path.join(data, "raw")
+    zone = ZoneInfo(config.DEPLOY_TZ)
+    pods = adv = files = 0
+    # pod.csv dedups against its LAST row only, so replaying a response older
+    # than that row would append the old count after the new one. Anything no
+    # newer than what is already recorded is skipped for the cassette (its
+    # advice still dedups on its own key).
+    seen_until = None
+    pod_path = os.path.join(data, POD)
+    if os.path.exists(pod_path):
+        with open(pod_path, newline="") as f:
+            prior = list(csv.DictReader(f))
+        if prior:
+            try:
+                seen_until = dt.datetime.strptime(prior[-1]["fetched"], "%Y-%m-%dT%H:%M:%S%z")
+            except (KeyError, ValueError):
+                seen_until = None
+    for path in sorted(glob.glob(os.path.join(raw_dir, "wg-*.json"))):
+        m = re.search(r"wg-(\d{8})-(\d{4})\.json$", path)
+        if not m:
+            continue
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        t = dt.datetime.strptime(m[1] + m[2], "%Y%m%d%H%M").replace(tzinfo=zone)
+        stamp = t.strftime("%Y-%m-%dT%H:%M:%S%z")
+        if seen_until is not None and t <= seen_until:
+            p = False
+            a = sum(bool(locking.append_if_new(data, "wg_advice", os.path.join(data, ADVICE),
+                                               ADVICE_COLS, r, "id"))
+                    for r in advice_rows(d, stamp))
+        else:
+            p, a = record_pod_and_advice(d, stamp, data)
+        files += 1; pods += p; adv += a
+    return files, pods, adv
+
 def val(m):
     for k in ("floatValue", "intValue"):
         if k in m: return m[k]
     return m.get("value")
+
+
+def lab_rows(wb, meas, fetched):
+    """One lab.csv row per measurement time, each holding only what was
+    measured then (main() says why, with the day it was found). A measure
+    with no time of its own falls back to labResultsTime, as every row did."""
+    lab_time = wb.get("labResultsTime") or meas.get("CYA", {}).get("measureTime", "")
+    by_time = {}
+    for t, col in LAB.items():
+        if t not in meas:
+            continue
+        stamp = str(meas[t].get("measureTime") or lab_time or "")
+        if stamp:
+            by_time.setdefault(stamp, {})[col] = val(meas[t])
+    out = []
+    for stamp in sorted(by_time):
+        row = {"measured": stamp, "fetched": fetched}
+        for col in LAB.values():
+            row[col] = by_time[stamp].get(col, "")
+        out.append(row)
+    return out
+
 
 def append(path, row, cols):
     """One row, under the lock, after migrating the header.
@@ -52,6 +240,11 @@ def append(path, row, cols):
     locking.append_row(os.path.dirname(path) or ".", name, path, cols, row)
 
 def main():
+    if "--backfill" in sys.argv:
+        files, pods, adv = backfill()
+        print(f"  backfill: {files} saved responses read; {pods} cassette row(s), "
+              f"{adv} advice row(s) written")
+        return 0
     # --from-file lets the parser be developed and re-run against a saved
     # response. The API is rate-limited to once or twice a day, so a parser
     # change must never require spending a call to test it.
@@ -102,15 +295,22 @@ def main():
     # from CYA's measureTime worked only because CYA happens to be a lab measure;
     # if WaterGuru ever moves CYA to the pod, that would start dating lab rows by
     # a daily reading and silently create one lab row per day.
-    lab_time = wb.get("labResultsTime") or meas.get("CYA", {}).get("measureTime", "")
-    wrote_lab = False
-    if lab_time:
-        lab = {"measured": lab_time, "fetched": daily["fetched"]}
-        for t, col in LAB.items():
-            lab[col] = val(meas[t]) if t in meas else ""
+    #
+    # AND ONE ROW PER MEASUREMENT TIME, each holding only what was measured
+    # then. MEASURED 2026-12-09: a new cassette tested alkalinity, calcium,
+    # stabiliser and the saturation index at the pod (22:55Z) while salt,
+    # phosphates, copper and iron still dated from the 24 Oct mailed sample.
+    # Every lab row was dated by labResultsTime -- 24 Oct -- so the new results
+    # read as that row again and were dropped as already recorded. Stamping
+    # salt with the new time instead would fabricate a fresh salt reading,
+    # which the docstring above forbids. best_lab() reads all rows, newest per
+    # measure, so a row with blanks hides nothing.
+    wrote = []
+    for lab in lab_rows(wb, meas, daily["fetched"]):
         # Same read-inside-the-lock as the pod row above.
-        wrote_lab = locking.append_if_new(DATA, "lab", lab_path, lab_cols,
-                                          lab, "measured")
+        if locking.append_if_new(DATA, "lab", lab_path, lab_cols, lab, "measured"):
+            wrote.append(lab["measured"][:10])
+    wrote_lab = bool(wrote)
 
     # WaterGuru publishes the targets it judges this pool against. They are a
     # third opinion alongside our computed bands and Leslie's stated salt range,
@@ -140,12 +340,16 @@ def main():
         if not same_as_last(tgt_path, tgt, tgt_cols):
             locking.append_locked(tgt_path, tgt_cols, tgt)
 
+    wrote_pod, n_adv = record_pod_and_advice(d, daily["fetched"])
+
     body = wb.get("waterBody", {})
     print(f"  measured {daily['measured'][:16]}  FC {daily['free_cl']}  pH {daily['ph']}  "
           f"temp {daily['water_temp']}F  status {daily['status']}")
     if daily["alerts"]: print(f"  alerts: {daily['alerts']}")
     print(f"  pod row: {'written' if wrote_reading else 'already recorded'}")
-    print(f"  lab row: {'written (' + lab_time[:10] + ')' if wrote_lab else 'already recorded'}")
+    print(f"  lab row: {'written (' + ', '.join(wrote) + ')' if wrote_lab else 'already recorded'}")
+    print(f"  cassette row: {'written' if wrote_pod else 'unchanged'} · "
+          f"vendor advice: {n_adv} new")
     print(f"  vendor targets: FC {tgt['free_cl']} · pH {tgt['ph']} · TA {tgt['ta']} · "
           f"CH {tgt['ch']} · CYA {tgt['cya']} · salt {tgt['salt']}")
     print(f"  pool: {body.get('sizeGallons')} gal · {body.get('userCl')} · "

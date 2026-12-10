@@ -90,6 +90,13 @@ STACK=@@STACK@@
 # no [weather] coordinates in config.toml exits 0 having sent nothing.
 20 10 * * * root $STACK/poolhound/collect.sh weather >> $POOLHOUND_LOG 2>&1
 
+# Is a newer poolhound published? One GET to api.github.com for the newest
+# release of `[updates] repo` -- which is EMPTY unless deploy/install.sh set it
+# from a public GitHub checkout, and then this exits 0 having sent nothing. The
+# answer is stored for the Collection tab; the request reveals this server's
+# address to GitHub once a day, and `[updates] check = false` stops it.
+35 11 * * * root $STACK/poolhound/collect.sh updates >> $POOLHOUND_LOG 2>&1
+
 # Health and notifications: has a collector stopped, is the chemistry badly out,
 # did a heater come on.
 */30 * * * * root $STACK/poolhound/collect.sh watch --quiet >> $POOLHOUND_LOG 2>&1

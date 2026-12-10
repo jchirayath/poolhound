@@ -159,6 +159,7 @@ SEAMS = [
       "corrections.py": "parses its own append-only log",
       "watch.py": "parses its own state file",
       "schedule.py": "parses its own state file",
+      "access.py": "parses the stamps it writes in access-roles.json",
       "syncdefs.py": "parses the update stamps it and schedule.py write; "
                      "a stamp with no zone is read as UTC"}),
 

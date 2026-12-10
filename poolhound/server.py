@@ -68,6 +68,7 @@ from . import audit
 from . import aqualink
 from . import headers as HDR
 from . import switchlog
+from . import weather
 
 # The page retries a write once, with a fresh token, when a refusal says this;
 # checks_review_integration holds the page's pattern to the wording here.
@@ -172,12 +173,26 @@ for _h in PUBLIC_HOSTS:
 # sibling container gets 'anonymous'.
 PROXY_AUTH_HEADER = "X-Poolhound-Proxy-Auth"
 PROXY_SECRET = os.environ.get("POOLHOUND_PROXY_SECRET", "").strip()
+# TUNNEL MODE ONLY (deploy/compose.tunnel.yml sets it). Every request then
+# reaches Caddy from the one cloudflared container, so the right-most
+# forwarded address -- what client_key() reads -- is the tunnel, for everyone,
+# and the per-client limits become one shared bucket. Caddy there trusts the
+# pinned tunnel subnet alone, takes the visitor from CF-Connecting-IP and
+# forwards "<visitor>, <cloudflared>"; from any other peer it forwards one
+# entry, the peer. So the visitor is the left of EXACTLY two, and only then.
+TUNNEL_CLIENT_HOP = os.environ.get("POOLHOUND_TUNNEL_CLIENT_HOP", "").strip() == "1"
 
 IDENTITY_HEADERS = ("X-MS-CLIENT-PRINCIPAL-NAME",   # Azure App Service Easy Auth
                     "X-Forwarded-Email",            # oauth2-proxy
                     "X-Forwarded-User",
                     "X-Auth-Request-Email",
                     "X-Auth-Request-User")          # no email claim (GitHub, some Authelia)
+
+# THE PROVIDER'S ROLES, as oauth2-proxy passes them with --set-xauthrequest and
+# --oidc-groups-claim=roles. Read by roles() under the same trust as the
+# identity above, and stripped from every client by the vhost. access.py maps
+# them to levels; see "provider roles" there.
+GROUPS_HEADER = "X-Auth-Request-Groups"
 
 # AGENT_TOKEN_FILE USED TO BE DECLARED HERE, and the lookup with it — see
 # vault.TOKEN_FILE. It was an absolute path POOLHOUND_VAULT does not move,
@@ -560,9 +575,33 @@ SETTABLE = {
     # assistant.endpoint_problem, which ask() applies again on every call.
     "ai_base_url":      ("ai", "base_url", lambda v: _ai_url(v)),
     "ai_model":         ("ai", "model", lambda v: _token(v, 128)),
+    # The pool's AVERAGE depth, for when no shape has been traced: it is what
+    # turns a drain's inches into the share of water replaced. A traced shape
+    # wins over it (render.py), because a trace measured what this guesses.
+    "average_depth_ft": ("pool", "average_depth_ft",
+                         lambda v: CLEAR if str(v).strip() == "" else
+                         (float(v) if 1 <= float(v) <= 15 else None)),
     "pump_watts":       ("pool", "pump_watts",
                          lambda v: CLEAR if str(v).strip() == "" else
                          (float(v) if 0 < float(v) <= 10000 else None)),
+    # WHERE THE POOL IS, as a person knows it. Stored as typed, and turned into
+    # the [weather] latitude and longitude by save_settings(), which asks the
+    # weather source's own geocoder -- see weather.geocode() for what is sent
+    # and what is kept. Blank clears the code and leaves the coordinates alone:
+    # withdrawing the convenience is not the same request as stopping weather.
+    "weather_postal":   ("weather", "postal_code",
+                         lambda v: CLEAR if str(v).strip() == "" else
+                         (str(v).strip().upper()
+                          if weather.POSTAL_RE.match(str(v).strip()) else None)),
+    "weather_country":  ("weather", "country",
+                         lambda v: (str(v).strip().upper() or "US")
+                         if weather.COUNTRY_RE.match(str(v).strip().upper() or "US")
+                         else None),
+    # Whether bin/updates asks GitHub for the newest release. Only a switch:
+    # the repository it asks about is written by deploy/install.sh from the
+    # checkout's origin, never through this endpoint, because a page that could
+    # set it could point the daily request anywhere.
+    "updates_check":    ("updates", "check", _bool),
     "kwh_cost":         ("power", "kwh_cost",
                          lambda v: CLEAR if str(v).strip() == "" else
                          (float(v) if 0 < float(v) < 100 else None)),
@@ -677,6 +716,11 @@ WHY = {
                 "— every dose figure is computed through it",
     "pump_watts": "the pump's rated draw must be between 1 and 10,000 watts "
                   "(leave it empty if you do not know it)",
+    "average_depth_ft": "the average depth must be between 1 and 15 feet "
+                        "(leave it empty if a shape is traced or you do not know)",
+    "weather_postal": "the postal code is 2 to 10 letters, digits, spaces or "
+                      "hyphens (leave it empty to keep the location as it is)",
+    "weather_country": "the country is a two-letter code, such as US",
     "kwh_cost": "the electricity price must be above 0 and under 100 per kWh "
                 "(leave it empty if you do not know it)",
     **{name: "a chemical price must be above 0 and under 1,000 per gallon or "
@@ -754,6 +798,10 @@ _MISSING = object()
 
 def toml_value(v):
     if isinstance(v, bool):  return "true" if v else "false"
+    # A list of names, for [access] written by poolhound.grant. Each element
+    # goes through the string path below, so the escaping is the same one.
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(toml_value(str(x)) for x in v) + "]"
     if isinstance(v, (int,)): return str(v)
     if isinstance(v, float):
         if not math.isfinite(v):
@@ -2469,11 +2517,13 @@ def save_maintenance(data, cfg, who):
                       f"YYYY-MM-DDTHH:MM. Leave it empty to mark it as now.")
     try:
         row = equipment.record(task, cfg, by=who,
-                               note=_s(data.get("note")).strip(), at=when)
+                               note=_s(data.get("note")).strip(), at=when,
+                               inches=_s(data.get("inches")).strip())
     except ValueError as e:
         return None, str(e)
     audit.record("maintenance", row["task"],
                  equipment.TASKS[row["task"]] + f" at {row['ts']}"
+                 + (f", {row['inches']} in" if row.get("inches") else "")
                  + (f" — {row['note']}" if row["note"] else ""),
                  by=who, cfg=cfg, id=row["id"])
     return {"marked": row}, None
@@ -2618,6 +2668,31 @@ def save_settings(data, cfg):
             gal = combined_volume(pool_only, spa_only or 0, shares)
             updates[("pool", "volume_gallons")] = float(gal)
             derived["pool.volume_gallons"] = float(gal)
+
+    # A NEW POSTAL CODE MOVES THE WEATHER, and only a place the geocoder can
+    # vouch for is allowed to. Looked up before anything is written, so a code
+    # that matches nowhere refuses the whole save -- the same all-or-nothing as
+    # a bad field -- rather than storing a code beside coordinates for
+    # somewhere else. Asked only when the code or country CHANGED (the browser
+    # posts the whole form on every save) or no coordinates exist yet.
+    postal = updates.get(("weather", "postal_code"))
+    if postal is not None and postal is not CLEAR:
+        wx = cfg.get("weather") or {}
+        was_country = str(wx.get("country") or "US").upper()
+        country = updates.get(("weather", "country")) or was_country
+        if (postal != str(wx.get("postal_code") or "").upper()
+                or country != was_country
+                or wx.get("latitude") in (None, "")):
+            try:
+                lat, lon, place = weather.geocode(postal, country)
+            except ValueError as e:
+                return None, f"nothing was saved — weather_postal: {e}"
+            updates[("weather", "latitude")] = lat
+            updates[("weather", "longitude")] = lon
+            updates[("weather", "place")] = place or postal
+            derived["weather.place"] = place or postal
+            derived["weather.latitude"] = lat
+            derived["weather.longitude"] = lon
 
     edit_toml(cfg["_source"], updates)
     out = {"saved": {f"{s}.{k}": ("(cleared)" if v is CLEAR else v)
@@ -3111,6 +3186,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 (self.headers.get(PROXY_AUTH_HEADER) or "").strip(), PROXY_SECRET))
         if through_proxy:
             xff = [p.strip() for p in (self.headers.get("X-Forwarded-For") or "").split(",")]
+            if TUNNEL_CLIENT_HOP and len(xff) == 2 and xff[0] and xff[1]:
+                return xff[0][:64]
             if xff and xff[-1]:
                 return xff[-1][:64]
         return peer
@@ -3211,6 +3288,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return False
         want = vault.pod_read_token()
         return bool(want) and same_secret(got[7:].strip(), want)
+
+    def roles(self):
+        """The identity provider's roles for this request, or ().
+
+        Believed exactly as far as the identity is: only when whoami() names a
+        person, which it does only for a request that passed the proxy check.
+        A request the proxy did not vouch for has its role header ignored the
+        same way its identity header is -- the vhost strips both from every
+        client, and a sibling container fails the secret.
+        """
+        if not self.signed_in():
+            return ()
+        return access.parse_roles(self.headers.get_all(GROUPS_HEADER) or ())
+
+    def may(self, route, cfg):
+        """access.may() for whoever this request is, with its roles."""
+        return access.may(self.whoami(), route, cfg, self.roles())
 
     def signed_in(self):
         """Did a proxy vouch for a person?
@@ -3413,7 +3507,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             # itself — the record of who did what. A table that declares a
             # permission nothing enforces is worse than no table, because the
             # next person reads it and believes it.
-            ok, need, have = access.may(self.whoami(), "/api/export", config.load())
+            ok, need, have = self.may("/api/export", config.load())
             if not ok:
                 return self._json(403, {"error": f"this needs {need} access and "
                                                  f"you have {have}",
@@ -3485,7 +3579,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 # above is the boundary; this is courtesy, and the page is one
                 # file for everybody so it has to be asked for at runtime.
                 _cfg = config.load()
-                body["role"] = access.role(who, _cfg)
+                # The roles the identity provider presented, read the same
+                # way every gate reads them, and RECORDED here -- every open
+                # page polls this route -- so a schedule firing with nobody
+                # present is judged by what the directory last said
+                # (access.remembered). Only for a person: the console and
+                # anonymous hold no roles to remember.
+                _roles = self.roles()
+                if self.signed_in():
+                    access.remember(who, _roles, _cfg)
+                body["role"] = access.role(who, _cfg, _roles)
+                body["roles"] = [r for r in _roles
+                                 if r.strip().lower() in access.role_map(_cfg)]
                 body["access_policy"] = access.configured(_cfg)
                 body["agents"] = QUEUE.agents_connected
                 body["agent_revision"] = getattr(QUEUE, "agent_revision", None)
@@ -3535,7 +3640,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/rows", _cfg)
+            ok, need, have = self.may("/api/rows", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3587,7 +3692,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/schedules", _cfg)
+            ok, need, have = self.may("/api/schedules", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3600,7 +3705,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/notify-pause", _cfg)
+            ok, need, have = self.may("/api/notify-pause", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3612,7 +3717,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/scenes", _cfg)
+            ok, need, have = self.may("/api/scenes", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3628,7 +3733,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/panel-schedules", _cfg)
+            ok, need, have = self.may("/api/panel-schedules", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3657,7 +3762,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if PUBLIC_HOST and not self.signed_in():
                 return self._json(401, {"error": "sign-in required"})
             _cfg = config.load()
-            ok, need, have = access.may(self.whoami(), "/api/commands", _cfg)
+            ok, need, have = self.may("/api/commands", _cfg)
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",
@@ -3950,7 +4055,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # route nobody has classified needs admin, so a new endpoint is shut
         # until somebody opens it rather than open until somebody remembers.
         if not public_route:
-            ok, need, have = access.may(self.whoami(), route, config.load())
+            ok, need, have = self.may(route, config.load())
             if not ok:
                 return self._json(403, {
                     "error": f"this needs {need} access and you have {have}",

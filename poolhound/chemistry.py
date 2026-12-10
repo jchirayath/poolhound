@@ -1260,11 +1260,9 @@ def _panel(public):
         lab      = rows("lab.csv")        # WaterGuru — mailed-in sample, their lab
         leslies  = rows("leslies.csv")    # Leslie's — bench photometer, in store
         manual   = rows("manual.csv")     # a kit, strips, another store
-        wg_lab   = newest(lab)
         photo    = newest(leslies)
-        byhand   = newest(manual)
-        LAB      = best_lab((wg_lab, "WaterGuru"), (photo, "Leslie's"),
-                            (byhand, "By hand"))
+        LAB      = best_lab((lab, "WaterGuru"), (photo, "Leslie's"),
+                            (manual, "By hand"))
         latest = dict(newest(readings))
         latest.update({k: v["value"] for k, v in LAB.items()})
     TG = targets(LAB, POOL.get("sanitiser"), photo.get("sanitizer", ""))

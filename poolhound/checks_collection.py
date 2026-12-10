@@ -121,8 +121,8 @@ STALE_CADENCE_LINES = [
     # the launchd rows for a workstation collection that no longer exists.
     '("/etc/cron.d/poolhound", "WaterGuru pull", "daily 14:00", "the server"),',
     '("/etc/cron.d/poolhound", "Leslie\'s pull", "daily 14:05", "the server"),',
-    '("net.aspl.poolhound-waterguru", "WaterGuru pull", "daily 14:00", "this Mac"),',
-    '("net.aspl.poolhound-leslies", "Leslie\'s pull", "daily 14:05", "this Mac"),',
+    '("com.example.poolhound-waterguru", "WaterGuru pull", "daily 14:00", "this Mac"),',
+    '("com.example.poolhound-leslies", "Leslie\'s pull", "daily 14:05", "this Mac"),',
     # help.py, the compact drawing: one summary line.
     '''a('<text class="a-s" x="732" y="570">pulled once a day — 14:00 and 14:05</text>')''',
     # help.py, the detailed drawing's <desc> -- what a screen reader is read,

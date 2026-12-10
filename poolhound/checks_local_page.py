@@ -12,6 +12,7 @@ showed until the app was killed. It reloads itself when it has been away an
 hour or on screen twelve, and never while it is in the middle of something.
 """
 import os
+import re
 
 from .checks_pumpspeed import _local_page
 from .selftest import check, skipped
@@ -62,21 +63,33 @@ def t_poolhound_local_reloads_but_never_mid_task():
 # WHAT MAY DIFFER between the page checked here and the page the Pi serves:
 # the household's own names for it, line for line, and the note at the top of
 # this copy saying what it is. Nothing else -- every other line is code.
+# @@PI@@ is the Pi's own name, read from the installed copy's <title> rather
+# than written here: this repository is publishable and the Pi's hostname is a
+# fact about one household.
 LOCAL_PAGE_BRANDING = (
-    ("<title>poolhound local — pool &amp; spa</title>", "<title>Pool — homehub</title>"),
+    ("<title>poolhound local — pool &amp; spa</title>", "<title>Pool — @@PI@@</title>"),
     ('  <div class="mark"><b>poolhound</b><span> local · jandy pda-6</span></div>',
      '  <div class="mark"><b>pool</b><span> / jandy pda-6</span></div>'),
-    ('  <a class="back" href="/">← home</a>', '  <a class="back" href="/">← homehub</a>'),
+    ('  <a class="back" href="/">← home</a>', '  <a class="back" href="/">← @@PI@@</a>'),
     ('<footer><div class="wrap">poolhound local · commands sent by device ID</div></footer>',
-     '<footer><div class="wrap">homehub · pool control · commands sent by device ID</div></footer>'),
+     '<footer><div class="wrap">@@PI@@ · pool control · commands sent by device ID</div></footer>'),
 )
-# The installed copy lives in the homehub repository (its caddy/site/pool.html
-# is what provision.sh puts on the Pi). Elsewhere, name it.
-INSTALLED_LOCAL_PAGE = os.environ.get("POOLHOUND_INSTALLED_LOCAL_PAGE",
-                                      "~/code/homehub/caddy/site/pool.html")
+_PI_TITLE = re.compile(r"<title>Pool — ([^<]{1,64})</title>")
 
 
-def _as_installed(reference):
+def _installed_page():
+    """The Pi's configuration repository's copy (its caddy/site/pool.html is
+    what its provisioning puts on the Pi): POOLHOUND_INSTALLED_LOCAL_PAGE, or
+    the one checkout beside this one that holds such a file. None if neither."""
+    named = os.environ.get("POOLHOUND_INSTALLED_LOCAL_PAGE")
+    if named:
+        return os.path.expanduser(named)
+    import glob
+    found = sorted(glob.glob(os.path.expanduser("~/code/*/caddy/site/pool.html")))
+    return found[0] if len(found) == 1 else None
+
+
+def _as_installed(reference, pi="@@PI@@"):
     """The reference page with the installed copy's branding, and without the
     note that says what the reference copy is."""
     lines = reference.split("\n")
@@ -84,13 +97,13 @@ def _as_installed(reference):
         start = next(i for i, l in enumerate(lines) if l.startswith("  WHAT THIS FILE IS."))
         end = next(i for i in range(start, len(lines)) if not lines[i].strip())
         del lines[start:end + 1]
-    mapping = dict(LOCAL_PAGE_BRANDING)
+    mapping = {a: b.replace("@@PI@@", pi) for a, b in LOCAL_PAGE_BRANDING}
     return "\n".join(mapping.get(l, l) for l in lines)
 
 
 def t_the_pi_serves_the_page_these_checks_read():
     """Every check of poolhound local reads deploy/poolhound-local.html; the Pi
-    serves homehub's caddy/site/pool.html, and each is changed by hand in its
+    serves its configuration repository's caddy/site/pool.html, and each is changed by hand in its
     own repository. They agreed when this was written -- but a fix that landed
     in one and not the other would pass every check here while the Pi went on
     serving the page without it. Compared line for line, with only the
@@ -98,18 +111,20 @@ def t_the_pi_serves_the_page_these_checks_read():
     import difflib
     from . import config
     ref = os.path.join(config.root(), "deploy", "poolhound-local.html")
-    inst = os.path.expanduser(INSTALLED_LOCAL_PAGE)
+    inst = _installed_page()
     if not os.path.exists(ref):
         skipped("the Pi's copy of poolhound local", "deploy/ is not in this tree")
         return
-    if not os.path.exists(inst):
+    if not inst or not os.path.exists(inst):
         skipped("the Pi's copy of poolhound local",
-                f"no installed copy at {INSTALLED_LOCAL_PAGE} (set POOLHOUND_INSTALLED_LOCAL_PAGE)")
+                "no installed copy found (set POOLHOUND_INSTALLED_LOCAL_PAGE)")
         return
-    with open(ref, encoding="utf-8") as f:
-        want = _as_installed(f.read()).split("\n")
     with open(inst, encoding="utf-8") as f:
-        got = f.read().split("\n")
+        installed = f.read()
+    m = _PI_TITLE.search(installed)
+    with open(ref, encoding="utf-8") as f:
+        want = _as_installed(f.read(), m.group(1) if m else "@@PI@@").split("\n")
+    got = installed.split("\n")
     drift = [l for l in difflib.unified_diff(want, got, "reference, branded", "installed",
                                              n=0, lineterm="")
              if l[:1] in "+-" and not l.startswith(("+++", "---"))][:6]

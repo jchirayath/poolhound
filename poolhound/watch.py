@@ -1353,7 +1353,7 @@ def anomaly_inputs(cfg, samples=None, now=None):
     salt floor, the cleanings or what the household limit did."""
     from . import equipment as _eq, schedule as _sch
     les = rows("leslies.csv")
-    LAB = best_lab((newest(rows("lab.csv")), "WaterGuru"), (newest(les), "Leslie's"))
+    LAB = best_lab((rows("lab.csv"), "WaterGuru"), (newest(les), "Leslie's"))
     TG = targets(LAB, (cfg.get("pool") or {}).get("sanitiser"),
                  newest(les).get("sanitizer", ""))
     try:

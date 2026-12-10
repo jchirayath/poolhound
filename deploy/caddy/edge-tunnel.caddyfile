@@ -1,0 +1,34 @@
+# TUNNEL MODE ONLY: the first lines of the vhost's route, spliced in by
+# poolhound.caddy's `import /etc/caddy/edge/*.caddyfile`. compose.tunnel.yml
+# mounts this file there; nothing else does, so in every other deployment that
+# glob matches nothing and the vhost is exactly what it was.
+#
+# ── 1. A VISIT THAT DID NOT ARRIVE OVER HTTPS IS SENT BACK, BEFORE ANY SIGN-IN
+# In this mode Caddy itself serves http, so its automatic http→https redirect
+# is gone, and a browser that reached Cloudflare over plain http would be
+# challenged for the password -- and send it, and the session cookie -- across
+# the internet in clear. Cloudflare says which scheme the visitor used in
+# Cf-Visitor. It is believed ONLY from the tunnel network (and from loopback,
+# which is a `docker exec` into this container: install.sh's own probes),
+# because anything else on the docker bridge can send the header too. Every
+# other request gets a 308 to https, built from a literal `https` and never
+# from {scheme}, which is `http` on every request here. Cloudflare's "Always
+# Use HTTPS" (DEPLOY.md) does this at the edge; this is the backstop that does
+# not depend on a dashboard setting.
+@not_https_visit not {
+	remote_ip {$POOLHOUND_TUNNEL_CIDR} 127.0.0.1/32
+	# {"scheme":"https"}; the http visitor's {"scheme":"http"} has no "https".
+	header Cf-Visitor *https*
+}
+redir @not_https_visit https://{host}{uri} 308
+
+# ── 2. WHO THE VISITOR IS, FOR poolhound's PER-CLIENT LIMITS
+# Every request reaches Caddy from the one cloudflared container. Caddyfile.tunnel
+# trusts the pinned tunnel subnet alone and reads the visitor from
+# CF-Connecting-IP, which Cloudflare sets itself; {client_ip} is that address
+# for a request from the tunnel, and the peer's own address for any other.
+# reverse_proxy then keeps this value for a trusted peer and appends the peer,
+# so poolhound receives "<visitor>, <cloudflared>" -- and a single entry, the
+# peer, from anywhere else. server.client_key() reads the left one of exactly
+# two only when POOLHOUND_TUNNEL_CLIENT_HOP=1, which only this mode sets.
+request_header X-Forwarded-For {client_ip}

@@ -35,6 +35,7 @@ the code can be read, not run as a service for anyone else.
 | The Pi agent | `/api/agent/*` with a bearer token | push samples, acknowledge commands |
 | A sibling container | `poolhound:8787` directly, on the shared docker bridge | nothing, once `POOLHOUND_PROXY_SECRET` is set — see B2 |
 | The two labs, the AI provider | outbound only | to return data we parse defensively |
+| Cloudflare, in tunnel mode only | every request, decrypted at its edge before the tunnel carries it to Caddy | to carry it faithfully, which the owner accepts by choosing the mode — see B1′ |
 
 ## Trust boundaries
 
@@ -52,6 +53,62 @@ set, a per-page CSP whose digests come from the served bytes, and a check
 holding the vhost's copy to it in both directions. HSTS is the vhost's alone;
 it does **not** carry `preload`, which is a one-way commitment for the whole
 domain and a decision rather than a default.
+
+**B1′ · internet → Cloudflare → Caddy, in tunnel mode only.** A standalone
+install with no inbound ports (`deploy/compose.tunnel.yml`, offered by
+`install.sh` and DEPLOY.md's "No open ports?") puts Cloudflare in the path.
+`cloudflared` dials out, and Caddy publishes nothing and serves plain http to
+it on a docker network the two share. **Cloudflare terminates the visitor's
+TLS and is a party to every request**: it sees the pages, the readings, the
+basic-auth password each time a browser sends it, the session token, and the
+Pi's bearer token on every agent call. That is a trust decision the owner makes
+by choosing the mode, and DEPLOY.md says so where the mode is offered. The
+tunnel token is a credential for the hostname. Whoever holds it can serve
+that name, which means collecting the passwords typed into it. It lives in
+`deploy/.env` (0600, root), reaches cloudflared through its environment and
+never its command line, and a gate checks that the installer's prompt is
+silent and that no line that prints names it.
+*Mitigations:* the vhost and the auth snippet are unchanged, so the identity
+strips, the sign-in and the proxy secret stand in front of every request
+exactly as in B1. `cloudflared` is on a network poolhound is not on, so a
+tunnel pointed at `poolhound:8787` in the dashboard reaches nothing instead
+of skipping Caddy. The same gate holds both properties, and the overlay's
+`!reset` of Caddy's ports. Cloudflare Access in front is recommended as a
+second lock and never as a substitute; `/api/agent/*` must stay outside it.
+
+*Plain http in front of a password.* Caddy serves http in this mode, so its
+own http→https redirect is gone. A visitor who reached Cloudflare over plain
+http would be asked for the password and would send it, and the session
+cookie, in clear. `deploy/caddy/edge-tunnel.caddyfile`, imported as the first
+line of the vhost's route, sends a 308 to a literal `https://` for any request
+that is not both from the tunnel network (or loopback, which is a
+`docker exec`) and marked `https` by Cloudflare's `Cf-Visitor`. That happens
+before the strips and before any sign-in. The forward-auth snippet's return
+address names `https` instead of `{scheme}`. DEPLOY.md makes Cloudflare's
+"Always Use HTTPS" a step, and `install.sh --check` reports whether
+`http://<host>/` was redirected by Cloudflare (301), only by Caddy (308,
+warned), or not at all (failed). HSTS is still sent. Gated by
+`t_the_tunnel_sends_plain_http_back_before_any_sign_in`, and driven in CI.
+
+*Every visitor looked like one client.* Every request reaches Caddy from the
+one cloudflared container, so `client_key()`'s right-most `X-Forwarded-For`
+named the tunnel and the per-client limits became one shared bucket. The
+tunnel network's subnet is now pinned in `compose.tunnel.yml`. In this mode
+only, `Caddyfile.tunnel` trusts that exact range
+(`trusted_proxies static`, never `private_ranges`) and reads the visitor from
+`CF-Connecting-IP`. The edge snippet forwards `<visitor>, <cloudflared>`, and
+`POOLHOUND_TUNNEL_CLIENT_HOP=1` makes `client_key()` take the left of exactly
+two. Any other peer's `CF-Connecting-IP` is ignored and it arrives as one
+entry, its own address. The ordinary Caddyfile trusts nothing, and the
+normal-mode configuration adapts to byte-identical JSON. Gated by
+`t_only_the_tunnel_is_believed_about_the_client` and the `client_key` cases.
+*Residual:* a hand-set `TUNNEL_SUBNET` that overlaps another docker network
+makes docker refuse to start the stack, which is loud.
+
+*Not verified
+against a real tunnel* in CI, which cannot reach Cloudflare: what is tested is
+the composed configuration, Caddy's plain-http vhost, and the installer
+keeping the token out of its output.
 
 **B2 · Caddy → poolhound.** Identity is the `X-MS-CLIENT-PRINCIPAL-NAME`
 header. Caddy strips all five identity headers on the way in and oauth2-proxy
@@ -134,10 +191,29 @@ and never iterates rows, because "send a summary" is the instruction that grows
 into the house address. Open-Meteo (optional, off until `[weather]` names
 coordinates) is sent the pool's latitude and longitude **rounded to 0.1°**
 (about 11 km), the timezone and the measure names; no key, no identity.
+Settings may instead take a **postal code**, which is sent once, with a
+two-letter country, to the same vendor's geocoder (`weather.geocode()`) when it
+changes; only a result whose own postcode list holds the code is accepted, and
+what is kept is that place's centre rounded to 0.1° and its name.
 `weather.location()` is the only producer of a coordinate pair and returns the
 rounded one, `params()` rounds again, and the Collection tab prints the pair
 actually sent. Its responses are parsed defensively: units are checked against
 the ones asked for, and a mismatch refuses the run rather than storing it.
+
+And the **update check** (`bin/updates`, optional, off until `[updates] repo`
+names a repository): one unauthenticated GET a day to `api.github.com` for that
+repository's newest release, with a User-Agent naming the product and nothing
+else. Nothing about the pool is sent, but **GitHub learns the server's IP
+address once a day**, and that it runs poolhound. `deploy/install.sh` sets the
+repository only from a public github.com origin; the author's deployment,
+built from a private repository by `bootstrap-server.sh`, has none and sends
+nothing. `[updates] check = false`, a box in Settings, stops it. The reply is
+treated as untrusted: a redirect is followed only within `api.github.com`, the
+reply is read to a ceiling, the tag must be `vX.Y.Z` to be compared at all, and
+the release link reaches an href on `admin.html` only when it is
+`https://github.com/<repo>/releases/…` (`updates.release_url_ok()`). The line is
+on the private build alone, and `data-update="notice"` is on the public
+build's leak list.
 
 ## Abuse cases
 
@@ -145,7 +221,7 @@ the ones asked for, and a mismatch refuses the run rather than storing it.
 |---|---|---|---|
 | 1 | read this household's chemistry from the public page | build-time excision: the private panels are not in `index.html`, and the build asserts no address, token path or control endpoint survived | mitigated |
 | 2 | start the spa heater from the internet | B1 + B3; the server has no route to the panel | mitigated |
-| 3 | forge an identity and become admin | B2 — a proxy secret compared before any identity header is read, then the peer test | mitigated with `POOLHOUND_PROXY_SECRET` set; the deploy fails `--check` when it is not |
+| 3 | forge an identity, or a role, and become admin | B2 — a proxy secret compared before any identity header is read, then the peer test; the provider's role header (`X-Auth-Request-Groups`) is read only for a request that passed it, and the vhost strips it with the identity headers, which a gate checks for every header the server trusts | mitigated with `POOLHOUND_PROXY_SECRET` set; the deploy fails `--check` when it is not |
 | 4 | OOM the container with one upload | pixel ceiling before decode + a 2-slot semaphore | mitigated |
 | 5 | act above their role | `access.may()` at one choke point, deny-by-default, before the handler reads a byte | mitigated |
 | 6 | write a dose from another origin | Host + Origin + per-process token, all three, demonstrated against a real exploit | mitigated |
@@ -155,13 +231,16 @@ the ones asked for, and a mismatch refuses the run rather than storing it.
 | 10 | delete the history, or corrupt it with a bad write | `bin/backup`: a nightly dated tarball off the share, taken under the writers' own locks, written to a `.part` and renamed only after it is reopened and its `samples.csv` is no shorter than the last one's; 30 dailies, 8 weeklies and 12 monthlies kept. RPO 24h, RTO minutes | mitigated on this host. `POOLHOUND_BACKUP_OFFBOX` adds a second copy that survives losing the VM, refuses a destination on the same filesystem by `st_dev`, and is graded by `--check`; it is **not set on this deployment** |
 | 11 | run script in the owner's browser via a lab's error text | `/api/refresh` hands the page a collector's own last line, including vendor error bodies and stderr; it is rendered with `textContent`/`createTextNode` and the whole block is asserted free of `innerHTML`. **And now a second layer**: the policy names each page's one inline script by SHA-256 digest, taken from the bytes being served, so `script-src 'unsafe-inline'` is gone and `script-src-attr 'none'` refuses an event-handler attribute outright | mitigated — a working payload was demonstrated against the pre-fix page, and `bin/drive` reads the browser's own console back to prove the policy matches the page |
 | 12 | escape the container to root on the host | a backup filename chosen inside the bind mount used to be interpolated into `sudo sh -c`; the name is now never re-parsed and only an integer comes back. **And a symlink planted on the share**: root's cron `record()` and bootstrap's seed of `config.toml` wrote onto the share with plain redirections and `cp`, which follow a link the container can create. Both now write as uid 1010 through a temp name and a rename, refuse a linked directory, and the share is mounted without `mfsymlinks`; `checks_review_deploy` scans every `deploy/*.sh` for a root write into `/mnt/poolhound` | mitigated — a host provisioned before 2026-11 keeps `mfsymlinks` in its fstab until it is edited, and `--check` fails until then |
-| 14 | schedule the heater for 03:00 — someone with `operate` arranging, now, for the pool to do something later when nobody is watching | a schedule is a deferred press, and gets nothing a press does not: it is created only by `operate` (the level that switches the heater directly), validated against `commands.py` when it is made, audited at creation in `audit.csv` with who made it, and issued at its time through `server.command()` — the same validation, rate limit, audit row and agent Guard as a button, recorded as `schedule`. The author's level is asked again, not inherited from creation: somebody dropped from `[access]` does not keep a standing instruction to light the heater each evening — the server withdraws the schedule, records it and sends an alert (serious when it was an OFF, since then something will not stop), and the withdrawal reaches the Pi, which runs the schedules, at the next sync. While the server cannot reach the Pi the withdrawal waits, so a demotion takes effect when the link is back, not at the next firing. The list is served to everybody who can see the controls (`view`), on the Control tab, with who set each one. And the **household max-on** (`[schedule.max_on]`, spa heater at 3 h, pool heater at 12 h and spa mode at 5 h by default) reads what the panel reports and switches it off whoever started it, and cannot be cancelled from the page. An ON more than fifteen minutes overdue is recorded as missed, never run late; an OFF found overdue is recorded as missed AND sent, as a retried automatic off, and an automatic off handed over by the server is rebuilt from the device rather than trusted (`schedule.clean_autooff`) | mitigated — the residual is that a schedule is visible only to somebody who looks; the 03:00 heater still lights, for at most the max-on limit, with a `came on` alert from `bin/watch` if equipment alerts are on |
+| 14 | schedule the heater for 03:00 — someone with `operate` arranging, now, for the pool to do something later when nobody is watching | a schedule is a deferred press, and gets nothing a press does not: it is created only by `operate` (the level that switches the heater directly), validated against `commands.py` when it is made, audited at creation in `audit.csv` with who made it, and issued at its time through `server.command()` — the same validation, rate limit, audit row and agent Guard as a button, recorded as `schedule`. The author's level is asked again, not inherited from creation: somebody dropped from `[access]` does not keep a standing instruction to light the heater each evening — the server withdraws the schedule, records it and sends an alert (serious when it was an OFF, since then something will not stop), and the withdrawal reaches the Pi, which runs the schedules, at the next sync. While the server cannot reach the Pi the withdrawal waits, so a demotion takes effect when the link is back, not at the next firing. Somebody whose standing is an identity-provider role is judged by the roles they last presented (`access.remembered`): a role removed in the directory withdraws their schedules the next time they open the page, not before — remove them from the list as well, and delete the schedules, to withdraw at once. The list is served to everybody who can see the controls (`view`), on the Control tab, with who set each one. And the **household max-on** (`[schedule.max_on]`, spa heater at 3 h, pool heater at 12 h and spa mode at 5 h by default) reads what the panel reports and switches it off whoever started it, and cannot be cancelled from the page. An ON more than fifteen minutes overdue is recorded as missed, never run late; an OFF found overdue is recorded as missed AND sent, as a retried automatic off, and an automatic off handed over by the server is rebuilt from the device rather than trusted (`schedule.clean_autooff`) | mitigated — the residual is that a schedule is visible only to somebody who looks; the 03:00 heater still lights, for at most the max-on limit, with a `came on` alert from `bin/watch` if equipment alerts are on |
 | 13 | read a credential out of an append-only record | `runlog` takes `by` and `cfg` keyword-only, and `_safe_by()` records anything that is not a `str` as its TYPE rather than its contents | mitigated — the config dict reached that column for two nightly runs |
 | 14 | locate the house from what the weather collector sends | the coordinates are rounded to 0.1° inside `weather.location()` before any caller sees them, re-rounded in `params()`, and the rounded pair is what the Collection tab, the raw file and `weather.csv` record; `checks_weather` proves a precise pair cannot reach the request | mitigated — Open-Meteo learns an ~11 km square and the request's source IP, which is the server's, not the house's |
 | 15 | rewrite the panel's own programs — a schedule that keeps running when everything else is down | a `program` command is a press: `operate`, validated by `commands.py` on the server and again on the Pi, rate-limited, audited with who made it, and held to a 180 s cooldown by the Guard. The server refuses a device the Pi's last report does not show with exactly one program. AqualinkD's patch accepts the change only as an HTTP PUT and never over its websocket, so a page in a browser on the house LAN cannot fire one (a cross-site PUT needs a preflight AqualinkD never grants); it checks every key press against what the panel redraws and reports what the panel holds afterwards, not what was asked. Only ON and OFF times can be changed — not a program's days, and no program can be added or deleted | mitigated — the residual is AqualinkD's own: it has no authentication, so anything on the LAN that can send a PUT can change a program, exactly as it can already switch the heater |
 | 16 | bundle a heater into one tap, so it is lit with less thought than a single press | a scene adds no control: each step is an ordinary command through `server.command()` — validated, rate-limited (12 a minute covers a 10-step scene), audited as whoever ran it, and refused by the Pi's Guard like a press. Saving one needs `operate`, the level that switches the heater directly. The page's Run asks first and says plainly when a gas heater is in it. Steps run in a fixed order (pump before heater) and stop at the first refusal, so a heater is not started after its pump was refused. The household max-on applies to whatever a scene started | mitigated — a scene makes a heater as easy to start as one tap, which is what was asked for; the max-on limit and the audit are what stand behind it |
 | 17 | rewrite AqualinkD's cron file — lines that run as root on the Pi | from poolhound, a `cron` command is a press (`operate`, validated on the server and the Pi, rate-limited, audited as a count) whose every field is rebuilt by `commands.cron_entry()` from known parts: integer hour and minute, days from a fixed set, the url built from a switch this code knows, the value 0 or 1, a heater only off. It names the list it replaces, so it cannot wipe an edit made in AqualinkD meanwhile, and a list holding anything the page cannot show is not editable here. **Stock AqualinkD 3.1.0 was open to this from any web page** in the house: `/api/schedules/set` took any method, a GET emptied the file, a text/plain POST could add a root command, and an overlong field overflowed a stack buffer. The patch accepts it over HTTP only as a PUT, bounds every copy and refuses the whole save unless every field is in the shape AqualinkD writes (verified on the live Pi, 2026-10-10) | mitigated — the residual is AqualinkD's own: its websocket accepts a save from any site, now limited to well-formed lines, which can switch equipment on a timetable exactly as the websocket can already switch it now. **And a cron line that switches the spa or the filter pump ON can light a heater that is already enabled**, with nothing watching: the heater is never switched on by cron, but water flowing past an enabled one fires it, and toggling the pump or spa from cron cycles the burner faster than the heater's own 300 s cooldown. poolhound's own presses get the heater's cooldown on the pump and spa while the panel reports a heater enabled (`commands.HEATER_FLOW`), and the household max-on watches both heaters; cron's lines get neither, because the agent never sees them |
 | 18 | make or change a schedule from the house network with no sign-in — poolhound local can light the heater at 03:00 | poolhound local's edits go to the agent on the Pi's loopback through its own web server, and only with an `X-Poolhound-Local` header and a JSON body, so a browser sends them from no other site without a CORS preflight the agent never grants, and only to a Pi reached by its address, `localhost` or a `.local` name, so a site rebound to the Pi's address (DNS rebinding) is refused by the name it asked for. One local scene runs at a time. What it saves is held to the same rules as the app's (`scenes.clean`, `schedule.create`): only known devices and values, an ON never run more than 15 minutes late, the household max-on watching what the panel reports. It is recorded as `door:pool.html`, synced to the server, shown on Pool control with every other schedule and audited there. The page never shows who made anything (a signed-in address is shown as "poolhound app") | accepted — anyone on the house network can already light the heater at once through AqualinkD, with no sign-in; a schedule is the same power, later and visible. The server's `[access]` list does not apply to the house network, so a schedule made there is never withdrawn |
+| 19 | use the off-site backup key — a NEW way into the server, by ssh, for any install that runs `install.sh --add-backup-key` — for anything but fetching backups | the key is written to a root-owned `authorized_keys` (the user cannot edit the line that pins it) as `command="/usr/local/libexec/poolhound-backup-serve",restrict`: sshd runs that script whatever the client asks, and `restrict` refuses a pty and every kind of forwarding. The script (`deploy/backup-serve.sh`, root-owned, a copy rather than the checkout's file) matches the request against `list`, `get NAME` and `ack NAME` and nothing else, never through a shell or `eval`, and NAME must be exactly `poolhound-YYYYMMDD-HHMMSS.tgz` and not a link — the backup directory is the container's to write (abuse case 12). It runs as `poolhound-backup`, a system user with no password (`*`), no sudo, and only gid 1010 — the group that owns the backup directory — to read with. `ack` writes one root-owned file, `/var/lib/poolhound/status/offsite-pull`, whose contents alone its group may write: it cannot be swapped for a link, its mtime can only be set to now, and `install.sh --check` believes the name in it only in that same shape. The key line itself is matched whole before it is written, so a comment cannot smuggle in options of its own. `checks_offsite` drives the real script with every refusal | mitigated — the residual is the backups themselves: whoever holds the private key can read every tarball, which holds `config.toml` (the house address, the credential paths) and `audit.csv` (every identity). The key file is the secret; a passphrase-less key is what a schedule needs. A link swapped in between the script's test and its `cat` reaches only what that unprivileged user could already read. Remove a key by deleting its line from `/var/lib/poolhound/backup-home/.ssh/authorized_keys` |
+| 20 | get a stranger's server to run an image that is not the code they cloned, by pushing to the GitHub package or by answering for `ghcr.io` | `install.sh` pulls a published image only after `cosign verify-attestation` has accepted its signed SLSA provenance: issued through Sigstore to a GitHub Actions run of the clone's own repository's `.github/workflows/image.yml`, on `main` or a `v*` tag, for the checkout's full commit (`--certificate-github-workflow-sha`, and the statement's `gitCommit` read back), naming exactly one image digest. That digest is verified again on its own and is the only thing pulled, run or tagged, so a tag moved afterwards changes nothing. The image's `/app/REVISION` is read only from the verified image; by itself it proves nothing. No cosign, no attestation (the workflow builds nothing in a private repository), a dirty tree, or anything ambiguous: it builds from the checkout, as it always did, and says why. `checks_review_deploy` holds the order (no docker step before both verifications, and every one by digest) with breakers | mitigated — the residual is trust in GitHub (its Actions OIDC issuer, the repository owner's account) and in Sigstore's public instance: the trust `git clone` from GitHub already asks for, plus Sigstore. cosign is the operator's to install; `install.sh` never fetches it |
+| 21 | learn which households run poolhound, or point the owner at a malicious "update" | the update check is off unless `[updates] repo` is set, and only `install.sh` sets it, from a public github.com origin; it reveals the server's IP to GitHub once a day and is switched off in Settings. The notice names a release and links only to that repository's release page on github.com; the command it shows is the fixed `git pull && sudo ./deploy/install.sh`, never text from the reply | accepted — GitHub sees one request a day from the server; anyone who controls the configured repository already controls what `git pull` installs |
 
 ## Open items
 
@@ -194,6 +273,14 @@ the ones asked for, and a mismatch refuses the run rather than storing it.
    * nothing outside that machine notices when the pull stops.
      `pull-backup.sh --check` answers it and exits non-zero; it is not wired to
      the Uptime Kuma push monitor that watches `bin/watch`.
+
+   **For anybody else's server** (`install.sh`), the same script pulls over
+   plain ssh when `POOLHOUND_PULL_FROM` is set, through the forced-command key
+   of abuse case 19, and there the server DOES notice: each verified pull
+   stamps `offsite-pull`, and `install.sh --check` warns until one has
+   happened and again when none has arrived for three days. The author's
+   Azure pull leaves no such trace, which is why `bootstrap-server.sh --check`
+   does not read it.
 3. **The dependency and secret scans are new, and one of them has never
    failed.** `osv-scanner` and `gitleaks` run in `supply-chain.yml` on every
    push and daily on a schedule; measured 2026-10-07, the tree is clean in both

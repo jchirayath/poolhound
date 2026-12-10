@@ -1,0 +1,19 @@
+# TUNNEL MODE ONLY: compose.tunnel.yml mounts this over Caddyfile. It is that
+# file plus ONE thing, which has to be a global option and so cannot live in
+# the vhost: whom Caddy believes about the client's address.
+#
+# trusted_proxies names the tunnel network's pinned subnet and nothing wider --
+# not private_ranges, which would include the docker bridge poolhound and the
+# jobs container sit on -- so CF-Connecting-IP is read from cloudflared and
+# ignored from every other peer, whose {client_ip} stays its own address.
+# The ordinary Caddyfile has neither line: outside tunnel mode no header is
+# believed about the client, exactly as before.
+{
+	email {$POOLHOUND_ACME_EMAIL}
+	servers {
+		trusted_proxies static {$POOLHOUND_TUNNEL_CIDR}
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+import /etc/caddy/conf.d/*.caddy

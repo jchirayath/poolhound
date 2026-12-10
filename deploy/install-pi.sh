@@ -13,7 +13,9 @@
 #   sudo ./deploy/install-pi.sh --reconfigure   # ask again
 #
 # Unattended: POOLHOUND_SERVER, POOLHOUND_TOKEN_FILE (a file holding the
-# token), and optionally POOLHOUND_AQUALINK and POOLHOUND_TZ.
+# token), and optionally POOLHOUND_AQUALINK and POOLHOUND_TZ, passed through
+# sudo with `sudo env VAR=value ./deploy/install-pi.sh` (`sudo -E` is refused
+# by newer sudo implementations).
 #
 # Needs: Raspberry Pi OS (or Debian) with Python 3.11 or newer -- bookworm or
 # later -- and AqualinkD already running on this Pi, wired to the panel.
@@ -123,6 +125,27 @@ c "Installing the agent"
 # one directory, for these commands only.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$SRC"
 PI_HOST=local "$SRC/deploy/update-pi.sh"
+
+# WHICH AQUALINKD. The patched build in deploy/aqualinkd/ answers
+# GET /api/programs with JSON; stock v3.1.0 answers 404. Stock still switches
+# the circuits and runs its own schedules, so this is a warning and not a stop
+# -- but it is said here, because otherwise the panel's programs are simply
+# missing from the Control tab with nothing to say why, and stock's schedule
+# save is open to any web page on the house network (deploy/aqualinkd/README).
+aq_now="$(envget POOLHOUND_AQUALINK)"; aq_now="${aq_now:-http://127.0.0.1:8000}"
+c "Checking which AqualinkD this is"
+if curl -fsS -m 8 "$aq_now/api/programs" 2>/dev/null \
+     | /usr/bin/python3 -c 'import json,sys; sys.exit(not isinstance(json.load(sys.stdin), dict))' 2>/dev/null; then
+  ok "AqualinkD has poolhound's programs patch: the panel's own programs will show"
+elif curl -fsS -m 8 "$aq_now/api/devices" >/dev/null 2>&1; then
+  warn "this is a stock AqualinkD. Switching and AqualinkD's own schedules work;"
+  warn "  the panel's own programs will not appear on the Control tab, and stock"
+  warn "  v3.1.0's schedule save can be used by any web page open on this house"
+  warn "  network to run a command as root on this Pi. deploy/aqualinkd/README.md"
+  warn "  builds and installs the patched version, which closes both."
+else
+  warn "AqualinkD did not answer at $aq_now; the agent will keep trying"
+fi
 
 server_now="$(envget POOLHOUND_SERVER)"
 cat <<EOF

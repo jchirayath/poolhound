@@ -57,6 +57,14 @@
 
 {$POOLHOUND_PUBLIC_HOSTS} {
 	route {
+		# ---- 0. Tunnel mode's edge, before anything else -------------------
+		# A GLOB, so it matches nothing -- and changes nothing -- wherever
+		# compose.tunnel.yml has not mounted caddy/edge-tunnel.caddyfile there:
+		# the standalone stack with open ports and the Azure deployment alike.
+		# In tunnel mode it sends a plain-http visit back to https before the
+		# sign-in below can ask for a password (that file says why).
+		import /etc/caddy/edge/*.caddyfile
+
 		# ---- 1. Distrust anything the client says about who it is ----------
 		# poolhound trusts these headers because only Caddy can set them. That
 		# is true only because they are deleted here first, on every request,
@@ -69,10 +77,14 @@
 		request_header -X-Auth-Request-Email
 		request_header -X-Forwarded-User
 		request_header -X-Forwarded-Email
+		# The provider's roles (auth-forward.caddy copies oauth2-proxy's back
+		# in). A role grants a level, so a client must no more be able to
+		# write this than an address.
+		request_header -X-Auth-Request-Groups
 
 		# AND NOW PROVE THE REQUEST CAME THROUGH HERE.
 		#
-		# The eight deletions above stop a CLIENT forging an identity. They do
+		# The deletions above stop a CLIENT forging an identity or a role. They do
 		# nothing about a sibling container, which does not traverse this vhost
 		# at all and can open poolhound:8787 directly — so until this line the
 		# identity headers were trusted on docker network membership alone, and

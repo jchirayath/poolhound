@@ -731,12 +731,38 @@ def _trust_the_header_again():
     return lambda: setattr(S.Handler, "whoami", real)
 
 
+def _stop_stripping_the_role_header():
+    """The vhost as it would be if the role header's strip were forgotten.
+
+    BEHAVIOUR, not source: the detector reads whatever config.caddy_vhost()
+    names, so this hands it a copy of the real vhost minus that one line.
+    """
+    import tempfile
+    from . import config, server
+    real = config.caddy_vhost
+    path = real()
+    if not path:
+        return lambda: None
+    src = open(path).read()
+    line = f"request_header -{server.GROUPS_HEADER}"
+    d = tempfile.mkdtemp()
+    tmp = os.path.join(d, os.path.basename(path))
+    with open(tmp, "w") as f:
+        f.write("\n".join(l for l in src.split("\n") if l.strip() != line))
+    config.caddy_vhost = lambda: tmp
+    return lambda: setattr(config, "caddy_vhost", real)
+
+
 def _register_identity():
     from . import checks_gates as G
     PROVES.append(
         (G.t_identity_is_not_believed_on_network_position_alone,
          _trust_the_header_again,
          "identity believed on docker network position alone again"))
+    PROVES.append(
+        (G.t_every_header_the_server_trusts_is_stripped_first,
+         _stop_stripping_the_role_header,
+         "the provider's role header left forgeable by a client"))
 
 
 def _let_the_backup_land_on_the_share():
@@ -3429,3 +3455,383 @@ def _register_agent_stream_auth():
 
 
 _register_agent_stream_auth()
+
+
+def _register_wguru():
+    """The cassette and the vendor's advice: each detector shown to go red.
+
+    BEHAVIOUR, not source: each breaker replaces the function the case calls
+    with the version that shipped the defect it guards against.
+    """
+    from . import advice as A, cassette as C, checks_wguru as G, collect_wg as W
+
+    def battery_is_the_cassette():
+        # Take the first refillable, whatever it is -- the battery comes first.
+        return _patch(W, "_cassette", lambda p: ((p or {}).get("refillables") or [{}])[0])
+
+    def schedule_for_ever():
+        real = C.forecast
+
+        def never_measured(rows, now, when, num=None):
+            out = real(rows, now, when, num)
+            if out and out["basis"] == "measured":
+                out.update(basis="schedule", per_day=1.0,
+                           days_left=out["left"] / 1.0)
+            return out
+        return _patch(C, "forecast", never_measured)
+
+    def stale_advice_is_current():
+        def any_time(rows, measured_now, when):
+            best = {}
+            for r in rows or []:
+                k = A.MEASURE.get(str(r.get("source") or "").upper())
+                if k:
+                    best[k] = r
+            return best
+        return _patch(A, "current", any_time)
+
+    PROVES.extend([
+        (G.t_the_collector_keeps_the_cassette_and_the_advice, battery_is_the_cassette,
+         "the battery's percentage recorded as the cassette's pads"),
+        (G.t_the_cassette_forecast_says_what_it_rests_on, schedule_for_ever,
+         "a forecast that never learns the cassette's own rate"),
+        (G.t_vendor_advice_is_a_second_opinion_about_the_current_reading,
+         stale_advice_is_current,
+         "yesterday's advice shown beside today's reading"),
+    ])
+
+
+_register_wguru()
+
+
+def _patch_item(d, k, v):
+    """Replace one dict entry for the length of a proof, and put it back."""
+    real = d[k]
+    d[k] = v
+    return lambda: d.__setitem__(k, real)
+
+
+def _register_weather_home():
+    """Calcium and rain, the postal code, the weather charts: each shown to go red."""
+    # render and server are imported INSIDE each breaker: other cases reload
+    # them, and a module captured here at import would be patched in a copy
+    # the case no longer calls.
+    from . import calcium as CA, checks_weather_home as H
+    from . import weather as WX
+
+    def pair_across_labs():
+        real = CA.intervals
+
+        def one_series(points, *a, **k):
+            return real([dict(p, src="") for p in points], *a, **k)
+        return _patch(CA, "intervals", one_series)
+
+    def fit_from_three():
+        return _patch(CA, "MIN_INTERVALS", 2)
+
+    def trust_the_standard_error():
+        # The fit as first shipped: graded by t alone, no interval left out.
+        def by_t_alone(rows):
+            use = [r for r in rows if r["use"]]
+            got = CA._solve(use)
+            if len(got) == 2:
+                return {"n": len(use), "a": None, "b": None, "se_a": None,
+                        "se_b": None, "pivot": None, "without": None,
+                        "grade": got[0], "why": got[1]}
+            a, b, se_a, se_b, t = got
+            return {"n": len(use), "a": a, "b": b, "se_a": se_a, "se_b": se_b,
+                    "pivot": None, "without": None, "grade": CA._grade(t),
+                    "why": f"rain term {t:.1f} standard errors from zero"}
+        return _patch(CA, "fit", by_t_alone)
+
+    def clamp_the_depth():
+        import importlib
+        server = importlib.import_module("poolhound.server")
+        sec, key, _ = server.SETTABLE["average_depth_ft"]
+        clamped = (sec, key, lambda v: server.CLEAR if str(v).strip() == ""
+                   else min(max(float(v), 1.0), 15.0))
+        return _patch_item(server.SETTABLE, "average_depth_ft", clamped)
+
+    def drains_add_up():
+        # Each drain taken as a share of the ORIGINAL water, so two drains add
+        # -- which overstates every second drain, and past 100% invents water.
+        def additive(inches, depth_ft):
+            if not depth_ft or depth_ft <= 0:
+                return None
+            return min(sum(i / 12.0 / depth_ft for i in inches), 1.0)
+        return _patch(CA, "drained_share", additive)
+
+    def first_result_wins():
+        def first(payload, postal, country):
+            r = ((payload or {}).get("results") or [None])[0]
+            return (WX.rounded(r["latitude"]), WX.rounded(r["longitude"]),
+                    r.get("name", "")) if r else None
+        return _patch(WX, "pick_place", first)
+
+    def store_the_code_unlooked():
+        import importlib
+        server = importlib.import_module("poolhound.server")
+
+        class Unasked:
+            POSTAL_RE, COUNTRY_RE = WX.POSTAL_RE, WX.COUNTRY_RE
+
+            @staticmethod
+            def geocode(postal, country, timeout=10, opener=None):
+                return 0.0, 0.0, ""
+        return _patch(server, "weather", Unasked)
+
+    def a_band_for_everything():
+        import importlib
+        render = importlib.import_module("poolhound.render")
+        real = render.line_chart
+
+        def banded(series, band, *a, **k):
+            return real(series, band or (0, 50, 100), *a, **k)
+        return _patch(render, "line_chart", banded)
+
+    PROVES.extend([
+        (H.t_calcium_and_rain_are_fitted_from_same_lab_intervals, pair_across_labs,
+         "consecutive results paired across two labs that disagree"),
+        (H.t_calcium_says_not_yet_rather_than_a_slope, fit_from_three,
+         "a slope printed from three intervals"),
+        (H.t_one_extreme_interval_cannot_make_the_rain_term_measured,
+         trust_the_standard_error,
+         "one lab result's leverage reported as a measured rain effect"),
+        (H.t_the_average_depth_setting_takes_feet_and_nothing_else, clamp_the_depth,
+         "a depth of half a foot clamped to one and reported as saved"),
+        (H.t_a_logged_drain_is_counted_as_water_replaced, drains_add_up,
+         "two drains added instead of compounded"),
+        (H.t_a_postal_code_only_moves_the_pool_to_the_place_that_holds_it,
+         first_result_wins, "the geocoder's first fuzzy match taken as the place"),
+        (H.t_a_postal_code_in_settings_sets_the_weather_location,
+         store_the_code_unlooked, "a postal code saved without asking where it is"),
+        (H.t_temperature_and_rain_charts_draw_no_invented_target,
+         a_band_for_everything, "a target band drawn for temperature"),
+    ])
+
+
+_register_weather_home()
+
+
+def _register_deploy_ease():
+    """Roles from the shell and the setup card: each shown to go red."""
+    import importlib
+    from . import checks_deploy_ease as D, grant as G
+
+    def forget_the_owner():
+        real = G.plan
+
+        def no_keep(access_section, name, role, ensure_admin=None, configured=False):
+            return real(access_section, name, role, None, configured)
+        return _patch(G, "plan", no_keep)
+
+    def lists_written_as_text():
+        server = importlib.import_module("poolhound.server")
+        real = server.toml_value
+
+        def as_text(v):
+            return real(str(v)) if isinstance(v, (list, tuple)) else real(v)
+        return _patch(server, "toml_value", as_text)
+
+    def volume_never_missing():
+        render = importlib.import_module("poolhound.render")
+        real = render.setup_missing
+
+        def keep_quiet(gallons, *a):
+            return real(gallons or 1, *a)
+        return _patch(render, "setup_missing", keep_quiet)
+
+    PROVES.extend([
+        (D.t_a_role_from_the_shell_never_locks_the_owner_out, forget_the_owner,
+         "the first grant demoting the owner who ran it"),
+        (D.t_grant_writes_the_config_and_nothing_else, lists_written_as_text,
+         "a list of names written as one quoted string"),
+        (D.t_a_fresh_install_says_what_is_missing, volume_never_missing,
+         "a dashboard with no volume that does not say so"),
+    ])
+
+
+_register_deploy_ease()
+
+
+def _register_offsite():
+    """The off-site pull for anyone's server: each rule shown to go red."""
+    from . import checks_offsite as O
+
+    def pull(needle, replacement):
+        return lambda: _break_source_file("deploy/pull-backup.sh", needle, replacement)
+
+    def serve(needle, replacement):
+        return lambda: _break_source_file("deploy/backup-serve.sh", needle, replacement)
+
+    def inst(needle, replacement):
+        return lambda: _break_source_file("deploy/install.sh", needle, replacement)
+
+    PROVES.extend([
+        (O.t_an_offsite_copy_must_hold_a_pool_and_never_shrink,
+         pull('has_member "$prev_inside" "$WANT_INSIDE" && strict=1', ":"),
+         "a pool that had samples.csv accepted without it"),
+        (O.t_an_offsite_copy_must_hold_a_pool_and_never_shrink,
+         pull('    check="$GROWS_ONLY"', '    check=""'),
+         "a shrunken history accepted when there is no samples.csv"),
+        (O.t_an_offsite_copy_must_hold_a_pool_and_never_shrink,
+         pull('[ -n "$held" ] || {', '[ -n "$held" ] || [ -n "$inside" ] || {'),
+         "a tarball with no history in it accepted as a copy"),
+        (O.t_the_pulls_history_list_is_the_configs,
+         pull(' manual.csv stock.csv"', ' manual.csv"'),
+         "the pull's history list drifted from config.HISTORY_FILES"),
+        (O.t_the_backup_key_can_list_fetch_and_ack_and_nothing_else,
+         serve('[ -f "$f" ] && [ ! -L "$f" ] || refuse', '[ -f "$f" ] || refuse'),
+         "the backup key handed a symlink's target"),
+        (O.t_the_backup_key_can_list_fetch_and_ack_and_nothing_else,
+         serve("  poolhound-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-"
+               "[0-9][0-9][0-9][0-9][0-9][0-9].tgz) ;;",
+               "  poolhound-*.tgz) ;;"),
+         "the backup key fetching a name bin/backup never wrote"),
+        (O.t_the_backup_key_can_list_fetch_and_ack_and_nothing_else,
+         serve('  *) refuse "not a request this key may make" ;;',
+               '  *) exec sh -c "$req" ;;'),
+         "the backup key running whatever it is sent"),
+        (O.t_install_check_says_when_the_last_offsite_copy_was_taken,
+         inst('[[ "$name" =~ ^poolhound-[0-9]{8}-[0-9]{6}\\.tgz$ ]] || return 1',
+              '[[ -n "$name" ]] || return 1'),
+         "the backup user's words believed as a pull"),
+        (O.t_install_check_says_when_the_last_offsite_copy_was_taken,
+         inst("if (( age > OFFSITE_STALE_H )); then", "if false; then"),
+         "an off-site copy that stopped arriving graded ok"),
+        (O.t_the_backup_key_line_is_pinned_and_takes_no_options_of_its_own,
+         inst("(\\ ([A-Za-z0-9@._+:-]{1,100}))?$ ]]", "(\\ (.*))?$ ]]"),
+         "a key comment that can carry options of its own"),
+        (O.t_the_pulls_schedule_carries_nothing_a_scheduler_would_parse,
+         pull('[[ "$PULL_FROM" =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*$ ]]',
+              '[[ -n "$PULL_FROM" ]]'),
+         "an ssh option accepted as the server's address"),
+        (O.t_the_pulls_schedule_carries_nothing_a_scheduler_would_parse,
+         pull("SAFE_PATH='^[A-Za-z0-9._/@+-]+$'", "SAFE_PATH='.'"),
+         "a path with a space or a % written into a crontab"),
+    ])
+
+
+_register_offsite()
+
+
+def _register_updates():
+    """The update notice: each way it could lie or leak, shown to go red."""
+    import re as _re
+    from . import checks_updates as K, policies, updates as U
+
+    def dirty_counts_as_a_release():
+        # The -dirty suffix matched and then ignored.
+        return _patch(U, "DESCRIBE_RE", _re.compile(
+            r"^(?P<tag>v\d{1,6}\.\d{1,6}\.\d{1,6})"
+            r"(?:-(?P<ahead>\d+)-g[0-9a-f]{4,40})?(?P<dirty>)(?:-dirty)?$"))
+
+    def any_github_link():
+        return _patch(U, "release_url_ok",
+                      lambda url, repo: str(url or "").startswith("https://github.com/"))
+
+    def a_default_repository():
+        return _patch(U, "settings", lambda cfg=None: ("someone/poolhound", ""))
+
+    def forget_on_failure():
+        return _patch(U, "load", lambda cfg=None: {})
+
+    def follow_anywhere():
+        return _patch(U, "API_HOST", "evil.example.com")
+
+    def notice_in_the_public_footer():
+        real = policies.footer_links
+        return _patch(policies, "footer_links", lambda *a, **k: real(*a, **k) + (
+            '<p class="sub" data-update="notice">poolhound v9.0.0</p>'))
+
+    def mark_nothing():
+        import importlib
+        render = importlib.import_module("poolhound.render")
+        return _patch(render, "UPDATE_NOTICE_MARK", r"data-update-never-matches")
+
+    PROVES.extend([
+        (K.t_newer_is_claimed_only_when_it_can_be_decided, dirty_counts_as_a_release,
+         "a build with uncommitted changes compared as if it were a release"),
+        (K.t_the_release_link_is_this_repositorys_on_github_only, any_github_link,
+         "another repository's page put in the href"),
+        (K.t_an_install_nobody_configured_asks_nobody, a_default_repository,
+         "a repository asked about by an install nobody configured"),
+        (K.t_a_failed_check_keeps_the_last_answer, forget_on_failure,
+         "one unreachable morning erasing a known update"),
+        (K.t_a_redirect_to_another_host_is_refused, follow_anywhere,
+         "a redirect followed off api.github.com"),
+        (K.t_the_update_notice_is_on_the_private_build_only, notice_in_the_public_footer,
+         "the notice on the anonymous page"),
+        (K.t_a_notice_that_reaches_the_public_build_is_refused, mark_nothing,
+         "a leak list that no longer names the notice"),
+        (K.t_only_a_public_checkout_ever_sets_the_repository,
+         lambda: _break_source_file("config/config.example.toml",
+                                    '# repo  = "owner/poolhound"',
+                                    'repo  = "owner/poolhound"'),
+         "a repository shipped in the example config"),
+    ])
+
+
+_register_updates()
+
+
+def _register_not_due_yet():
+    """A collector a deploy just added: excused only while its slot is ahead."""
+    from . import checks_review_deploy as R
+    real = R._shell_function
+
+    def with_body(fn):
+        return lambda body, name: fn(real(body, name)) if name == "not_due_yet" \
+            else real(body, name)
+
+    def excuse_everything():
+        return _patch(R, "_shell_function",
+                      with_body(lambda src: "not_due_yet() { return 0; }\n"))
+
+    def read_hours_as_octal():
+        return _patch(R, "_shell_function",
+                      with_body(lambda src: src.replace("10#$h", "$h").replace("10#$m", "$m")))
+
+    PROVES.extend([
+        (R.t_a_collector_not_yet_due_is_not_absent, excuse_everything,
+         "every silent collector excused as not due yet"),
+        (R.t_a_collector_not_yet_due_is_not_absent, read_hours_as_octal,
+         "a 09 hour in the crontab read as bad octal"),
+    ])
+
+
+_register_not_due_yet()
+
+
+def _register_lab_times():
+    """A lab result under its own time, and a reader that looks past blanks."""
+    import importlib
+    from . import checks_wguru as K, collect_wg as W
+
+    def stamp_everything_with_the_lab_time():
+        real = W.lab_rows
+
+        def one_time(wb, meas, fetched):
+            return real({"labResultsTime": wb.get("labResultsTime")},
+                        {t: {k: v for k, v in x.items() if k != "measureTime"}
+                         for t, x in meas.items()}, fetched)
+        return _patch(W, "lab_rows", one_time)
+
+    def read_only_the_newest_row():
+        render = importlib.import_module("poolhound.render")
+        real = render.best_lab
+
+        def newest_only(*sources, measures=None):
+            return real(*[((s[-1] if s else {}) if isinstance(s, list) else s, n)
+                          for s, n in sources], measures=measures)
+        return _patch(render, "best_lab", newest_only)
+
+    PROVES.extend([
+        (K.t_a_lab_result_is_kept_under_its_own_time, stamp_everything_with_the_lab_time,
+         "new pod-tested results dated by the old lab time, and so dropped"),
+        (K.t_a_lab_result_is_kept_under_its_own_time, read_only_the_newest_row,
+         "a newest row with blanks hiding the salt measured before it"),
+    ])
+
+
+_register_lab_times()

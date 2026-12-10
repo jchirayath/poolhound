@@ -444,6 +444,21 @@ reported as one figure, with the ratio they ran at. Rain and evaporation are
 whether the pool overflowed or was pumped down, and nothing records either.
 The page says how much rain has fallen since the last CYA instead.
 
+Calcium is the one place rain IS fitted, and the reason is the same caution
+turned round. `calcium.py` does not assume rain dilutes; it asks the record
+whether it did. Between consecutive results from one lab, the change a logged
+dose does not explain is fitted as `a·days + b·inches`, so overflow or no
+overflow is whatever this pool's history says it was, and `b` comes back
+graded: *not yet* with fewer than four usable intervals, *together* when the
+wet intervals were also the long ones, and *unclear*, *suggestive* or
+*measured* by how many standard errors separate it from zero — and then
+*one interval* if leaving out any single interval weakens that grade or flips
+its sign, because a standard error is measured against the line an extreme
+point dragged, and the first live fit called one 307-to-80 result "5.6 standard
+errors". The page names that interval and gives the figure without it. A drain logged under Equipment health is set beside the fit rather than taken out of it — a drain is how rain costs this pool calcium — as the upper bound on what it removed: the level's fall over the traced average depth is the share replaced, compounded across drains, with the refill taken as calcium-free. Air temperature
+is set against what is left over, as a direction rather than a third term,
+because a pool tested every fortnight cannot carry three coefficients.
+
 The fitted figures do not yet feed back into the dose arithmetic. Every dose
 on the page is still `chemicals.py`'s; wiring a measured coefficient into it
 is a separate decision with its own failure mode (a coefficient that drifts

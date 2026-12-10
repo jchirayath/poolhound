@@ -42,6 +42,8 @@ TOOLS = {
     "leslies":    ("Leslie's", "The in-store bench photometer result."),
     "weather":    ("Weather", "Sun, rain, air temperature and evaporation at the "
                               "pool, per ended day, from Open-Meteo."),
+    "updates":    ("Updates", "Whether a newer poolhound has been published, "
+                              "asked of the public repository once a day."),
     "watch":      ("Watchdog", "Has a collector stopped, is the chemistry out, "
                                "did a heater come on."),
     "render":     ("Page", "Rebuilding the two published pages."),
@@ -278,6 +280,52 @@ def _weather_off():
     return None if loc else why
 
 
+def _updates_off():
+    """Why the update check is not set up, or None when it is.
+
+    The weather rule again: an install that never said where it came from --
+    the author's own among them -- asks nobody, and that is not a fault.
+    """
+    from . import updates
+    repo, why = updates.settings(config.load())
+    return None if repo else why
+
+
+def update_notice(public=False):
+    """The one quiet line saying a newer release exists, or "".
+
+    PRIVATE BUILD ONLY, and only when updates.compare() could DECIDE it: the
+    running build begins with a release tag and the newest release's tag is
+    strictly greater. Anything it cannot decide is said on the Updates card
+    instead, never here. The link is GitHub's, held to
+    updates.release_url_ok() before it reaches an href.
+    """
+    if public:
+        return ""
+    from . import updates
+    n = updates.notice()
+    if n.get("state") != "newer":
+        return ""
+    have, _ = updates.running(n["running"])
+    link = (f' \u2014 <a class="ext" href="{html.escape(n["url"], quote=True)}" '
+            f'target="_blank" rel="noopener noreferrer">release notes</a>'
+            if n.get("url") else "")
+    return (f'<p class="sub" data-update="notice">poolhound '
+            f'<b>{html.escape(n["latest"])}</b> is available (you run '
+            f'{html.escape("v%d.%d.%d" % have)}){link}. To update, on the server: '
+            f'<code>{html.escape(updates.UPDATE_COMMAND)}</code></p>')
+
+
+def _update_note():
+    """The Updates card's verdict: what the last check found, or why it cannot
+    tell. Only `newer` reaches the line above the cards."""
+    from . import updates
+    n = updates.notice()
+    if n.get("state") in ("off", None):
+        return ""
+    return n.get("why", "")
+
+
 # The run log names a lab by its tool; the credential store by its service.
 LOGIN_FOR = {"wg-collect": "waterguru", "leslies": "leslies"}
 
@@ -337,12 +385,26 @@ def summary(runs):
             # as rounded and sent, never described.
             from . import weather
             sends = weather.describe()
+        note = None
+        if tool == "updates":
+            off = _updates_off()
+            if off:
+                state, text = "off", off
+            else:
+                # WHAT LEAVES, said where it is configured: one request, the
+                # repository's name, and this server's address as the cost.
+                from . import updates
+                repo, _ = updates.settings(config.load())
+                sends = (f"one request a day to {updates.API_HOST} for the "
+                         f"newest release of {repo}; GitHub sees this "
+                         f"server's IP address. Switch it off in Settings.")
+                note = _update_note()
         out.append({"tool": tool, "label": label, "what": what,
                     "state": state, "text": text,
                     # Absent crontab and "this tool is not in it" are
                     # different answers; cadence() is the one place that knows.
                     "schedule": cadence(tool, sched),
-                    "row": row, "sends": sends})
+                    "row": row, "sends": sends, "note": note})
     out.append(_pushed_card())
     return out
 
@@ -394,6 +456,7 @@ def panel(public=False):
       <p class="sub">{html.escape(c["what"])}</p>
       <p class="sub"><b>Scheduled:</b> {html.escape(c["schedule"])}</p>
       {_sends(c)}
+      {_note(c)}
       {_last_detail(c["row"], pushed=c["tool"] == PUSHED)}
     </div>''' for c in cards)
 
@@ -439,6 +502,7 @@ def panel(public=False):
   <h2>{icon("gauge", 17)}<span>Where collection stands</span></h2>
   <p class="sub">{lede}</p>
   {head}
+  {update_notice(public)}
   <div class="srcgrid">{grid}</div>
 </section>
 {notif}
@@ -491,6 +555,13 @@ def _sends(card):
     if not card.get("sends") or card.get("state") == "off":
         return ""
     return f'<p class="sub"><b>Sends:</b> {html.escape(card["sends"])}</p>'
+
+
+def _note(card):
+    """A card's own verdict beyond its pill -- the update check's comparison."""
+    if not card.get("note") or card.get("state") == "off":
+        return ""
+    return f'<p class="sub"><b>Found:</b> {html.escape(card["note"])}</p>'
 
 
 def _last_detail(row, pushed=False):

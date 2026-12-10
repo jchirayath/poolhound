@@ -1312,7 +1312,7 @@ server holds neither, and rebuilding it loses nothing. See
 | You — chemical additions | when you dose | `chemicals.csv` | the Chemicals tab, or `bin/chem` |
 | You — purchases and stocktakes | when you buy or count | `stock.csv` | the Chemicals tab, or `bin/chem bought` / `bin/chem stocktake` |
 | You — corrections to a bad reading | rarely | `corrections.csv` | the Settings tab |
-| You — a filter or salt cell cleaned, the plumbing changed, or the WaterGuru pod's batteries replaced | when you do one | `maintenance.csv` | Home, under Equipment health |
+| You — a filter or salt cell cleaned, the plumbing changed, the WaterGuru pod's batteries replaced, or water drained (with how many inches) | when you do one | `maintenance.csv` | Home, under Equipment health |
 | *(watchdog)* | every 30 min | email | the server — `/etc/cron.d/poolhound` |
 
 The controller sampler is the one that is not a cron job and not on the server, and
@@ -1492,7 +1492,7 @@ the signed-in nav's order (`render.TAB_ORDER`), under the names the nav shows.
 
 | Tab | What it is | Public |
 |---|---|:--:|
-| **Home** | **what to do next**, current state, what is running right now, trends, lab history, power, and equipment health (where you mark the filter or the cell cleaned) | no |
+| **Home** | current readings, then **what to do next**, then trends (chlorine, pH, water temperature, rain, air temperature), lab history, calcium against rain, what is running right now, power, and equipment health (where you mark the filter or the cell cleaned, or water drained) | no |
 | **Control** | switch the circuits and set the heaters, through the agent; scenes, schedules, the panel's own programs, and switch off later | no |
 | **Settings** | pool volume, logins, notifications, chemical prices, and where the data comes from | no |
 | **Chemicals** | log a dose, with the effect estimated as you type; what is on the shelf and how long it lasts; what has been added and what it cost, by month, for any period; and what upkeep takes, by week and by year, worked out from this pool's own record | no |
@@ -2944,7 +2944,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/reading` | POST | `operate` | A test you ran yourself: strip, drop kit or pool shop. Lands in `manual.csv`. |
 | `/api/lab-correction` | POST | `operate` | Drop or override one lab reading. Appends to `corrections.csv`; never edits the lab's own file. |
 | `/api/pool-shape` | POST | `operate` | **Saves** the traced outline and the volume it implies. |
-| `/api/maintenance` | POST | `operate` | Mark the filter or the salt cell cleaned, the plumbing changed, or the WaterGuru pod's batteries replaced. Appends to `maintenance.csv`; a cleaning or plumbing change restarts the baseline Equipment health judges that part against, and pod batteries restart nothing. |
+| `/api/maintenance` | POST | `operate` | Mark the filter or the salt cell cleaned, the plumbing changed, the WaterGuru pod's batteries replaced, or water drained (`inches`, required for a drain and refused for anything else). Appends to `maintenance.csv`; a cleaning or plumbing change restarts the baseline Equipment health judges that part against, and pod batteries and drains restart nothing. A drain is read by the calcium-and-rain section, which turns its inches into water replaced at the traced pool's average depth. |
 | `/api/refresh` | POST | `operate` | Run a collector now. |
 | `/api/ask` | POST | `operate` | Put a question to the model, with the context `assistant.context()` builds. `operate` rather than `view` because it spends money and sends this pool's readings to a third party. |
 | `/api/settings` | POST | `admin` | Write `config.toml`. Audited with the values, not just the key names. |
@@ -3124,6 +3124,8 @@ bin/                    thin entry points; all logic is in the package
   wg-collect            pull WaterGuru; spends one of the two calls a day
   leslies               pull Leslie's; returns the whole history, safe to re-run
   weather               pull daily weather from Open-Meteo; ended days only
+  updates               is a newer release published? asks nobody unless
+                        [updates] repo is set (install.sh sets it)
   chem                  log a dose, and print the whole chemical catalogue
   render                regenerate BOTH builds
   serve                 the UI with saving enabled
@@ -3147,6 +3149,8 @@ poolhound/
   leslies.py            the login + XHR chain, and the results-table parser
   weather.py            Open-Meteo: the rounded location it sends, the
                         archive-over-forecast rule, and weather.csv's columns
+  updates.py            is a newer poolhound published: the release it asks
+                        GitHub for, the version comparison, the one line
   cadence.py            THE pull schedule: how often each lab is fetched, the
                         vendor floor, and whether a tick is due yet
   chemicals.py          THE catalogue: chemicals, units, phases, dose maths,
@@ -3169,6 +3173,14 @@ poolhound/
                         flow, a spa too hot, a freeze with the pump stopped;
                         each rule named, graded and set in [anomaly]
   stock.py              what is on the shelf, and how long it lasts
+  cassette.py           when the WaterGuru cassette runs out: its measured
+                        rate since the refill, the pod's schedule until then
+  advice.py             WaterGuru's own dosing advice, beside this page's,
+                        only while the reading it was given for is current
+  calcium.py            does rain take calcium out: same-lab intervals less
+                        logged doses, fitted against rain, graded
+  grant.py              give a person a role from the server's shell, never
+                        leaving nobody an admin; install.sh --set-role uses it
   help.py               the Guide tab: what each tab does, then the wiring
   policies.py           Safety & privacy: the disclaimer, no support, privacy
   panels.py             the Control, Chemicals, Settings and volume tabs
@@ -3262,7 +3274,16 @@ poolhound/
   checks_anomaly.py     each anomaly rule fires on its fault and not on an
                         ordinary pool; said once, and once when it ends
   checks_stock.py       on hand across counts, purchases and doses
+  checks_wguru.py       the cassette count and vendor advice kept, the
+                        forecast's basis, advice only while current
   checks_vault.py       the credential store, and its isolation
+  checks_deploy_ease.py roles from the shell, the setup card on a fresh install
+  checks_offsite.py     the off-site pull over plain ssh: what a copy must
+                        hold, the backup key's only command, --check's line
+  checks_weather_home.py  calcium against rain, same lab only; a postal code
+                        moves the pool only to the place that holds it
+  checks_updates.py     the update notice: newer only when decidable, the link
+                        held to GitHub, silent unconfigured, private only
   checks_weather.py     what weather sends, which day is a day, which source
                         wins — against the synthetic responses in fixtures/
   checks_review_server.py  the exposed edges: public routes, body caps,

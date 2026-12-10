@@ -1,0 +1,158 @@
+# The server image, built once here so a stranger's server can pull it.
+#
+# WHY THIS EXISTS
+#
+# deploy/install.sh used to run `docker compose build` on the stranger's own
+# server. The Dockerfile runs the whole selftest as its build gate, which takes
+# minutes, and on the 1 GB VM DEPLOY.md recommends it can run out of memory.
+# This builds the same Dockerfile, gate included, for both architectures a
+# small server is likely to be (a cloud VM, a Raspberry Pi-class board), and
+# pushes it to GitHub's container registry. install.sh pulls the image for
+# EXACTLY its checkout's commit when one exists and builds as before when not.
+#
+# THE IMAGE NAME COMES FROM GITHUB_REPOSITORY AT RUN TIME, never typed here:
+# this file is published in two repositories, and a public fork must push to
+# its own package. (The private one skips the job: see its `if:`.) Lowercased,
+# because a registry path must be and an owner may not be.
+#
+# TAGS: the full commit sha (the only one install.sh asks for), `main` on a
+# push to main, and the tag name on a `v*` tag. `main` is NOT moved by a tag
+# push, because a tag can name an older commit and `main` would then go back.
+#
+# REVISION is computed exactly as install.sh computes it --
+# `git describe --always --dirty --tags` -- over a FULL clone with its tags, so
+# /app/REVISION in a pulled image is the string install.sh compares against.
+# A shallow clone would describe a commit differently (no tags, and a shorter
+# abbreviation), install.sh would see a mismatch, and every stranger would
+# build anyway.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # NEVER pull_request (and never pull_request_target): this job holds a token
+  # that can push to the registry, and a pull request is somebody else's code.
+  # A pull request's image is built by install.yml, on the runner, unpushed.
+
+permissions:
+  contents: read
+
+# THREE expressions in this file, and no event field among them. The rule in
+# gates.yml is about EVENT fields (a branch name, a commit message) reaching a
+# shell. GITHUB_TOKEN reaches a step's environment only through an expression,
+# and the attestation action takes the image's name and digest only as inputs.
+# checks_review_deploy.t_ci_interpolates_nothing_but_its_own_token allows
+# exactly those forms: the token as an env value, and this workflow's own step
+# outputs as an action's `with:` value, which the action reads as data and no
+# shell ever parses. The build step validates both outputs before writing them.
+#
+# THE ATTESTATION IS WHAT install.sh TRUSTS, not the image's own REVISION file,
+# which anybody who can push to the package can write. It is a Sigstore-signed
+# SLSA provenance statement binding the image DIGEST to this repository, this
+# workflow file and the commit it ran on, stored in the registry beside the
+# image. install.sh verifies it with cosign, anonymously, before it pulls.
+
+jobs:
+  image:
+    # PUBLIC REPOSITORIES ONLY. A private one cannot store an artifact
+    # attestation without GitHub Enterprise Cloud, so an image built there
+    # could never be verified, and install.sh pulls nothing it cannot verify.
+    # Building it anyway would spend up to two hours of private-repository
+    # Actions minutes per push (arm64 under emulation) on an image nobody can
+    # use. The condition reads the repository's visibility, not a field
+    # anybody pushing a commit can set, and it is a condition, not a shell.
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    # Two architectures, the arm64 half under QEMU, each running the selftest
+    # as its build gate. Emulated, that is the slow half by a wide margin.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      # Both for the attestation alone: id-token mints the OIDC token Sigstore
+      # issues the signing certificate against, attestations stores it.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every commit and every tag, so `git describe` here says what it
+          # says in a stranger's clone. See REVISION above.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # By digest, like every image this project runs: a tag is a pointer
+          # somebody else moves, and this one runs --privileged.
+          image: tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      - name: Sign in to the registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build both architectures and push
+        id: build
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$repo"
+          revision="$(git describe --always --dirty --tags)"
+          case "$revision" in
+            *-dirty) echo "::error::the checkout is dirty ($revision); refusing to publish it"; exit 1 ;;
+          esac
+          tags=(--tag "$image:$GITHUB_SHA")
+          if [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" == main ]]; then
+            tags+=(--tag "$image:main")
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            # A ref name is free text to git; a registry tag is not.
+            [[ "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9._-]{0,127}$ ]] \
+              || { echo "::error::tag is not a valid image tag"; exit 1; }
+            tags+=(--tag "$image:$GITHUB_REF_NAME")
+          fi
+          echo "publishing $image:$GITHUB_SHA as REVISION $revision"
+          # The source label and annotation link the package to this
+          # repository, so it inherits the repository's access settings.
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --file deploy/Dockerfile \
+            --build-arg "REVISION=$revision" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            "${tags[@]}" \
+            --metadata-file "$RUNNER_TEMP/meta.json" \
+            --push \
+            .
+          # The multi-arch index's digest: what a pull by tag resolves to, and
+          # what the attestation names. Checked for shape before it becomes an
+          # output another step reads.
+          digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/meta.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || { echo "::error::no image digest in the build metadata"; exit 1; }
+          [[ "$image" =~ ^ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+$ ]] \
+            || { echo "::error::unexpected image name"; exit 1; }
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pushed $image@$digest"
+
+      - name: Attest where the image came from
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.build.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          # A storage record needs artifact-metadata: write and an
+          # organisation-owned repository; the attestation does not.
+          create-storage-record: false
+
+      - name: Sign out
+        if: always()
+        run: docker logout ghcr.io

@@ -370,14 +370,14 @@ def context(build=None):
 
     # Current readings, each with where it came from and how old it is — the
     # two things that decide how much weight an answer may put on a number.
-    lab = render.best_lab((render.newest(render.rows("lab.csv")), "WaterGuru lab"),
+    lab = render.best_lab((render.rows("lab.csv"), "WaterGuru lab"),
                           (render.newest(render.rows("leslies.csv")), "Leslie's"),
-                          (render.newest(render.rows("manual.csv")), "By hand"))
+                          (render.rows("manual.csv"), "By hand"))
     daily = render.best_lab(
         (render.newest(render.rows("readings.csv")), "WaterGuru pod"),
-        (render.newest(render.rows("lab.csv")), "WaterGuru lab"),
+        (render.rows("lab.csv"), "WaterGuru lab"),
         (render.newest(render.rows("leslies.csv")), "Leslie's"),
-        (render.newest(render.rows("manual.csv")), "By hand"),
+        (render.rows("manual.csv"), "By hand"),
         measures=render.DAILY_MEASURES)
     # The same call the page makes. This was targets(cfg), which handed the
     # CONFIG to a parameter that expects lab results: no CYA was ever found in

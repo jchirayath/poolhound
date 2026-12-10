@@ -100,6 +100,7 @@ fi
 # group or by everybody. (Their owner can already run docker, which is root
 # by another name.)
 loose="$(find "$SRC" "$SRC/deploy" "$SRC/deploy/collect.sh" "$SRC/deploy/compose.yml" \
+           "$SRC/deploy/compose.tunnel.yml" \
            -maxdepth 0 -perm /022 2>/dev/null || true)"
 [[ -z "$loose" ]] || die "writable by group or others, and cron would run it as root:
 $loose

@@ -312,6 +312,7 @@ def t_access():
     check("an empty identity is not an administrator",
           access.may("", "/api/settings", pol)[0], False)
 
+
     # THE WHOLE TABLE, AT EVERY LEVEL. Four routes of thirteen were spot-checked
     # and the other nine could be silently downgraded: /api/export admin ->
     # operate, /api/chemical/delete, /api/reading and /api/pool-shape operate ->
@@ -384,6 +385,111 @@ def t_access():
 
 
 # ------------------------------------------------------------- pending_devices
+
+
+def t_access_roles():
+    """The provider's roles and the address list, together.
+
+    Both are supported by design: a person gets the HIGHER of the two, a role
+    map alone is a policy, and a role is never believed for the sentinels.
+    The remembered record is what a schedule firing with nobody present is
+    judged by, so it is exercised against a real data directory.
+    """
+    import tempfile
+    from . import access
+    print("\n  access — provider roles beside the address list")
+    rmap = {"Poolhound.Admin": "admin", "Poolhound.Operator": "operate",
+            "Bogus": "superuser"}
+    pol = {"access": {"admins": ["owner@x.y"], "roles": rmap}}
+    check("a role map alone is a policy",
+          access.configured({"access": {"roles": rmap}}), True)
+    check("an unknown level in the map is dropped",
+          "bogus" in access.role_map(pol), False)
+    check("a role grants its level",
+          access.role("kid@x.y", pol, ("Poolhound.Operator",)), "operate")
+    check("role values match case-insensitively",
+          access.role("kid@x.y", pol, ("poolhound.admin",)), "admin")
+    check("no role leaves the default",
+          access.role("kid@x.y", pol, ()), "view")
+    check("an unmapped group id grants nothing",
+          access.role("kid@x.y", pol, ("6f1c0a2e-0000-4000-8000-000000000000",)), "view")
+    check("the higher of list and role wins: list higher",
+          access.role("owner@x.y", pol, ("Poolhound.Operator",)), "admin")
+    check("the higher of list and role wins: role higher",
+          access.role("kid@x.y", {"access": {"viewers": ["kid@x.y"], "roles": rmap}},
+                      ("Poolhound.Operator",)), "operate")
+    check("several roles: the highest counts",
+          access.role("kid@x.y", pol, ("Poolhound.Operator", "Poolhound.Admin")), "admin")
+    check("a role is not believed for anonymous",
+          access.role("anonymous", pol, ("Poolhound.Admin",)), "view")
+    check("nor for a machine's name",
+          access.role(access.SCHEDULER, pol, ("Poolhound.Admin",)), "view")
+    check("an operator by role may switch, not change settings",
+          (access.may("kid@x.y", "/api/control", pol, ("Poolhound.Operator",))[0],
+           access.may("kid@x.y", "/api/settings", pol, ("Poolhound.Operator",))[0]),
+          (True, False))
+    check("the header's two shapes parse the same",
+          (access.parse_roles(["a,b", " c "]), access.parse_roles(["a", "b", "c"])),
+          (("a", "b", "c"), ("a", "b", "c")))
+    check("a header cannot make the server keep unbounded roles",
+          len(access.parse_roles([",".join(f"r{i}" for i in range(500))])),
+          access.MAX_ROLES)
+
+    # REMEMBERED: what a schedule is judged by when nobody is signed in.
+    d = tempfile.mkdtemp()
+    dpol = {"access": {"roles": rmap}, "paths": {"data": d}}
+    old = os.environ.pop("POOLHOUND_DATA", None)
+    try:
+        check("nothing remembered yet: a schedule's author is view",
+              access.role("kid@x.y", dpol), "view")
+        check("a role presented is recorded",
+              access.remember("Kid@x.y", ("Poolhound.Operator", "some-group-id"), dpol), True)
+        check("and an unchanged answer is not rewritten",
+              access.remember("kid@x.y", ("Poolhound.Operator",), dpol), False)
+        check("only mapped roles are kept",
+              access.remembered("kid@x.y", dpol), ("Poolhound.Operator",))
+        check("a schedule firing later sees the role",
+              access.may("kid@x.y", "/api/schedule", dpol)[0], True)
+        check("a request's own answer beats the record",
+              access.role("kid@x.y", dpol, ()), "view")
+        access.remember("kid@x.y", (), dpol)
+        check("a withdrawn role, once presented, withdraws the schedule's standing",
+              access.may("kid@x.y", "/api/schedule", dpol)[0], False)
+        # A LIFETIME, so a removal in the directory is not defeated by
+        # somebody simply never coming back.
+        import datetime as _dt
+        t0 = _dt.datetime(2026, 12, 1, tzinfo=_dt.timezone.utc)
+        access.remember("old@x.y", ("Poolhound.Operator",), dpol, now=t0)
+        check("a record inside its lifetime stands",
+              access.remembered("old@x.y", dpol, now=t0 + _dt.timedelta(days=29)),
+              ("Poolhound.Operator",))
+        check("a record past its lifetime is no record",
+              access.remembered("old@x.y", dpol, now=t0 + _dt.timedelta(days=31)), ())
+        check("a record stamped in the future is dropped, not believed",
+              access.remembered("old@x.y", dpol, now=t0 - _dt.timedelta(days=1)), ())
+        check("an unchanged answer the same day is not rewritten",
+              access.remember("old@x.y", ("Poolhound.Operator",), dpol,
+                              now=t0 + _dt.timedelta(hours=5)), False)
+        check("but a visit a day later renews the lifetime",
+              access.remember("old@x.y", ("Poolhound.Operator",), dpol,
+                              now=t0 + _dt.timedelta(days=20)), True)
+        check("so it stands past the first stamp's lifetime",
+              access.remembered("old@x.y", dpol, now=t0 + _dt.timedelta(days=45)),
+              ("Poolhound.Operator",))
+        check("the lifetime is a setting",
+              access.remembered("old@x.y", {"access": {**dpol["access"],
+                                "roles_remembered_days": 7}, "paths": dpol["paths"]},
+                                now=t0 + _dt.timedelta(days=28)), ())
+        check("the console is never recorded",
+              access.remember("local", ("Poolhound.Admin",), dpol), False)
+        check("without a role map nothing is written",
+              access.remember("kid@x.y", ("Poolhound.Admin",),
+                              {"access": {"admins": ["o@x.y"]}, "paths": {"data": d}}), False)
+    finally:
+        if old is not None:
+            os.environ["POOLHOUND_DATA"] = old
+
+
 def t_pending():
     from . import server
     from .queue_ import QUEUE
@@ -673,7 +779,7 @@ def t_not_a_person_sentinels():
             for tok in m.group(1).split():
                 # "A>B" renames A to B; B is what arrives.
                 copied.add(tok.split(">")[-1])
-        read = {h.lower() for h in server.IDENTITY_HEADERS}
+        read = {h.lower() for h in (*server.IDENTITY_HEADERS, server.GROUPS_HEADER)}
         unread = sorted(h for h in copied if h.lower() not in read)
         check("every header the proxy copies is one the app reads", unread, [])
 

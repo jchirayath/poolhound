@@ -5,6 +5,35 @@
 #   ./pull-backup.sh            pull the newest tarball, verify it, prune
 #   ./pull-backup.sh --check    grade what is already here, change nothing
 #
+# TWO WAYS TO REACH THE SERVER, chosen by one variable.
+#
+#   POOLHOUND_PULL_FROM unset   the author's Azure VM: `az ssh` and an Entra
+#                               certificate, the server named by server.env.
+#                               Everything below about the VM is this mode,
+#                               and its LaunchAgent runs it with no arguments
+#                               and no environment of its own.
+#   POOLHOUND_PULL_FROM=poolhound-backup@pool.example.com
+#                               a server installed with deploy/install.sh,
+#                               over plain ssh, as the user that
+#                               `install.sh --add-backup-key` created. That
+#                               key is pinned on the server to
+#                               deploy/backup-serve.sh, which can list the
+#                               tarballs, stream one and record the pull --
+#                               no sudo and no shell. POOLHOUND_PULL_KEY names
+#                               the private key (optional: ssh's defaults and
+#                               ~/.ssh/config apply without it).
+#
+#   ./pull-backup.sh --print-schedule    the daily schedule for this machine
+#   ./pull-backup.sh --install-schedule  ...and install it: a crontab line
+#                               on Linux, a LaunchAgent on a Mac. Plain-ssh
+#                               mode only; the Azure mode's LaunchAgent is the
+#                               template in deploy/launchd/.
+#
+# ONE SCRIPT AND NOT TWO, because what makes a copy trustworthy -- the name
+# shape, the future-stamp refusal, the shrink check, the quarantine, the prune
+# by arrival -- is the same whichever way the bytes arrive, and a second copy
+# of it is the drift seams.py exists for. Only the transport differs.
+#
 # WHY THIS EXISTS
 #
 # docs/THREAT_MODEL.md's third open item, and the first of the two gaps
@@ -58,10 +87,23 @@ done
 RG="${RG:-CHANGE-ME-resource-group}"
 VM="${VM:-CHANGE-ME-vm}"
 HOST_IP="${SERVER_IP:-CHANGE-ME-ip}"
+# WHICH SUBSCRIPTION THE VM IS IN, named rather than inherited. Without it
+# `az ssh config` asks whatever `az account set` last chose, and a laptop
+# that also works in another subscription answers ResourceGroupNotFound --
+# MEASURED: five 04:10 pulls failed that way while the copy aged, because
+# the default had been switched for unrelated work. And `--subscription`
+# alone is NOT the fix: it picks where the VM is looked up, while the
+# certificate is signed for the DEFAULT account's identity, which the VM then
+# refuses ("Permission denied (publickey)"). So the default is switched for
+# the mint and put back on every exit. Optional: an install whose only
+# subscription is the default keeps working unchanged.
+AZ_SUB=(); [ -z "${AZ_SUBSCRIPTION:-}" ] || AZ_SUB=(--subscription "$AZ_SUBSCRIPTION")
 # Under $HOME, never a fixed /tmp name: az ssh config writes the certificate
 # and its private key beside this file. The same directory bootstrap uses.
 SSHCFG="${SERVER_SSH_CONFIG:-$HOME/.ssh/poolhound/ssh.config}"
-mkdir -p "$(dirname "$SSHCFG")" && chmod 700 "$(dirname "$SSHCFG")"
+PULL_FROM="${POOLHOUND_PULL_FROM:-}"
+PULL_KEY="${POOLHOUND_PULL_KEY:-}"
+[ -n "$PULL_FROM" ] || { mkdir -p "$(dirname "$SSHCFG")" && chmod 700 "$(dirname "$SSHCFG")"; }
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 
 # WHERE THE COPIES LAND, and deliberately NOT inside the repository.
@@ -94,6 +136,58 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 # you the gzip stream is intact, not that the thing inside is a pool. The names
 # come from config.HISTORY_FILES; samples.csv is the one every deployment has.
 WANT_INSIDE="samples.csv"
+# config.HISTORY_FILES, which a selftest holds this to. A stranger's server
+# may have no Pi and so no samples.csv at all; for that pool a copy must hold
+# at least one of these. GROWS_ONLY is the subset nothing ever deletes a row
+# from (a dose and a stock count can be deleted on the page, so those two may
+# legitimately get shorter).
+HISTORY="samples.csv readings.csv leslies.csv lab.csv chemicals.csv manual.csv stock.csv"
+GROWS_ONLY="samples.csv readings.csv leslies.csv lab.csv manual.csv"
+
+has_member() {   # has_member "LISTING" NAME -- no pipe, so no SIGPIPE under pipefail
+  case $'\n'"$1"$'\n' in *$'\n'"$2"$'\n'*) return 0 ;; esac
+  return 1
+}
+
+lines_in() {     # lines_in TARBALL MEMBER -- its line count, 0 when it is absent
+  tar -xzOf "$1" "$2" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# IS THIS A POOL, AND HAS ITS HISTORY NOT SHRUNK? verify_copy PART PREV STRICT
+# prints why not and returns 1 (will not open), 2 (no pool in it) or 3
+# (shrunk, which the caller quarantines). STRICT is the author's rule --
+# samples.csv must be there and must not be shorter than PREV's -- and it is
+# also applied whenever PREV held samples.csv, so a pool that HAD a Pi cannot
+# pass by losing it. Without it: at least one history file, and none of the
+# GROWS_ONLY files shorter than in PREV.
+verify_copy() {
+  local part="$1" prev="$2" strict="${3:-0}" inside prev_inside="" f held="" now_n then_n check
+  inside=$(tar -tzf "$part" 2>/dev/null) || { echo "the copy will not open as a gzip tarball"; return 1; }
+  [ -z "$prev" ] || prev_inside=$(tar -tzf "$prev" 2>/dev/null || true)
+  has_member "$prev_inside" "$WANT_INSIDE" && strict=1
+  for f in $HISTORY; do has_member "$inside" "$f" && held="$held $f"; done
+  if [ "$strict" = 1 ]; then
+    has_member "$inside" "$WANT_INSIDE" || {
+      echo "the tarball opens but has no $WANT_INSIDE in it — that is not this pool.
+  What it holds: $(printf '%s' "$inside" | tr '\n' ' ')"; return 2; }
+    check="$WANT_INSIDE"
+  else
+    [ -n "$held" ] || {
+      echo "the tarball opens but holds none of the pool's history ($HISTORY).
+  What it holds: $(printf '%s' "$inside" | tr '\n' ' ')"; return 2; }
+    check="$GROWS_ONLY"
+  fi
+  [ -n "$prev" ] || return 0
+  for f in $check; do
+    now_n=$(lines_in "$part" "$f")
+    then_n=$(lines_in "$prev" "$f")
+    if [ "${then_n:-0}" -gt 0 ] && [ "${now_n:-0}" -lt "$then_n" ]; then
+      echo "the new tarball's $f has $now_n line(s) and $(basename "$prev") had $then_n."
+      return 3
+    fi
+  done
+  return 0
+}
 
 # THE NAMES IN THE SERVER'S BACKUP DIRECTORY ARE THE CONTAINER'S TO CHOOSE.
 #
@@ -169,11 +263,64 @@ prune_copies() {   # prune_copies DIR -- prints how many it removed
 
 
 MODE="${1:-pull}"
+
+# ---------------------------------------------------------------- plain-ssh mode
+#
+# THE ADDRESS AND THE KEY PATH GO ON AN ssh COMMAND LINE, and into a crontab
+# or a plist when the schedule is installed. So they are matched before
+# anything uses them: a destination starting with "-" is an ssh OPTION
+# (-oProxyCommand=... runs a local command), and a quote or a % in a crontab
+# line is syntax.
+SAFE_PATH='^[A-Za-z0-9._/@+-]+$'
+if [ -n "$PULL_FROM" ]; then
+  [[ "$PULL_FROM" =~ ^([A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9.-]*$ ]] \
+    || die "POOLHOUND_PULL_FROM must be user@host or a host (an alias in ~/.ssh/config is fine): $(printf '%q' "$PULL_FROM")"
+  case "$PULL_KEY" in "~/"*) PULL_KEY="$HOME/${PULL_KEY#\~/}" ;; esac
+  if [ -n "$PULL_KEY" ]; then
+    [[ "$PULL_KEY" =~ $SAFE_PATH ]] || die "POOLHOUND_PULL_KEY has characters this script will not pass on: $(printf '%q' "$PULL_KEY")"
+    [ -r "$PULL_KEY" ] || die "no readable private key at $PULL_KEY"
+  fi
+fi
+
+# The daily schedule, for THIS mode only. A crontab line on Linux; a
+# LaunchAgent on a Mac, because cron does not fire while a Mac sleeps (the
+# plist template in deploy/launchd/ says more). Its own label, so it can never
+# replace the Azure mode's LaunchAgent on the same machine.
+SCHED_LABEL=com.poolhound.backup-pull-ssh
+SCHED_TAG="# poolhound-backup-pull"
+schedule_text() {   # schedule_text OS SELF -- prints the cron line or the plist
+  local os="$1" self="$2" v
+  for v in "$self" "$DEST" ${PULL_KEY:+"$PULL_KEY"}; do
+    [[ "$v" =~ $SAFE_PATH ]] || die "$(printf '%q' "$v") has characters a schedule line cannot carry safely; move it, or set POOLHOUND_PULL_DIR"
+  done
+  if [ "$os" = Darwin ]; then
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+      '<plist version="1.0">' '<dict>' \
+      "  <key>Label</key><string>$SCHED_LABEL</string>" \
+      "  <key>ProgramArguments</key><array><string>$self</string></array>" \
+      '  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>10</integer></dict>' \
+      '  <key>EnvironmentVariables</key><dict>' \
+      '    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>' \
+      "    <key>POOLHOUND_PULL_FROM</key><string>$PULL_FROM</string>" \
+      "    <key>POOLHOUND_PULL_DIR</key><string>$DEST</string>"
+    [ -z "$PULL_KEY" ] || printf '%s\n' "    <key>POOLHOUND_PULL_KEY</key><string>$PULL_KEY</string>"
+    printf '%s\n' '  </dict>' \
+      "  <key>StandardOutPath</key><string>$DEST/pull.log</string>" \
+      "  <key>StandardErrorPath</key><string>$DEST/pull.err</string>" \
+      '  <key>RunAtLoad</key><false/>' '</dict>' '</plist>'
+  else
+    printf '10 4 * * * POOLHOUND_PULL_FROM=%s%s POOLHOUND_PULL_DIR=%s %s >>%s/pull.log 2>&1 %s\n' \
+      "$PULL_FROM" "${PULL_KEY:+ POOLHOUND_PULL_KEY=$PULL_KEY}" "$DEST" "$self" "$DEST" "$SCHED_TAG"
+  fi
+}
+
 case "$MODE" in
   --check) printf '%s  poolhound: grading the local copies\n' \
              "$(date '+%Y-%m-%d %H:%M:%S %z')" ;;
-  *)       printf '%s  poolhound: pulling the history off the VM\n' \
-             "$(date '+%Y-%m-%d %H:%M:%S %z')" ;;
+  --print-schedule|--install-schedule) ;;
+  *)       printf '%s  poolhound: pulling the history off the %s\n' \
+             "$(date '+%Y-%m-%d %H:%M:%S %z')" "${PULL_FROM:-VM}" ;;
 esac
 
 # ---------------------------------------------------------------- the destination
@@ -183,7 +330,7 @@ esac
 # "is there a backup here" — the right one is "no copy exists", which is what
 # the --check branch says. A grader that reports a missing directory instead of
 # a missing backup is a grader that buries its own finding.
-if [ "$MODE" != "--check" ]; then
+if [ "$MODE" != "--check" ] && [ "$MODE" != "--print-schedule" ]; then
   mkdir -p "$DEST" 2>/dev/null || true
   [ -d "$DEST" ] || die "$DEST does not exist and could not be created"
   # 700, AND THE TARBALLS 600 BELOW. What arrives here is not just readings:
@@ -206,6 +353,31 @@ case "$(cd "$DEST" 2>/dev/null && pwd || printf '%s' "$DEST")/" in
   Set POOLHOUND_PULL_DIR to somewhere outside, or leave it at the default." ;;
 esac
 
+case "$MODE" in
+  --print-schedule|--install-schedule)
+    [ -n "$PULL_FROM" ] || die "set POOLHOUND_PULL_FROM (and POOLHOUND_PULL_KEY) first, as for a pull.
+  The Azure mode's schedule is deploy/launchd/com.poolhound.backup-pull.plist."
+    sched=$(schedule_text "$(uname -s)" "$SRC/deploy/pull-backup.sh") || exit 1
+    if [ "$MODE" = --print-schedule ]; then printf '%s\n' "$sched"; exit 0; fi
+    mkdir -p "$DEST" && chmod 700 "$DEST"
+    if [ "$(uname -s)" = Darwin ]; then
+      plist="$HOME/Library/LaunchAgents/$SCHED_LABEL.plist"
+      mkdir -p "$(dirname "$plist")"
+      printf '%s\n' "$sched" > "$plist"
+      launchctl bootout "gui/$(id -u)/$SCHED_LABEL" 2>/dev/null || true
+      launchctl bootstrap "gui/$(id -u)" "$plist" || die "launchctl would not load $plist"
+      ok "daily at 04:10: $plist (log: $DEST/pull.log)"
+    else
+      command -v crontab >/dev/null || die "no crontab here; add this line to your scheduler:
+$sched"
+      { crontab -l 2>/dev/null | grep -vF "$SCHED_TAG" || true; printf '%s\n' "$sched"; } | crontab - \
+        || die "crontab refused the line"
+      ok "daily at 04:10 in your crontab (log: $DEST/pull.log)"
+    fi
+    ok "check on it any time: ./deploy/pull-backup.sh --check"
+    exit 0 ;;
+esac
+
 # ---------------------------------------------------------------- --check only
 if [ "$MODE" = "--check" ]; then
   c "what is already on this machine"
@@ -225,9 +397,37 @@ if [ "$MODE" = "--check" ]; then
     exit 0
   fi
   warn "the newest local copy is ${age_h}h old — the daily pull is not running"
-  warn "  launchctl print gui/$(id -u)/com.poolhound.backup-pull | grep -i 'last exit'"
+  if [ -z "$PULL_FROM" ]; then
+    warn "  launchctl print gui/$(id -u)/com.poolhound.backup-pull | grep -i 'last exit'"
+  elif [ "$(uname -s)" = Darwin ]; then
+    warn "  launchctl print gui/$(id -u)/$SCHED_LABEL | grep -i 'last exit'; and $DEST/pull.err"
+  else
+    warn "  crontab -l | grep poolhound-backup-pull; and $DEST/pull.log"
+  fi
   exit 1
 fi
+
+# ---------------------------------------------------------------- plain ssh
+#
+# The plain-ssh mode's whole transport. The key is pinned on the server to
+# backup-serve.sh, so the "commands" below are three words that script
+# matches -- never a shell line. ServerAlive for the reason given at the
+# Azure mode's SSH below; BatchMode because a schedule cannot answer a prompt,
+# and so accept-new: the first connection records the server's host key, and
+# every later one refuses a key that has changed.
+if [ -n "$PULL_FROM" ]; then
+  SSH=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20
+       -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+  [ -z "$PULL_KEY" ] || SSH+=(-i "$PULL_KEY" -o IdentitiesOnly=yes)
+  HOST_IP="$PULL_FROM"
+  REMOTE_HINT="sudo ./deploy/collect.sh backup, from the checkout on the server"
+  "${SSH[@]}" "$HOST_IP" list >/dev/null \
+    || die "cannot reach $HOST_IP, or it refused this key.
+  Try by hand:  ssh ${PULL_KEY:+-i $PULL_KEY }$HOST_IP list
+  On the server the key goes in with:  sudo ./deploy/install.sh --add-backup-key '<the .pub line>'"
+else
+REMOTE_HINT="sudo \$STACK/poolhound/collect.sh backup"
+# (The Azure mode, from here to the matching `fi` below the SSH array.)
 
 # ---------------------------------------------------------------- the certificate
 #
@@ -271,8 +471,34 @@ cert_good() {
 
 c "Entra SSH certificate"
 AZLOG="$(mktemp "${TMPDIR:-/tmp}/poolhound-az-ssh-pull.XXXXXX")"
-trap 'rm -f "$AZLOG"' EXIT
-if cert_good "$SSHCFG"; then
+AZ_PREV=""
+az_restore() {
+  [ -n "$AZ_PREV" ] || return 0
+  az account set --subscription "$AZ_PREV" >/dev/null 2>&1 \
+    || warn "could not put the az default back to $AZ_PREV: az account set --subscription $AZ_PREV"
+  AZ_PREV=""
+}
+trap 'rm -f "$AZLOG"; az_restore' EXIT
+if [ -n "${AZ_SUBSCRIPTION:-}" ]; then
+  cur=$(az account show --query id -o tsv 2>/dev/null || true)
+  want=$(az account show "${AZ_SUB[@]}" --query id -o tsv 2>/dev/null) \
+    || die "az knows no subscription $AZ_SUBSCRIPTION (AZ_SUBSCRIPTION in server.env)"
+  if [ "$cur" != "$want" ]; then
+    AZ_PREV="$cur"
+    az account set "${AZ_SUB[@]}" || die "could not switch az to $AZ_SUBSCRIPTION"
+  fi
+fi
+# The certificate must be for the identity the VM admits -- the account that
+# owns AZ_SUBSCRIPTION -- and not merely unexpired: a certificate minted while
+# the default was another account is valid for an hour and refused every time.
+me=$(az account show --query user.name -o tsv 2>/dev/null || true)
+cert_mine() {
+  local cert; cert=$(awk -F'"' '/CertificateFile/{print $2; exit}' "$1" 2>/dev/null)
+  [ -n "$me" ] && [ -s "$cert" ] && ssh-keygen -L -f "$cert" 2>/dev/null \
+    | awk '/Principals:/{p=1; next} p && /^[[:space:]]+[^[:space:]]/{print $1; next} {p=0}' \
+    | grep -Fqx -- "$me"
+}
+if cert_good "$SSHCFG" && cert_mine "$SSHCFG"; then
   ok "reusing $SSHCFG — valid until $(cert_until "$SSHCFG")"
 else
   bounded 120 az ssh config --file "$SSHCFG" --resource-group "$RG" --name "$VM" \
@@ -281,11 +507,13 @@ else
          die "az ssh config did not finish within 120s (or failed); its output is printed above"; }
   ok "minted a certificate — valid until $(cert_until "$SSHCFG")"
 fi
+az_restore
 # ServerAlive, because a link that goes quiet mid-copy otherwise holds this
 # job -- and the laptop awake -- until TCP gives up, which can be hours.
 SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20
      -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
 "${SSH[@]}" "$HOST_IP" true 2>/dev/null || die "cannot reach the server at $HOST_IP"
+fi
 
 # ---------------------------------------------------------------- what to fetch
 #
@@ -305,9 +533,13 @@ SSH=(ssh -F "$SSHCFG" -o BatchMode=yes -o ConnectTimeout=20
 # with `--`.
 c "the newest tarball on the server"
 # Every name, as a glob loop on the far side (no ls), links skipped there.
+if [ -n "$PULL_FROM" ]; then
+  names=$("${SSH[@]}" "$HOST_IP" list 2>/dev/null | tr -d '\r' || true)
+else
 names=$("${SSH[@]}" "$HOST_IP" \
   'sudo sh -c '"'"'for f in /var/lib/poolhound/backups/poolhound-*.tgz; do [ -f "$f" ] && [ ! -L "$f" ] && printf "%s\n" "${f##*/}"; done'"'"'' \
   2>/dev/null | tr -d '\r' || true)
+fi
 
 planted=""
 name=$(choose_newest <<< "$names") || planted=1
@@ -317,7 +549,7 @@ best=0
 
 [ -n "$name" ] || die "NO USABLE BACKUP on the server in $REMOTE_DIR
   Nothing to pull, and nothing protecting this pool's history.
-  Run it there:  sudo \$STACK/poolhound/collect.sh backup"
+  Run it there:  $REMOTE_HINT"
 
 # The age of the newest tarball ON THE SERVER, from its stamp (read as UTC, so
 # it errs long by the zone offset). Graded below, after the copy, because a
@@ -343,8 +575,15 @@ else
   # `cat --` with the validated basename. Nothing on the far side re-parses it.
   # And never through a link: the directory is the container's to write, and a
   # root `cat` of a planted symlink would hand this machine a host file.
+  # In the plain-ssh mode backup-serve.sh matches `get NAME` and checks the
+  # name's shape and the link again on its side.
+  if [ -n "$PULL_FROM" ]; then
+    "${SSH[@]}" "$HOST_IP" "get $name" > "$part" \
+      || { rm -f "$part"; die "the copy failed; nothing was left behind"; }
+  else
   "${SSH[@]}" "$HOST_IP" "sudo sh -c '[ -f \"\$1\" ] && [ ! -L \"\$1\" ] && exec cat -- \"\$1\"' _ '$REMOTE_DIR/$name'" > "$part" \
     || { rm -f "$part"; die "the copy failed; nothing was left behind"; }
+  fi
 
   [ -s "$part" ] || { rm -f "$part"; die "the copy produced an empty file"; }
 
@@ -353,13 +592,7 @@ else
   # keeping — and this checkout's own data directory would produce a tarball
   # that opens and contains runs.csv alone, which is exactly the shape of a
   # backup that looks fine and is not one.
-  inside=$(tar -tzf "$part" 2>/dev/null) \
-    || { rm -f "$part"; die "the copy will not open as a gzip tarball"; }
-  printf '%s\n' "$inside" | grep -qx "$WANT_INSIDE" \
-    || { rm -f "$part"
-         die "the tarball opens but has no $WANT_INSIDE in it — that is not this pool.
-  What it holds: $(printf '%s' "$inside" | tr '\n' ' ')"; }
-
+  #
   # AND THE HISTORY HAS NOT SHRUNK. samples.csv is append-only, so fewer rows
   # than the copy before this one means a truncated or replaced file on the
   # server -- and keeping that while pruning the good copies away is how a
@@ -367,25 +600,36 @@ else
   # by arrival, never by name. A shrunken copy is kept in quarantine/ for a
   # person to look at, nothing is pruned, the run fails -- and the next pull
   # still compares against the last accepted copy, so it is not blocked.
+  # verify_copy (above) is the rule, for both modes; the Azure mode is STRICT.
   prev=$(local_copies "$DEST" | head -1 | cut -f2-)
-  if [ -n "$prev" ]; then
-    now_n=$(tar -xzOf "$part" "$WANT_INSIDE" 2>/dev/null | wc -l | tr -d ' ')
-    then_n=$(tar -xzOf "$prev" "$WANT_INSIDE" 2>/dev/null | wc -l | tr -d ' ')
-    if [ "${then_n:-0}" -gt 0 ] && [ "${now_n:-0}" -lt "$then_n" ]; then
-      mkdir -p "$DEST/quarantine" && chmod 700 "$DEST/quarantine"
-      mv -f "$part" "$DEST/quarantine/$name"
-      chmod 600 "$DEST/quarantine/$name" 2>/dev/null || true
-      die "the new tarball's $WANT_INSIDE has $now_n line(s) and $(basename "$prev") had $then_n.
+  vrc=0
+  why=$(verify_copy "$part" "$prev" "$([ -n "$PULL_FROM" ] && echo 0 || echo 1)") || vrc=$?
+  case "$vrc" in
+    0) ;;
+    3) mkdir -p "$DEST/quarantine" && chmod 700 "$DEST/quarantine"
+       mv -f "$part" "$DEST/quarantine/$name"
+       chmod 600 "$DEST/quarantine/$name" 2>/dev/null || true
+       die "$why
   It is append-only, so the history on the server has SHRUNK. The new copy is
   in $DEST/quarantine/, nothing was pruned, and the last accepted copy stays
-  the baseline. Look at the server's samples.csv before anything else runs."
-    fi
-  fi
+  the baseline. Look at that file on the server before anything else runs." ;;
+    *) rm -f "$part"; die "$why" ;;
+  esac
+  inside=$(tar -tzf "$part" 2>/dev/null)
 
   mv -f "$part" "$target"
   touch -- "$target"                     # its arrival: what ordering reads
   chmod 600 "$target" 2>/dev/null || true
-  ok "$(du -h "$target" | cut -f1 | tr -d ' ') verified, $(printf '%s' "$inside" | wc -l | tr -d ' ') file(s) inside"
+  ok "$(du -h "$target" | cut -f1 | tr -d ' ') verified, $(printf '%s\n' "$inside" | wc -l | tr -d ' ') file(s) inside"
+fi
+
+# TELL THE SERVER, in the plain-ssh mode: it cannot see a pull otherwise, and
+# install.sh --check says "every backup is on this machine only" until it
+# hears. Only after the copy is held here and verified. Best-effort: the copy
+# is real whether or not the stamp lands, so a failure warns and goes on.
+if [ -n "$PULL_FROM" ]; then
+  "${SSH[@]}" "$HOST_IP" "ack $name" >/dev/null \
+    || warn "the server did not record this pull; its --check will not see it (re-run --add-backup-key there)"
 fi
 
 # ---------------------------------------------------------------- prune
@@ -412,7 +656,7 @@ fi
 if [ -n "$remote_h" ] && [ "$remote_h" -gt "$STALE_H" ]; then
   warn "the server's newest tarball is ${remote_h}h old — its nightly job is not running"
   warn "  this copy is current with the SERVER and neither is current with the pool"
-  warn "  check there: sudo \$STACK/poolhound/collect.sh backup"
+  warn "  check there: $REMOTE_HINT"
   exit 1
 fi
 ok "$n copy(ies) in $DEST — this pool's history now exists somewhere the VM cannot take with it"

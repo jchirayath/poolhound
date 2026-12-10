@@ -134,7 +134,10 @@ from . import commands
 
 # --------------------------------------------------------------- the record
 FILE = "maintenance.csv"
-COLS = ["ts", "task", "note", "by", "id"]
+# `inches` is for a drain only, and empty on every other task. Added after the
+# file existed: locking.append_row migrates the header (backing it up first)
+# on the first write that carries it.
+COLS = ["ts", "task", "note", "by", "id", "inches"]
 # What can be marked done. A cleaning restarts its own part's baseline; a
 # plumbing change (CHANGE) restarts both the filter's and the cell's. The
 # heater has no baseline to restart.
@@ -151,8 +154,18 @@ TASKS = {
     "cell":     "Salt cell cleaned",
     "plumbing": "Plumbing or equipment changed",
     "pod":      "WaterGuru pod batteries replaced",
+    "drain":    "Water drained (rain, or to lower the level)",
 }
 CHANGE = "plumbing"
+# A DRAIN RESTARTS NOTHING HERE and is recorded for the chemistry: water
+# taken out and refilled carries its calcium, salt and stabiliser with it.
+# MEASURED on this pool: heavy November rain was drained off to stop an
+# overflow, and Leslie's calcium went from 307 to 80 ppm across that month
+# -- a step calcium.py could only call "rests on one result" until the drain
+# had somewhere to be written down. `inches` is how far the level was taken
+# down, which with the pool's average depth is the share of water replaced.
+DRAIN = "drain"
+DRAIN_MAX_IN = 72.0
 
 # ------------------------------------------------------------- the judgement
 # A sample interval longer than this is a gap in the record, not continuity.
@@ -225,7 +238,45 @@ def path(cfg=None):
     return os.path.join(config.data_dir(cfg), FILE)
 
 
-def record(task, cfg=None, by="", note="", at=None):
+def drain_inches(task, inches):
+    """The inches to store for `task`: a number for a drain, "" otherwise.
+
+    Raises ValueError for a drain without a sensible depth, or a depth given
+    for anything else -- a number nobody can attribute is worse than none.
+    """
+    blank = inches is None or str(inches).strip() == ""
+    if task != DRAIN:
+        if not blank:
+            raise ValueError("inches are for a drain only")
+        return ""
+    try:
+        v = float(inches)
+    except (TypeError, ValueError):
+        raise ValueError("say how many inches the level came down — a drain's "
+                         "depth is what turns it into water replaced") from None
+    if not (math.isfinite(v) and 0 < v <= DRAIN_MAX_IN):
+        raise ValueError(f"inches drained must be above 0 and at most "
+                         f"{DRAIN_MAX_IN:g}")
+    return f"{v:g}"
+
+
+def drains(rows, when):
+    """[(naive-local datetime, inches)] for every logged drain, oldest first."""
+    out = []
+    for r in rows or ():
+        if (r.get("task") or "") != DRAIN:
+            continue
+        t = when(r.get("ts"))
+        try:
+            v = float(r.get("inches") or "")
+        except ValueError:
+            continue
+        if t and math.isfinite(v) and v > 0:
+            out.append((t, v))
+    return sorted(out)
+
+
+def record(task, cfg=None, by="", note="", at=None, inches=None):
     """Append one thing that was done. Never rewrites, never removes.
 
     `at` is when it was DONE, which may be yesterday: a filter backwashed on
@@ -240,6 +291,7 @@ def record(task, cfg=None, by="", note="", at=None):
     from .render import CLOCK_SKEW
     if task not in TASKS:
         raise ValueError(f"unknown task {task!r} — one of {', '.join(TASKS)}")
+    depth = drain_inches(task, inches)
     if task == CHANGE and not str(note or "").strip():
         raise ValueError("say what changed in the note — a plumbing change "
                          "restarts the filter and cell baselines, and the note "
@@ -252,7 +304,7 @@ def record(task, cfg=None, by="", note="", at=None):
         raise ValueError("that time is in the future")
     row = {"ts": at.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"),
            "task": task, "note": str(note or "")[:200],
-           "by": str(by or "")[:120], "id": CH.new_id()}
+           "by": str(by or "")[:120], "id": CH.new_id(), "inches": depth}
     locking.append_row(config.data_dir(cfg), "maintenance", path(cfg), COLS, row)
     return row
 
@@ -1231,6 +1283,7 @@ def block(est, name_svg):
         f'<li><b>{esc(TASKS[k])}</b>: '
         + (f'last marked {t:%a %-d %b %Y}' if t else 'never marked')
         + (f' — {esc(r["note"])}' if k == CHANGE and r.get("note") else '')
+        + (f' — {esc(r["inches"])} in' if k == DRAIN and r.get("inches") else '')
         + '</li>' for k, (t, r) in last.items())
     opts = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in TASKS.items())
     p.append(
@@ -1242,6 +1295,9 @@ def block(est, name_svg):
         '<input type="datetime-local" name="ts"></label>'
         '<label>Note<input type="text" name="note" maxlength="200" '
         'placeholder="required for a plumbing change"></label>'
+        '<label>Inches drained <span class="fmsg">(drains only)</span>'
+        f'<input type="number" name="inches" min="0.5" max="{DRAIN_MAX_IN:g}" '
+        'step="0.5" inputmode="decimal"></label>'
         '<button type="submit" class="btn primary">Mark it done</button>'
         '<span class="fmsg" id="maint-msg" role="status"></span>'
         '</form>'
@@ -1251,7 +1307,10 @@ def block(est, name_svg):
         'pump — restarts both the filter and the cell, because it changes the '
         'draw at a fixed speed and the water through the cell. New batteries '
         'in the WaterGuru pod restart nothing; they are kept so that when the '
-        'pod goes quiet, the age of its batteries is on the page. The record is '
+        'pod goes quiet, the age of its batteries is on the page. A drain '
+        'restarts nothing either: say how many inches the level came down, and '
+        'the calcium-and-rain section on Home counts the calcium that went out '
+        'with the water. The record is '
         'kept in maintenance.csv and never rewritten; a mark made in error is '
         'superseded by the next real one.</p></div>')
 
@@ -1393,7 +1452,7 @@ JS = """
     msg.className = 'fmsg';
     fetch('/api/maintenance', {method: 'POST', headers: postHeaders(),
         body: JSON.stringify({task: f.task.value, ts: f.ts.value,
-                              note: f.note.value})})
+                              note: f.note.value, inches: f.inches.value})})
       .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
       .then(function (res) {
         if (!res.ok) throw new Error(res.j.error || 'refused');

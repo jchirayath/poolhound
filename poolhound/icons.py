@@ -69,6 +69,7 @@ SECTION_ICONS = [
     ("where the water",       "drop"),
     ("trend",                 "chart"),
     ("lab history",           "beaker"),
+    ("calcium and rain",      "drop"),
     ("what changed",          "scale"),
     ("two instruments",       "scale"),
     ("what the pool did",     "clock"),

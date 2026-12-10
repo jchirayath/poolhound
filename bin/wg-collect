@@ -32,7 +32,7 @@ if not _go:
 # worked": a pull that returns 200 and adds nothing is a different event.
 # What the run changed, by content, so a pull that added nothing renders
 # nothing -- and one that changed any file the pages read renders both.
-_files = ("readings.csv", "lab.csv", "wg_targets.csv")
+_files = ("readings.csv", "lab.csv", "wg_targets.csv", "pod.csv", "wg_advice.csv")
 _before = runlog.fingerprint(*_files)
 with runlog.Run("wg-collect", by=_by) as _r:
     before = runlog.row_count("readings.csv")

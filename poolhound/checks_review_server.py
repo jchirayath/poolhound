@@ -736,6 +736,28 @@ def t_rate_limits_are_per_client_and_never_hold_an_off():
             r = Stub("/", {"X-Forwarded-For": "198.51.100.7"}, peer="172.18.0.2")
             check("and a forwarded address without the proxy secret is not believed",
                   r.client_key(), "172.18.0.2")
+        # TUNNEL MODE: Caddy forwards "<visitor>, <cloudflared>" for the
+        # tunnel and one entry for any other peer (edge-tunnel.caddyfile).
+        hop = {"X-Poolhound-Proxy-Auth": "s3cret"}
+        with _patched(S, PUBLIC_HOST="pool.example.com", PROXY_SECRET="s3cret",
+                      TUNNEL_CLIENT_HOP=False):
+            r = Stub("/", dict(hop, **{"X-Forwarded-For": "203.0.113.9, 172.31.253.3"}),
+                     peer="172.18.0.2")
+            check("outside tunnel mode the right-most address is still the client",
+                  r.client_key(), "172.31.253.3")
+        with _patched(S, PUBLIC_HOST="pool.example.com", PROXY_SECRET="s3cret",
+                      TUNNEL_CLIENT_HOP=True):
+            r = Stub("/", dict(hop, **{"X-Forwarded-For": "203.0.113.9, 172.31.253.3"}),
+                     peer="172.18.0.2")
+            check("in tunnel mode the visitor is the left of the two, not cloudflared",
+                  r.client_key(), "203.0.113.9")
+            r = Stub("/", dict(hop, **{"X-Forwarded-For": "6.6.6.6, 203.0.113.9, 172.31.253.3"}),
+                     peer="172.18.0.2")
+            check("and any other shape keeps the right-most rule",
+                  r.client_key(), "172.31.253.3")
+            r = Stub("/", {"X-Forwarded-For": "203.0.113.9, 172.31.253.3"}, peer="172.18.0.2")
+            check("and without the proxy secret nothing forwarded is believed",
+                  r.client_key(), "172.18.0.2")
     finally:
         S._public_by.clear()
         S._public_hits.clear()
@@ -1035,6 +1057,14 @@ def _register():
          _srv("    want = sorted({w for w in want if isinstance(w, str) and w in REFRESHABLE})\n",
               "    want = [w for w in want if w in REFRESHABLE]\n"),
          "a refresh list that runs a source once per copy"),
+        (t_rate_limits_are_per_client_and_never_hold_an_off,
+         _srv("            if TUNNEL_CLIENT_HOP and len(xff) == 2 and xff[0] and xff[1]:\n",
+              "            if TUNNEL_CLIENT_HOP and len(xff) >= 1 and xff[0]:\n"),
+         "a forwarded address left of the proxy's own believed in any shape"),
+        (t_rate_limits_are_per_client_and_never_hold_an_off,
+         _srv("            if TUNNEL_CLIENT_HOP and len(xff) == 2 and xff[0] and xff[1]:\n",
+              "            if False:\n"),
+         "every tunnel visitor counted as the one cloudflared"),
         (t_a_manual_refresh_runs_each_source_once_and_not_too_often,
          _srv('        if 0 <= age_h < spec["min_manual_h"]:\n', "        if False:\n"),
          "a manual pull straight after another"),

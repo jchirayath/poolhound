@@ -70,6 +70,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -418,6 +419,90 @@ def fetch(source, p, timeout=30):
         reason = body.get("reason", "") if isinstance(body, dict) else ""
         reason = reason if isinstance(reason, str) else ""   # a string, never a payload
         raise ValueError(f"{source}: HTTP {e.code} {reason[:200]}".strip()) from None
+
+
+# ------------------------------------------------------------ postal code
+# A ZIP CODE IS HOW A PERSON KNOWS WHERE THEIR POOL IS; latitude and longitude
+# are how the weather source does. Settings takes the first and stores the
+# second, through Open-Meteo's own geocoder -- the same third party, so a postal
+# code adds no new recipient, only a new endpoint of the one already named.
+#
+# WHAT IS SENT: the postal code and a two-letter country, nothing else. What
+# is KEPT: the place's centre, ROUNDED to ROUND_PLACES like every coordinate
+# this module touches, and the place's name, so Settings can say "Mountain
+# View, California" and a wrong match is visible to the person who typed it.
+# A postal code is coarser than the rounding already is, so nothing is lost.
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+POSTAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]{1,9}$")
+COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def postal_problem(postal, country):
+    """None when the pair is worth sending, else why not -- before anything leaves."""
+    if not POSTAL_RE.match(postal or ""):
+        return "a postal code is 2 to 10 letters, digits, spaces or hyphens"
+    if not COUNTRY_RE.match(country or ""):
+        return "the country is a two-letter code, such as US"
+    return None
+
+
+def geocode_params(postal, country):
+    return {"name": postal.strip(), "countryCode": country, "count": "10",
+            "format": "json", "language": "en"}
+
+
+def pick_place(payload, postal, country):
+    """(lat, lon, label) for the place that HOLDS this postal code, or None.
+
+    The geocoder answers a fuzzy name search, so its first result is not
+    necessarily the place the code belongs to: "10001" can match a town whose
+    name merely contains the digits. A result is accepted only when its own
+    `postcodes` list names the code, in the right country -- a wrong guess
+    would quietly move every weather figure to somewhere else.
+    """
+    want = (postal or "").strip().upper().replace(" ", "")
+    results = (payload or {}).get("results") if isinstance(payload, dict) else None
+    for r in results if isinstance(results, list) else []:
+        if not isinstance(r, dict) or r.get("country_code") != country:
+            continue
+        codes = r.get("postcodes")
+        if not isinstance(codes, list) or want not in {
+                str(c).upper().replace(" ", "") for c in codes}:
+            continue
+        try:
+            lat, lon = float(r["latitude"]), float(r["longitude"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(lat) and math.isfinite(lon)
+                and -90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        name = r.get("name") if isinstance(r.get("name"), str) else ""
+        admin = r.get("admin1") if isinstance(r.get("admin1"), str) else ""
+        label = ", ".join(p for p in (name[:60], admin[:60]) if p)
+        return rounded(lat), rounded(lon), label
+    return None
+
+
+def geocode(postal, country, timeout=10, opener=None):
+    """(lat, lon, label) or raises ValueError with a sentence a person can act on."""
+    why = postal_problem(postal, country)
+    if why:
+        raise ValueError(why)
+    url = GEOCODE_URL + "?" + urllib.parse.urlencode(geocode_params(postal, country))
+    req = urllib.request.Request(url, headers={"User-Agent": "poolhound",
+                                               "Accept": "application/json"})
+    try:
+        with (opener or urllib.request.urlopen)(req, timeout=timeout) as r:
+            payload = json.loads(read_capped(r, JSON_CAP, "geocode")
+                                 .decode("utf-8", "replace"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"the postal-code lookup did not answer "
+                         f"({type(e).__name__}); nothing was changed") from None
+    got = pick_place(payload, postal, country)
+    if got is None:
+        raise ValueError(f"no place in {country} holds the postal code "
+                         f"{postal.strip()}; nothing was changed")
+    return got
 
 
 # ---------------------------------------------------------------------- main

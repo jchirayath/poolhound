@@ -106,6 +106,21 @@
 <main id="main">
 <div class="panel" id="tab-home" role="tabpanel" data-fold>
 
+<section id="water-now">
+  @@setup@@
+  <h2>Where the water is now</h2>
+  <p class="sub">Free chlorine and pH come from whichever source measured them
+  most recently — usually the WaterGuru pod, which reads every day, but a lab
+  result or a test you entered by hand wins if it is newer. The rest come from a
+  laboratory — WaterGuru's, on a posted sample, or Leslie's, on one carried into
+  the store. Each tile names its source and its age, and the most recent result
+  wins whichever produced it.</p>
+  <div class="tiles">@@tiles@@</div>
+  <p class="sub" style="margin:12px 0 0">Every one of these is pushed by something —
+  the cell, the spillover, the sun, the last thing poured in.
+  <a href="#chemistry" data-tab-link="chemistry">What raises and lowers each factor →</a></p>
+</section>
+
 <section id="what-to-do">
   <h2>What to do next</h2>
   <p class="sub">Derived from the readings above and this pool's volume, ordered by
@@ -123,23 +138,11 @@
 </section>
 
 <section>
-  <h2>Where the water is now</h2>
-  <p class="sub">Free chlorine and pH come from whichever source measured them
-  most recently — usually the WaterGuru pod, which reads every day, but a lab
-  result or a test you entered by hand wins if it is newer. The rest come from a
-  laboratory — WaterGuru's, on a posted sample, or Leslie's, on one carried into
-  the store. Each tile names its source and its age, and the most recent result
-  wins whichever produced it.</p>
-  <div class="tiles">@@tiles@@</div>
-  <p class="sub" style="margin:12px 0 0">Every one of these is pushed by something —
-  the cell, the spillover, the sun, the last thing poured in.
-  <a href="#chemistry" data-tab-link="chemistry">What raises and lowers each factor →</a></p>
-</section>
-
-<section>
   <h2>Trend</h2>
-  <p class="sub">Two measures, two charts, one shared clock. The shaded band is the
-  acceptable range and the dashed line the aim.</p>
+  <p class="sub">Every measure the pool reports daily, and the weather that acts
+  on it — one chart each, on one shared clock. The time window below applies to
+  all of them. Where there is a shaded band it is the acceptable range and the
+  dashed line the aim; temperature and rain have no target, so they have none.</p>
   <!-- THE LEGEND IS THE CONTROL. Two rows of the same information — a legend
        saying what a mark means and a switch turning it off — is one row too
        many, and the second would have to repeat the mark to be usable. So each
@@ -161,6 +164,23 @@
     <div class="card">
       <div class="ch-h"><h3>pH</h3><span class="pill p-@@ph_state@@">@@ph_state@@</span></div>
       @@ph_chart@@
+    </div>
+    <div class="card">
+      <div class="ch-h"><h3>Water temperature</h3></div>
+      @@temp_chart@@
+    </div>
+  </div>
+  <h3 class="fh" id="weather-charts">Weather at the pool</h3>
+  <p class="sub">From Open-Meteo for the postal code set in Settings. Rain is the
+  day's total; a day with no figure draws no bar rather than a dry one.</p>
+  <div class="two">
+    <div class="card">
+      <div class="ch-h"><h3>Rain</h3></div>
+      @@rain_chart@@
+    </div>
+    <div class="card">
+      <div class="ch-h"><h3>Air temperature</h3></div>
+      @@air_chart@@
     </div>
   </div>
 </section>
@@ -185,6 +205,17 @@
       <span class="sub" style="margin:0">shaded band = target range</span>
     </div>
   </div>
+</section>
+
+<section id="calcium-rain">
+  <h2>Calcium and rain</h2>
+  <p class="sub">Whether rain costs this pool calcium, and how much per inch.
+  Each row is the change between two results from the <b>same</b> lab, less any
+  calcium you logged adding in between; the rain is what fell in those days.
+  A fit across the rows separates what an inch of rain does from what an
+  ordinary dry day does, and says how sure it is. It sharpens with every lab
+  result, so few results mean a cautious answer, not a wrong one.</p>
+  <div class="card">@@calcium@@</div>
 </section>
 
 <section id="two-instruments">

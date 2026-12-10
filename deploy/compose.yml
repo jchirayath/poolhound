@@ -44,9 +44,12 @@ services:
       # `openssl rand -hex 32` and put it in the env file that feeds BOTH this
       # service and caddy.
       POOLHOUND_PROXY_SECRET: "${POOLHOUND_PROXY_SECRET:-}"
-      # The address(es) this answers on, comma-separated. Caddy asks Let's
-      # Encrypt for a certificate for each, so they must resolve to this host.
-      POOLHOUND_PUBLIC_HOSTS: "${PUBLIC_HOSTS:?set PUBLIC_HOSTS in your .env}"
+      # The address(es) this answers on. Caddy asks Let's Encrypt for a
+      # certificate for each, so they must resolve to this host. CADDY_SITES
+      # is PUBLIC_HOSTS joined with ", " -- install.sh writes it -- because a
+      # Caddy site address cannot contain a bare comma: "a.example,b.example"
+      # refuses to load at all. One host needs no CADDY_SITES.
+      POOLHOUND_PUBLIC_HOSTS: "${CADDY_SITES:-${PUBLIC_HOSTS:?set PUBLIC_HOSTS in your .env}}"
       POOLHOUND_ACME_EMAIL: "${ACME_EMAIL:?set ACME_EMAIL in your .env — Let's Encrypt wants a contact address}"
       # Only read by the oauth2-proxy snippet, and harmless when unused.
       POOLHOUND_OAUTH2_HOST: "${OAUTH2_HOST:-}"

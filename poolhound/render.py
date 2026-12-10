@@ -261,9 +261,9 @@ def current_ta(default=90.0):
     against the 90 default, in the overdose direction.
     """
     try:
-        cur = best_lab((newest(rows("lab.csv")), "WaterGuru lab"),
+        cur = best_lab((rows("lab.csv"), "WaterGuru lab"),
                        (newest(rows("leslies.csv")), "Leslie's"),
-                       (newest(rows("manual.csv")), "By hand"))
+                       (rows("manual.csv"), "By hand"))
         entry = (cur or {}).get("ta") or {}
         got = num(entry.get("value") if isinstance(entry, dict) else entry)
         return got if got else default
@@ -285,9 +285,9 @@ def ta_is_measured():
     cannot forget.
     """
     try:
-        cur = best_lab((newest(rows("lab.csv")), "WaterGuru lab"),
+        cur = best_lab((rows("lab.csv"), "WaterGuru lab"),
                        (newest(rows("leslies.csv")), "Leslie's"),
-                       (newest(rows("manual.csv")), "By hand"))
+                       (rows("manual.csv"), "By hand"))
         entry = (cur or {}).get("ta") or {}
         return num(entry.get("value") if isinstance(entry, dict) else entry) is not None
     except Exception:
@@ -315,9 +315,9 @@ def upkeep_now(now=None):
     """
     from . import upkeep as _upkeep
     samples, chems, readings = rows("samples.csv"), rows("chemicals.csv"), rows("readings.csv")
-    lab = best_lab((newest(rows("lab.csv")), "WaterGuru lab"),
+    lab = best_lab((rows("lab.csv"), "WaterGuru lab"),
                    (newest(rows("leslies.csv")), "Leslie's"),
-                   (newest(rows("manual.csv")), "By hand"))
+                   (rows("manual.csv"), "By hand"))
     tg = targets(lab, POOL.get("sanitiser"),
                  (newest(rows("leslies.csv")) or {}).get("sanitizer", ""))
     return _upkeep.estimate(
@@ -460,7 +460,14 @@ def best_lab(*sources, measures=None):
     out = {}
     for m in (measures or LAB_MEASURES):
         best = None
-        for src, name in sources:
+        # A source is one row, or a LIST of rows read newest-per-measure. A
+        # WaterGuru lab row carries only what was measured at its time -- the
+        # pod's cassette reports alkalinity, calcium and stabiliser on its own
+        # clock while salt waits for a mailed sample -- so "the newest row" is
+        # the wrong question: it hid every measure the newest row left blank.
+        candidates = [(row, name) for src, name in sources
+                      for row in (src if isinstance(src, list) else [src])]
+        for src, name in candidates:
             v = num(src.get(m)) if src else None
             if v is None: continue
             d = src.get("measured", "")
@@ -831,6 +838,14 @@ def weather_by_day(rs=None, today=None):
     return out
 
 
+def _wx_configured():
+    from . import weather as _w
+    try:
+        return _w.configured(CFG)
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
 def weather_line(day):
     """One ended day's weather as the short text a Home day row carries.
 
@@ -1157,10 +1172,10 @@ def current_saturation(samples=None, now=None):
     project keeps finding.
     """
     lab, les, man = rows("lab.csv"), rows("leslies.csv"), rows("manual.csv")
-    wg, ph_, bh = newest(lab), newest(les), newest(man)
-    LAB = best_lab((wg, "WaterGuru lab"), (ph_, "Leslie's"), (bh, "By hand"))
+    ph_ = newest(les)
+    LAB = best_lab((lab, "WaterGuru lab"), (ph_, "Leslie's"), (man, "By hand"))
     DAILY = best_lab((newest(rows("readings.csv")), "WaterGuru pod"),
-                     (wg, "WaterGuru lab"), (ph_, "Leslie's"), (bh, "By hand"),
+                     (lab, "WaterGuru lab"), (ph_, "Leslie's"), (man, "By hand"),
                      measures=DAILY_MEASURES)
     return saturation(LAB, DAILY,
                       rows("samples.csv") if samples is None else samples,
@@ -1315,7 +1330,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
     ca_card = None
     if ch is not None and ch < TG["ch"][0]:
         need = TG["ch"][1] - ch
-        ca_card = dict(pri="do", title="Raise calcium hardness",
+        ca_card = dict(pri="do", measure="ch", title="Raise calcium hardness",
             detail=f"{ch:.0f} ppm against a target of {TG['ch'][0]:.0f}–{TG['ch'][2]:.0f}. "
                    f"Water short of calcium takes it from the plaster and the grout, and "
                    f"that damage does not reverse when the number is fixed.",
@@ -1378,7 +1393,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             cost = (f" At {TG['ph'][1]:.1f} and the water's {s_temp:.0f}°F the saturation "
                     f"index would be <b>{lands:+.2f}</b> — aggressive to plaster — so "
                     f"this pool cannot hold that pH without more calcium to make room.")
-        out.append(dict(pri="do", title="Bring pH down",
+        out.append(dict(pri="do", measure="ph", title="Bring pH down",
             src=prov_pod() if not cost else prov_pod() + " · " + saturation_sources(sat),
             detail=f"{ph:.2f} against a target of {TG['ph'][1]:.1f}. At this pH only about "
                    f"{hocl_fraction(ph):.0f}% of the free chlorine is in the active form, "
@@ -1401,7 +1416,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             low_says = (f"At the water's {s_temp:.0f}°F the saturation index is still "
                         f"{s_now:+.2f}, inside the balanced band — the calcium is "
                         f"holding it up, so the plaster is not paying for this yet.")
-        out.append(dict(pri="watch", title="pH is below target",
+        out.append(dict(pri="watch", measure="ph", title="pH is below target",
             src=prov_pod() if s_now is None else saturation_sources(sat),
             detail=f"{ph:.2f} against {TG['ph'][0]:.1f}–{TG['ph'][2]:.1f}. " + low_says,
             dose="", note="Aerate rather than dose — the spillover raises pH on its own."))
@@ -1409,7 +1424,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
     # 3. Free chlorine, judged against CYA rather than a fixed band.
     if fc is not None and fc < TG["free_cl"][0]:
         need = TG["free_cl"][1] - fc
-        out.append(dict(pri="do", title="Free chlorine is low",
+        out.append(dict(pri="do", measure="free_cl", title="Free chlorine is low",
             src=prov_pod("cya"),
             detail=f"{fc:.1f} ppm against {TG['free_cl'][0]:.1f}–{TG['free_cl'][2]:.1f}, "
                    f"which is set by cyanuric acid at {cya:.0f} ppm." if cya else
@@ -1455,14 +1470,14 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
 
     # 4. Alkalinity and salt, both slow and both cheap to correct.
     if ta is not None and ta < TG["ta"][0]:
-        out.append(dict(pri="watch", title="Alkalinity is low",
+        out.append(dict(pri="watch", measure="ta", title="Alkalinity is low",
             src=prov("ta"),
             detail=f"{ta:.0f} ppm against {TG['ta'][0]:.0f}–{TG['ta'][2]:.0f}. Low alkalinity "
                    f"does not slow the pH climb so much as make it erratic.",
             dose=dose_line('bicarb', TG['ta'][1] - ta, 'ta', 'sodium bicarbonate'),
             note=""))
     if salt is not None and salt < TG["salt"][0]:
-        out.append(dict(pri="watch", title="Salt is low",
+        out.append(dict(pri="watch", measure="salt", title="Salt is low",
             src=prov("salt"),
             detail=f"{salt:.0f} ppm against {TG['salt'][0]:.0f}–{TG['salt'][2]:.0f}. Below "
                    f"range the cell throttles back or stops.",
@@ -1556,7 +1571,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
                    ". The cassette is what does the measuring, so when it runs "
                    "out the daily free-chlorine and pH readings on this page "
                    "stop — silently, looking exactly like a pool nobody tested.",
-            dose="", src=prov_pod(),
+            dose="", src=prov_pod(), consumable="; ".join(consumables),
             note="Order it before it expires; there is no local way to refill one."))
 
     if stale_measures:
@@ -2200,7 +2215,7 @@ def ranged_chart(build, default="all"):
 
 
 def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
-               title="Trend", extra=()):
+               title="Trend", extra=(), source="s-pod"):
     """One measure, one axis. Never two scales in one frame — a pH line and an
     FC line share nothing but a clock, and drawing them together invents
     crossings that mean nothing. Two charts, same x, stacked.
@@ -2235,7 +2250,11 @@ def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
         return '<p class="empty">No readings collected yet.</p>'
     pts.sort(); rpts.sort()
 
-    ys = [v for _, v in pts] + [v for _, v in rpts] + [band[0], band[2]]
+    # NO BAND IS A STATE, not a missing argument: water and air temperature
+    # have no target, and a shaded "acceptable range" invented for them would
+    # be a chart asserting an opinion nobody holds.
+    ys = [v for _, v in pts] + [v for _, v in rpts] + \
+        ([band[0], band[2]] if band else [])
     lo, hi = min(ys), max(ys)
     pad = (hi - lo) * 0.25 or max(abs(hi) * 0.05, 0.5)
     lo, hi = lo - pad, hi + pad
@@ -2250,14 +2269,15 @@ def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
     def X(t): return L + (t.timestamp() - t0) / max(t1 - t0, 1) * (W - L - R)
     def Y(v): return T + (hi - v) / max(hi - lo, 1e-9) * (H - T - B)
 
+    bandw = (f"a target band of {fmt.format(band[0])}{unit} to "
+             f"{fmt.format(band[2])}{unit}" if band else "")
     desc = (f"Line chart. {_span_words(pts)}, "
             f"between {fmt.format(min(v for _, v in pts))}{unit} and "
-            f"{fmt.format(max(v for _, v in pts))}{unit}, "
-            f"against a target band of {fmt.format(band[0])}{unit} to "
-            f"{fmt.format(band[2])}{unit}."
+            f"{fmt.format(max(v for _, v in pts))}{unit}"
+            + (f", against {bandw}." if band else ". There is no target range.")
             if pts else
-            f"Line chart with no readings from the pod; "
-            f"the target band is {fmt.format(band[0])}{unit} to {fmt.format(band[2])}{unit}.")
+            f"Line chart with no readings from the main source"
+            + (f"; the target is {bandw[2:]}." if band else "."))
     for p_, lbl, cls in secs:
         shape = "squares" if cls == "s-man" else "diamonds"
         desc += (f" {len(p_)} {lbl} result{'s' if len(p_) != 1 else ''} "
@@ -2268,11 +2288,12 @@ def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
     lab, names = name_svg(title, desc)
     o = [f'<svg viewBox="0 0 {W} {H}" class="chart" role="img"{lab}>', names]
     # Target band first, so data always draws on top of context.
-    o.append(f'<rect x="{L}" y="{Y(band[2]):.1f}" width="{W-L-R}" '
-             f'height="{max(Y(band[0])-Y(band[2]),1):.1f}" class="band"/>')
-    o.append(f'<line x1="{L}" y1="{Y(band[1]):.1f}" x2="{W-R}" y2="{Y(band[1]):.1f}" class="aim"/>')
-    o.append(f'<text x="{W-R-2}" y="{Y(band[1])-5:.1f}" class="aim-lbl" text-anchor="end">'
-             f'target {fmt.format(band[1])}</text>')
+    if band:
+        o.append(f'<rect x="{L}" y="{Y(band[2]):.1f}" width="{W-L-R}" '
+                 f'height="{max(Y(band[0])-Y(band[2]),1):.1f}" class="band"/>')
+        o.append(f'<line x1="{L}" y1="{Y(band[1]):.1f}" x2="{W-R}" y2="{Y(band[1]):.1f}" class="aim"/>')
+        o.append(f'<text x="{W-R-2}" y="{Y(band[1])-5:.1f}" class="aim-lbl" text-anchor="end">'
+                 f'target {fmt.format(band[1])}</text>')
 
     for v in (lo + (hi - lo) * f for f in (0, 0.5, 1)):
         o.append(f'<text x="{L-8}" y="{Y(v)+4:.1f}" class="ytick" text-anchor="end">{fmt.format(v)}</text>')
@@ -2294,9 +2315,9 @@ def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
 
     if len(pts) > 1:
         d = " ".join(f'{"M" if i == 0 else "L"}{X(t):.1f},{Y(v):.1f}' for i, (t, v) in enumerate(pts))
-        o.append(f'<path d="{d}" class="line s-pod"/>')
+        o.append(f'<path d="{d}" class="line {source}"/>')
     for t, v in pts:
-        o.append(f'<circle cx="{X(t):.1f}" cy="{Y(v):.1f}" r="5" class="dot s-pod" '
+        o.append(f'<circle cx="{X(t):.1f}" cy="{Y(v):.1f}" r="5" class="dot {source}" '
                  f'data-x="{X(t):.1f}" data-y="{Y(v):.1f}" '
                  f'data-key="{html.escape(keys.get(t, ""))}" '
                  f'data-label="{html.escape(t.strftime("%a %-d %b %H:%M"))}" '
@@ -2318,6 +2339,164 @@ def line_chart(series, band, fmt="{:.1f}", unit="", refs=None, ref_label="",
         o.append(f'<text x="{W-R}" y="{H-6}" class="xtick" text-anchor="end">{span[-1][0].strftime("%-d %b")}</text>')
     o.append("</svg>")
     return "".join(o)
+
+def rain_chart(days, title="Rain each day"):
+    """Daily rain as bars, on its own axis. `days` is [(date, inches or None)].
+
+    BARS, NOT A LINE: rain is an amount that fell on a day, and a line joining
+    Tuesday's half inch to Thursday's nothing draws rain on the Wednesday that
+    had none. A day with no figure draws NO bar and is not a dry day -- absent
+    is absent, as weather_by_day() keeps it. Neutral ink rather than a series
+    colour: the three series colours already mean pump, spa and sheer.
+    """
+    W, H = 720, 140
+    L, R, T, B = 44, 14, 14, 26
+    pts = sorted((d, v) for d, v in days if v is not None)
+    if not pts:
+        return '<p class="empty">No weather collected yet.</p>'
+    hi = max(max(v for _, v in pts), 0.25)
+    d0, d1 = pts[0][0], pts[-1][0]
+    span = max((d1 - d0).days, 1) + 1
+    bw = max((W - L - R) / span * 0.8, 1.2)
+
+    def X(d): return L + ((d - d0).days + 0.5) / span * (W - L - R)
+    def Y(v): return T + (hi - v) / hi * (H - T - B)
+
+    wet = [(d, v) for d, v in pts if v >= 0.05]
+    total = sum(v for _, v in pts)
+    most = max(pts, key=lambda p: p[1])
+    desc = (f"Bar chart of daily rain from {d0.strftime('%-d %b %Y')} to "
+            f"{d1.strftime('%-d %b %Y')}: {total:.2f} inches in all, on "
+            f"{len(wet)} day{'s' if len(wet) != 1 else ''} of at least 0.05 inch"
+            + (f"; the wettest was {most[0].strftime('%-d %b')} with "
+               f"{most[1]:.2f} inches." if most[1] > 0 else "; none fell."))
+    lab, names = name_svg(title, desc)
+    o = [f'<svg viewBox="0 0 {W} {H}" class="chart" role="img"{lab}>', names]
+    for v in (0, hi / 2, hi):
+        o.append(f'<text x="{L-8}" y="{Y(v)+4:.1f}" class="ytick" '
+                 f'text-anchor="end">{v:.2f}</text>')
+    o.append(f'<line x1="{L}" y1="{Y(0):.1f}" x2="{W-R}" y2="{Y(0):.1f}" class="hgrid"/>')
+    for d, v in pts:
+        if v <= 0:
+            continue
+        o.append(f'<rect x="{X(d)-bw/2:.1f}" y="{Y(v):.1f}" width="{bw:.1f}" '
+                 f'height="{max(Y(0)-Y(v), 0.8):.1f}" class="rainbar">'
+                 f'<title>{html.escape(d.strftime("%a %-d %b"))} — {v:.2f} in</title></rect>')
+    o.append(f'<text x="{L}" y="{H-6}" class="xtick">{d0.strftime("%-d %b")}</text>')
+    o.append(f'<text x="{W-R}" y="{H-6}" class="xtick" text-anchor="end">'
+             f'{d1.strftime("%-d %b")}</text>')
+    o.append(f'<text x="{L+4}" y="{T+2:.1f}" class="aim-lbl">inches</text>')
+    o.append("</svg>")
+    return "".join(o)
+
+
+def calcium_section(rows, f, heat, have_weather, drain_note=""):
+    """Home's calcium-and-rain card: the graded finding, then every interval.
+
+    EVERY INTERVAL IS LISTED, the unusable ones too with their reason, because
+    a finding that rests on four pairs out of eleven should show the other
+    seven rather than let a reader assume there were only four.
+    """
+    from . import calcium as _ca
+    if not have_weather:
+        return ('<p class="empty">No weather collected yet. Set the pool\u2019s '
+                'postal code on the <a href="#settings" data-tab-link="settings">'
+                'Settings</a> tab and rain starts to be recorded.</p>')
+    if not rows:
+        return ('<p class="empty">Fewer than two calcium results from the same lab, '
+                'so there is no interval to look at yet.</p>')
+    body = []
+    for r in rows:
+        air = f"{r['air_max']:.0f}°" if r.get("air_max") is not None else "—"
+        body.append(
+            "<tr" + ("" if r["use"] else ' class="ca-out"') + ">"
+            f"<td>{html.escape(r['start'].strftime('%-d %b'))} → "
+            f"{html.escape(r['end'].strftime('%-d %b'))}</td>"
+            f"<td>{html.escape(r['src'])}</td>"
+            f"<td class=\"num\">{r['days']:.0f}</td>"
+            f"<td class=\"num\">{r['ch0']:.0f} → {r['ch1']:.0f}</td>"
+            f"<td class=\"num\">{r['dosed']:+.0f}</td>"
+            f"<td class=\"num\">{r['net']:+.0f}</td>"
+            f"<td class=\"num\">{r['rain']:.2f}</td>"
+            f"<td class=\"num\">{(format(r['drained'], 'g') + ' in') if r.get('drained') else '—'}</td>"
+            f"<td class=\"num\">{air}</td>"
+            f"<td>{('used — the answer rests on it' if r.get('pivotal') else 'used') if r['use'] else html.escape(r['why'])}</td></tr>")
+    heat_s = ""
+    if heat:
+        lean = ("warmer intervals kept more calcium than rain and time explain, "
+                "which is what evaporation concentrating it would do"
+                if heat["r"] > 0.3 else
+                "warmer intervals lost more calcium than rain and time explain"
+                if heat["r"] < -0.3 else
+                "air temperature shows no clear link to what is left over")
+        heat_s = (f'<p class="sub">Temperature: r = {heat["r"]:+.2f} over '
+                  f'{heat["n"]} intervals — {lean}. A direction, not a coefficient.</p>')
+    drain_s = (f'<p class="sub">{html.escape(drain_note)}</p>' if drain_note else
+               '<p class="sub">No drains logged. If water was let out — to stop '
+               'an overflow after rain, or to lower the level — mark it under '
+               '<i>What was done</i> on Equipment health below, with how many '
+               'inches came off, and this section counts the calcium that went '
+               'with it.</p>')
+    return (f'<p class="ca-find">{html.escape(_ca.sentence(f))}</p>' + heat_s + drain_s +
+            '<div class="scroll"><table><caption class="sr">'
+            'Calcium between consecutive results from the same lab</caption>'
+            '<thead><tr><th scope="col">Between</th><th scope="col">Lab</th>'
+            '<th scope="col" class="num">Days</th><th scope="col" class="num">Calcium, ppm</th>'
+            '<th scope="col" class="num">Dosed</th><th scope="col" class="num">Net</th>'
+            '<th scope="col" class="num">Rain, in</th><th scope="col" class="num">Drained</th>'
+            '<th scope="col" class="num">Air high</th>'
+            '<th scope="col">In the fit</th></tr></thead><tbody>'
+            + "".join(body) + "</tbody></table></div>")
+
+
+def setup_missing(gallons, have_readings, have_weather, have_panel):
+    """[(what, why it matters, where to fix it)] for a pool not yet set up.
+
+    FROM THE DATA, NOT FROM A CHECKLIST TICKED ONCE. A fresh install opens on a
+    Home page that computes no dose and does not say why: the volume is unset,
+    nothing has been collected, the weather has no location. DEPLOY.md called
+    all of that optional, and only the volume truly is not. Each item here is
+    true until the thing it asks for exists, so the card goes away by itself
+    and comes back if, say, a lab login stops producing readings.
+    """
+    out = []
+    if not gallons:
+        out.append(("Pool volume",
+                    "every dose is a quantity per gallon, so none can be worked out",
+                    '<a href="#volume" data-tab-link="volume">Pool volume</a> to '
+                    'trace it, or type it in <a href="#settings" '
+                    'data-tab-link="settings">Settings</a>'))
+    if not have_readings:
+        out.append(("Readings",
+                    "nothing has been measured yet, so there is nothing to act on",
+                    'a WaterGuru or Leslie\u2019s login under <a href="#settings" '
+                    'data-tab-link="settings">Settings \u2192 Logins</a>, or a test '
+                    'kit result on <a href="#collection" data-tab-link="collection">'
+                    'Collection</a>'))
+    if not have_weather:
+        out.append(("Where the pool is",
+                    "no rain or air temperature, and no calcium-and-rain estimate",
+                    'the postal code in <a href="#settings" data-tab-link="settings">'
+                    'Settings</a>'))
+    if not have_panel:
+        out.append(("Pool controller (optional)",
+                    "no pump hours, no controls, no equipment health",
+                    'the Raspberry Pi at the panel: DEPLOY.md, step 2'))
+    return out
+
+
+def setup_card(missing):
+    """The card itself, or "" once nothing is missing."""
+    if not missing:
+        return ""
+    items = "".join(f"<li><b>{html.escape(w)}</b> — {html.escape(why)}. "
+                    f"Set it with {fix}.</li>" for w, why, fix in missing)
+    return ('<div class="card setup-card" role="note" aria-label="Finish setting up">'
+            '<p class="setup-h">Finish setting up</p>'
+            f'<ul>{items}</ul>'
+            '<p class="sub" style="margin:6px 0 0">This goes away by itself as each '
+            'one is done.</p></div>')
+
 
 # Fixed order and fixed style per lab, so a source keeps its identity across
 # every panel and never changes appearance because a filter changed the mix.
@@ -2560,6 +2739,19 @@ def version_string():
     from . import __version__
     v = f"v{__version__}"
 
+    rev = revision()
+    return v + f" · {rev}" if rev else v
+
+
+def revision():
+    """The running build's `git describe --always --dirty --tags`, or "".
+
+    THE ONE READER, because two things ask: the footer, and the update check
+    (updates.py), which compares this against the newest published release. Two
+    readers with their own order of git-versus-REVISION would be two answers to
+    "what is running", and the update notice would be wrong exactly when the
+    footer was right.
+    """
     # GIT FIRST, WHERE THERE IS A GIT. This read REVISION first, and the deploy
     # writes REVISION into the SOURCE TREE and used to leave it there -- so every
     # page rendered on the developer's machine afterwards was stamped with the
@@ -2584,7 +2776,7 @@ def version_string():
                 ["git", "-C", config.root(), "describe", "--always", "--dirty", "--tags"],
                 capture_output=True, text=True, timeout=3)
             if r.returncode == 0 and r.stdout.strip():
-                return v + f" · {r.stdout.strip()}"
+                return r.stdout.strip()[:60]
         except (OSError, subprocess.SubprocessError):
             # Only "git is not here" is expected and ignorable. A broader except
             # hid a NameError in this function for exactly as long as it existed:
@@ -2597,10 +2789,11 @@ def version_string():
             with open(rev_file) as f:
                 rev = f.read().strip()[:60]
             if rev:
-                return v + f" · {rev}"
+                return rev
     except OSError:
         pass
-    return v
+    return ""
+
 
 def check_public_is_usable(page):
     """The public build must not ship a feature the public cannot operate.
@@ -3593,6 +3786,11 @@ HOUSEHOLD_LSI_MARK = r'data-lsi="household"'
 # from the public build whole, and the fit is not even computed for it; this is
 # what says so if either stops being true.
 HOUSEHOLD_FIT_MARK = r'data-fit="household"'
+# And the line saying a newer poolhound is out (collection.update_notice). It
+# names the version this install runs and where it came from, which is a fact
+# about one deployment, so it is private -- on the Collection tab, which the
+# public build cuts whole. On the leak list so that stays checked.
+UPDATE_NOTICE_MARK = r'data-update="notice"'
 
 def build_all():
     """BOTH builds, public first: [(public, path, bytes), ...].
@@ -3708,16 +3906,15 @@ def _build(public=False, out_name=None):
     latest    = newest(readings)
     wg_lab    = newest(lab)
     photo     = newest(leslies)
-    byhand    = newest(manual)
-    LAB       = best_lab((wg_lab, "WaterGuru lab"), (photo, "Leslie's"),
-                         (byhand, "By hand"))
+    LAB       = best_lab((lab, "WaterGuru lab"), (photo, "Leslie's"),
+                         (manual, "By hand"))
     # pH and free chlorine, reconciled across every source that reports them --
     # the pod included, so a pod reading daily still wins on recency. Without
     # this the only door for these two was readings.csv, and an install without
     # a WaterGuru subscription got "unknown" on the two tiles that drive most of
     # what this product is for.
-    DAILY     = best_lab((latest, "WaterGuru pod"), (wg_lab, "WaterGuru lab"),
-                         (photo, "Leslie's"), (byhand, "By hand"),
+    DAILY     = best_lab((latest, "WaterGuru pod"), (lab, "WaterGuru lab"),
+                         (photo, "Leslie's"), (manual, "By hand"),
                          measures=DAILY_MEASURES)
     HIST      = lab_history((lab, "WaterGuru lab"), (leslies, "Leslie's"),
                             (manual, "By hand"))
@@ -3730,7 +3927,8 @@ def _build(public=False, out_name=None):
     TG        = targets(LAB, POOL.get("sanitiser"), photo.get("sanitizer", ""))
     labcharts = "".join(
         lab_chart(m, HIST[m], TG.get(m), "{:.2f}" if m in ("copper", "iron", "saturation_index") else "{:.0f}")
-        for m in ("ta", "ch", "cya", "salt", "phosphates", "copper")
+        for m in ("ta", "ch", "cya", "salt", "phosphates", "copper", "iron",
+                  "saturation_index")
         if HIST.get(m))
     # HOME IS NOT IN THE PUBLIC FILE, SO IT IS NOT COMPUTED FOR IT. The day
     # strip, the trend charts, the right-now strip, the power card and the
@@ -3845,6 +4043,82 @@ def _build(public=False, out_name=None):
     fc_chart = "" if public else _trend("free_cl", TG["free_cl"], "{:.1f}", " ppm",
                                        "Free chlorine over time")
     ph_chart = "" if public else _trend("ph", TG["ph"], "{:.2f}", "", "pH over time")
+    # WATER TEMPERATURE HAS NO TARGET, so no band: line_chart() draws none
+    # rather than an invented comfort range. The pod's own reading, the one
+    # it takes with every chlorine and pH test.
+    temp_chart = "" if public else _trend("water_temp", None, "{:.0f}", "°F",
+                                         "Water temperature over time")
+
+    # -- weather --------------------------------------------------------------
+    # Rain and air temperature from weather.csv, through the one loader the
+    # fit reads, so a chart and a coefficient cannot disagree about a day.
+    # Two frames, never one: inches and degrees share nothing but the dates.
+    WX = {} if public else weather_by_day()
+
+    def _wx_days(since):
+        out = []
+        for k, day in WX.items():
+            try:
+                d = dt.date.fromisoformat(k)
+            except ValueError:
+                continue
+            if since is None or d >= since.date():
+                out.append((d, day))
+        return sorted(out, key=lambda p: p[0])
+
+    def _rain(since):
+        ds = _wx_days(since)
+        return rain_chart([(d, day.get("precip_in")) for d, day in ds]) if ds else None
+
+    def _air(since):
+        ds = [(dt.datetime.combine(d, dt.time(15)).isoformat(), day.get("air_max_f"))
+              for d, day in _wx_days(since) if day.get("air_max_f") is not None]
+        return (line_chart(ds, None, "{:.0f}", "°F", title="Air temperature, daily high",
+                           source="s-air") if ds else None)
+
+    rain_chart_html = "" if public or not WX else ranged_chart(_rain)
+    air_chart_html = "" if public or not WX else ranged_chart(_air)
+
+    # -- calcium and rain -----------------------------------------------------
+    # The owner's question, answered with a grade: see calcium.py for the model
+    # and for why only same-lab pairs count. chemicals.effects() is handed in so
+    # the dose arithmetic stays in the one module that owns it.
+    calcium_html = ""
+    if not public:
+        from . import calcium as _ca
+        from . import chemicals as CH
+
+        def _fx(chem, amount, unit, pct, gallons):
+            spec = CH.CHEMICALS.get(chem)
+            if spec is None:
+                return None
+            return CH.effects(chem, amount, unit,
+                              float(pct) if pct not in (None, "") else spec["default_pct"],
+                              gallons)
+        # Drains from the maintenance log, and the depth that makes inches a
+        # share of the water: the traced shape's average, the one figure the
+        # Volume tab already shows. No trace, no depth, and the page says so.
+        from . import equipment as _eqm, pool_shape as _ps
+        _drains = _eqm.drains(rows(_eqm.FILE), when)
+        _depth = None
+        try:
+            _shape = _ps.load()
+            if _shape and _shape.get("points"):
+                _v, _ = _ps.compute(_shape)
+                _depth = (_v or {}).get("average_depth_ft")
+        except Exception:                                # noqa: BLE001
+            _depth = None        # a shape that will not compute is no depth
+        if not _depth:
+            try:
+                _depth = float(POOL.get("average_depth_ft") or 0) or None
+            except (TypeError, ValueError):
+                _depth = None
+        CA_ROWS = _ca.intervals(HIST.get("ch", []), WX, chems, config.volume(CFG), _fx,
+                                when, drains=_drains, depth_ft=_depth)
+        CA_FIT = _ca.fit(CA_ROWS)
+        CA_HEAT = _ca.heat_link(CA_ROWS)
+        calcium_html = calcium_section(CA_ROWS, CA_FIT, CA_HEAT, bool(WX),
+                                       _ca.drain_note(CA_ROWS, _depth))
 
     # -- day rows -------------------------------------------------------------
     # Bounded at 30, and it SAYS SO. This is the same silent truncation
@@ -3996,6 +4270,24 @@ def _build(public=False, out_name=None):
             WX, config.volume(CFG)),
         salt_low=(TG.get("salt") or (None,))[0], cfg=CFG, weather=WX)
     ACTS += _equipment.actions(EQUIP)
+    # The WaterGuru cassette, forecast from its own count (cassette.py), and
+    # the vendor's dosing advice beside this page's (advice.py). Private: the
+    # household's device and the household's water. The pod's own "replace
+    # cassette" alert is folded INTO the forecast's item, so the page says one
+    # thing about the cassette rather than two; the public build keeps the
+    # alert-only item it always had.
+    from . import advice as _advice, cassette as _cassette
+    POD_FC = None if public else _cassette.forecast(
+        rows("pod.csv"), dt.datetime.now(), when, num)
+    if POD_FC:
+        _said = "; ".join(a["consumable"] for a in ACTS if a.get("consumable"))
+        ACTS = [a for a in ACTS if not a.get("consumable")] + \
+            _cassette.actions(POD_FC, _said)
+    if not public:
+        _now_t = {k: (DAILY.get(k) or LAB.get(k) or {}).get("measured")
+                  for k in set(_advice.MEASURE.values())}
+        ACTS += _advice.unmatched(_advice.attach(
+            ACTS, _advice.current(rows("wg_advice.csv"), _now_t, when)))
     # Anomalies: what is wrong THIS hour -- a heater with no water through it,
     # a spa too hot, a freezing night with the pump stopped. Private, like
     # equipment health. watch.anomaly_inputs() is what bin/watch hands the
@@ -4065,6 +4357,8 @@ def _build(public=False, out_name=None):
                 f'<h3>{html.escape(a["title"])}</h3></div>'
                 f'<p class="a-d">{a["detail"]}</p>'
                 + (f'<p class="a-dose"><b>{html.escape(a["dose"])}</b></p>' if a["dose"] else "")
+                # The vendor's second opinion (advice.py), already escaped there.
+                + (f'<p class="a-n">{a["vendor"]}</p>' if a.get("vendor") else "")
                 + queued
                 + (f'<p class="a-n">{html.escape(a["note"])}</p>' if a["note"] else "")
                 # Where the number came from and how old it is. Prose that states
@@ -4416,7 +4710,12 @@ def _build(public=False, out_name=None):
         spa_templates=panels.spa_templates_json(),
         generated=dt.datetime.now().strftime("%a %-d %b %Y, %H:%M"),
         alert_html=alert_html, tiles="".join(tiles),
-        fc_chart=fc_chart, ph_chart=ph_chart,
+        setup="" if public else setup_card(setup_missing(
+            config.volume(CFG), bool(readings or lab or leslies or manual),
+            bool(WX) or _wx_configured(), bool(samples))),
+        fc_chart=fc_chart, ph_chart=ph_chart, temp_chart=temp_chart,
+        rain_chart=rain_chart_html, air_chart=air_chart_html,
+        calcium=calcium_html,
         fc_state=fc_state, ph_state=ph_state,
         rows="".join(rowhtml), model=model, fit=FIT_HTML, tables=tables,
         power="" if public else power_block(
@@ -4619,7 +4918,8 @@ def _build(public=False, out_name=None):
         # that ever stops being true.
         patterns = [r"192\.168\.\d+\.\d+", r"/Users/", r"smtp_credentials",
                     r"agent\.token", r"ctl-circuits", r"ctl-hist",
-                    r"priv:start", HOUSEHOLD_LSI_MARK, HOUSEHOLD_FIT_MARK] + _legacy + _routes
+                    r"priv:start", HOUSEHOLD_LSI_MARK, HOUSEHOLD_FIT_MARK,
+                    UPDATE_NOTICE_MARK] + _legacy + _routes
         patterns += [re.escape(str(s)) for s in
                      (CFG.get("site", {}).get("never_publish") or [])]
         # And the other direction. The excision above removes markup and script

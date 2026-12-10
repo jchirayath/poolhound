@@ -346,8 +346,9 @@ is kept rather than joined by a second mount.
 | `requirements-gate.txt` | the gate's LOCK, generated from `requirements-gate.in` the same way |
 | `compose.poolhound.yml` | the service, merged into the server's compose.yml |
 | `compose.yml` | **the whole stack** — Caddy and poolhound, for a server running nothing else. This is the one to use |
+| `compose.tunnel.yml` | the **no open ports** overlay, added by `install.sh` only when `.env` holds a `TUNNEL_TOKEN`: `cloudflared` dials out to Cloudflare, Caddy publishes nothing and serves `http://` to cloudflared alone, on a network the two share and poolhound is not on. Same vhost, same auth snippet |
 | `poolhound.caddy` | the site: what is public, what is behind the sign-in, and why it is one `route` block. Addresses come from `{$POOLHOUND_PUBLIC_HOSTS}` |
-| `caddy` | `Caddyfile` (the wrapper that imports the rest) and the two auth snippets — `auth-password.caddy` and `auth-forward.caddy` |
+| `caddy` | `Caddyfile` (the wrapper that imports the rest) and the two auth snippets — `auth-password.caddy` and `auth-forward.caddy`. Tunnel mode only: `Caddyfile.tunnel` (the same, plus trusting the pinned tunnel subnet's `CF-Connecting-IP`) and `edge-tunnel.caddyfile` (spliced into the top of the vhost's route: plain http is sent to https before any sign-in) |
 | `poolhound-cron` | the collectors; the sampler is NOT here, it is on the Pi |
 | `install-cron.sh` | the STANDALONE stack's schedule: run with sudo on the server, from the checkout, it installs `poolhound-cron` for that checkout in `/etc/cron.d`, the log's rotation, and the backup directory owned by uid 1010. `--check` compares, `--print` shows. The Azure deployment installs its own and this refuses to replace it |
 | `poolhound-logrotate` | keeps the collectors' logs from filling the server's disk |
@@ -359,7 +360,8 @@ is kept rather than joined by a second mount.
 | `update-pi.sh` | ships the agent to the Pi, and `--check` compares its REVISION. Before each deploy it tars the current install into `/var/backups/poolhound` on the Pi (root-only, 0700, newest three kept; one small write to the card per deploy) — restore with `sudo tar xzf /var/backups/poolhound/poolhound-pre-<stamp>.tgz -C /opt` |
 | `rev-freshness.sh` | the one comparison both `--check`s use for "is it CURRENT": a deployed REVISION against `origin/main` (fetched) and local `main`. Behind, not on main, dirty, or unanswerable fails; unpushed only warns. Validates the REVISION before git sees it, because it was read off another machine |
 | `poolhound-local.html` | **poolhound local**: a copy of the optional page on the author's Pi — friendly circuit names, verified switching, and the agent's activity list — with the hostname removed. Nothing installs it; it is a reference, and `bin/screenshots` photographs it against a synthetic AqualinkD. See "Naming the door a panel change came through" |
-| `pull-backup.sh` | run on a WORKSTATION: brings the newest server tarball off the VM, verifies it opens, holds `samples.csv` and that it is no shorter than the last copy's, keeps the newest 30 plus one a month for a year (by count, never by mtime). Read-only on the server, and it writes no CSV anywhere — it is not a collector, which is the distinction `refuse_off_deployment()` is about. `--check` grades what is already local and exits non-zero when it has gone stale |
+| `pull-backup.sh` | run on a WORKSTATION: brings the newest server tarball off the VM, verifies it opens, holds `samples.csv` and that it is no shorter than the last copy's, keeps the newest 30 plus one a month for a year (by count, never by mtime). Read-only on the server, and it writes no CSV anywhere — it is not a collector, which is the distinction `refuse_off_deployment()` is about. `--check` grades what is already local and exits non-zero when it has gone stale. With `POOLHOUND_PULL_FROM=poolhound-backup@HOST` (and optionally `POOLHOUND_PULL_KEY`) it pulls over plain ssh from a server installed with `install.sh` instead, from any Linux or Mac; there a copy with no `samples.csv` (no Pi) must hold at least one history file and none of the append-only ones may shrink, while a pool whose last copy held `samples.csv` keeps the strict rule. `--print-schedule` / `--install-schedule` give that mode a daily crontab line or LaunchAgent (`com.poolhound.backup-pull-ssh`, never the Azure one's label) |
+| `backup-serve.sh` | the ONLY command the off-site backup key can run. `install.sh --add-backup-key 'ssh-ed25519 …'` installs it root-owned as `/usr/local/libexec/poolhound-backup-serve`, creates the `poolhound-backup` system user in gid 1010 (which owns the backup directory), and pins the key to it with `command="…",restrict` in a root-owned `authorized_keys`. It answers `list`, `get NAME` (exactly `poolhound-YYYYMMDD-HHMMSS.tgz`, never a link) and `ack NAME`, which stamps `/var/lib/poolhound/status/offsite-pull` so `install.sh --check` can say when the last off-site copy was taken. Not used by the Azure deployment |
 | `aqualinkd` | the AqualinkD patch that reads the panel's OWN programs (`GET /api/programs`), `build.sh` that builds and tests it, and `install-pi.sh` with `--check` and `--rollback`. Its README says why it is inside AqualinkD rather than beside it |
 | `launchd` | `com.poolhound.backup-pull.plist`: the daily 04:10 schedule for the above, on a Mac. launchd rather than cron because macOS sleeps and cron does not fire while it is asleep — a backup that silently does not happen on the nights it matters. A TEMPLATE: `@@CHECKOUT@@` and `@@HOME@@` are filled by the `sed` in its header at install, because launchd cannot expand `~` and this tree names nobody's home directory |
 | `server.env.example` | every setting either deployment reads, marked by which one. `install.sh` writes `.env` for you, so you need this only for the Azure deployment or to edit by hand |
@@ -386,6 +388,16 @@ as root). It does, in order:
 5. Generates `agent.token`.
 6. Builds and starts the stack.
 7. Runs `install-cron.sh`.
+
+**CI runs it for real.** `.github/workflows/install.yml` runs this script
+unattended on a fresh runner as `pool.localhost` (Caddy signs a `*.localhost`
+name with its own authority, so the certificate is the one step it cannot
+prove), then checks the public page, the password gate, `--add-user` with a
+role, `--roles`, a re-run that must leave `deploy/.env` and the token alone,
+and the cron schedule. On any change under `deploy/` or `poolhound/`, and
+weekly, because the base images move on their own. The author deploys with
+`bootstrap-server.sh`, so without this job nothing exercised the stranger's
+path at all.
 
 Caddy gets a certificate for `PUBLIC_HOSTS`, the container seeds `config.toml`
 beside the readings on first run and tells you it did, and you set the pool's
@@ -429,6 +441,28 @@ public half still works — the right failure for a forgotten setting.
 |---|---|---|
 | `password` (default) | Caddy checks a bcrypt hash from `users.caddy` | nothing else |
 | `forward` | oauth2-proxy, and whatever provider it fronts — Entra ID, Google, anything it speaks | a container at `oauth2-proxy:4180`, a registered application, and `OAUTH2_HOST` |
+
+**Groups from the provider, with `forward`.** Who may do what can come from the
+provider as well as from `config.toml`'s address lists. In Entra ID: create
+security groups (for example "Poolhound Admins", "Poolhound Operators"), make
+sure the app registration oauth2-proxy uses emits them (Token configuration →
+groups claim → Security groups), and map each group's **object id** to a level
+in `[access.roles]` (see `config/config.example.toml`). oauth2-proxy's default
+groups claim already carries them, with `--set-xauthrequest`. A person gets the
+higher of their list level and their group's. A membership change reaches
+poolhound at that person's next sign-in.
+
+App roles work the same way by value, with `--oidc-groups-claim=roles` — but
+that flag changes what EVERY app behind the same oauth2-proxy sees as groups,
+and the session cookie is shared, so an app that matches security-group ids
+(this deployment's netinventory does) loses them. Groups need no proxy change.
+
+Optionally set `POOLHOUND_ALLOWED_ROLES` in caddy's environment —
+comma-separated, no spaces — to turn away at the proxy anybody holding none of
+those roles; unset, nobody is turned away. Set it only after everybody in the
+address lists also holds a role, or they are turned away too. Several apps can
+share one oauth2-proxy and one app registration this way: each vhost asks for
+its own roles.
 
 
 ## Backups — what is recoverable, and what is not

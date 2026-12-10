@@ -442,6 +442,13 @@ h2 { font-size:var(--h2); margin:0 0 6px; letter-spacing:-.012em;
 .ytick,.xtick { fill:var(--ink3); font-size:10px; font-variant-numeric:tabular-nums; }
 .line { fill:none; stroke:var(--pump); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .dot { fill:var(--pump); stroke:var(--panel); stroke-width:2; }
+.rainbar { fill:var(--ink2); }
+.setup-card { border-left:3px solid var(--aim); margin:0 0 16px; }
+.setup-card .setup-h { font-family:var(--serif); font-size:var(--h3);
+  font-weight:600; margin:0 0 6px; }
+.setup-card ul { margin:0; padding-left:18px; line-height:1.5; }
+.ca-find { font-size:15px; line-height:1.45; margin:0 0 8px; }
+tr.ca-out td { color:var(--ink3); }
 .lastlbl { fill:var(--ink); font-size:12.5px; font-weight:640; font-variant-numeric:tabular-nums; }
 
 /* ---- day strips ---- */

@@ -1,0 +1,109 @@
+# poolhound with NO OPEN PORTS: an overlay on compose.yml, for a connection
+# that cannot accept inbound 80/443 (CGNAT, an ISP that blocks them, a router
+# you cannot forward). install.sh adds it -- `-f compose.yml -f compose.tunnel.yml`
+# -- only when deploy/.env holds a TUNNEL_TOKEN, and DEPLOY.md ("No open
+# ports?") is the checklist. Without that token this file is never read.
+#
+# WHAT CHANGES, AND WHAT DELIBERATELY DOES NOT
+#
+#   cloudflared   new. It dials OUT to Cloudflare and carries requests for your
+#                 public hostname back in. Nothing on this machine listens on
+#                 the internet any more.
+#   caddy         publishes nothing, and serves the site over plain http on the
+#                 docker network, for cloudflared alone. The vhost
+#                 (poolhound.caddy) and the auth snippet are THE SAME FILES:
+#                 the identity-header strips, the sign-in, the proxy secret and
+#                 the route table all still stand in front of every request.
+#   poolhound     unchanged, and still reachable only from Caddy.
+#
+# WHY PLAIN HTTP BETWEEN cloudflared AND CADDY, rather than https with an
+# internal certificate and noTLSVerify: Caddy picks http by the SITE ADDRESS
+# alone (`http://pool.example.com`), so the only line that differs is the
+# environment variable that already carries the address -- not the Caddyfile,
+# not the vhost, not the auth snippet. An internal certificate that cloudflared
+# is told not to verify authenticates nothing; it would be encryption across a
+# bridge both ends of which are on this machine, at the price of a second
+# Caddy configuration. Cloudflare's edge is where the visitor's TLS ends, and
+# DEPLOY.md says plainly what that means.
+#
+# Your public hostname is configured in Cloudflare's dashboard, not here: the
+# tunnel's "public hostname" must point at http://caddy:80. Nothing on this
+# side can check that, so install.sh's own probes ask Caddy from inside its
+# container, and say so.
+# One spelling of the subnet, for the network and for Caddy's trust in it.
+x-tunnel-subnet: &tunnel_subnet "${TUNNEL_SUBNET:-172.31.253.0/28}"
+
+services:
+  caddy:
+    # NOTHING PUBLISHED. `!reset` drops compose.yml's 80 and 443 rather than
+    # adding to them; it needs Docker Compose 2.24 or later, which install.sh
+    # checks before it uses this file.
+    ports: !reset []
+    environment:
+      # `http://host` for each of your names, written by install.sh. The
+      # scheme is what tells Caddy not to ask Let's Encrypt for a certificate
+      # it could never receive -- no inbound 80 or 443 means no challenge can
+      # reach it.
+      POOLHOUND_PUBLIC_HOSTS: "${TUNNEL_SITES:?install.sh writes TUNNEL_SITES in tunnel mode}"
+      # The tunnel network's subnet, pinned below: the ONLY peers whose
+      # CF-Connecting-IP and Cf-Visitor Caddy believes.
+      POOLHOUND_TUNNEL_CIDR: *tunnel_subnet
+    volumes:
+      # Over Caddyfile: the same file plus trusted_proxies for that subnet and
+      # client_ip_headers CF-Connecting-IP, which only a global option can say.
+      - ./caddy/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+      # Spliced into the top of the vhost's route by its glob import: a
+      # plain-http visit is sent to https before any sign-in is asked for.
+      - ./caddy/edge-tunnel.caddyfile:/etc/caddy/edge/tunnel.caddyfile:ro
+    networks: [default, tunnel]
+
+  poolhound:
+    environment:
+      # Read the visitor from the X-Forwarded-For edge-tunnel.caddyfile shapes
+      # ("<visitor>, <cloudflared>") instead of its right-most hop, which here
+      # is cloudflared for everybody. server.client_key() says why it is safe.
+      POOLHOUND_TUNNEL_CLIENT_HOP: "1"
+
+  cloudflared:
+    # By digest: cloudflare/cloudflared:2026.12.0's multi-arch index as of
+    # 2026-12-09. Refresh it deliberately with
+    # `docker buildx imagetools inspect cloudflare/cloudflared:<version>`.
+    image: cloudflare/cloudflared:2026.12.0@sha256:cfe98613e211b393c5dd7dfd7adc4d302a16d87d7601b5f193edf343cc1e0254
+    restart: unless-stopped
+    # The token is NOT on this command line, where `ps` on the host would show
+    # it to every user: cloudflared reads TUNNEL_TOKEN from its environment.
+    # --no-autoupdate because the image is pinned; an updater inside a pinned
+    # container is a second, unreviewed way for the binary to change.
+    # --metrics on a FIXED port so install.sh can ask /ready (200 only while a
+    # connection to Cloudflare is up) from Caddy's container -- the image has
+    # no shell or client of its own. Reachable from the tunnel network only,
+    # which holds Caddy and nothing else, and never published.
+    command: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:20241", "run"]
+    environment:
+      # The credential that lets this machine serve your hostname. It lives in
+      # deploy/.env (0600, root) and nowhere else; `docker inspect` shows it,
+      # and only root can run that.
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?set TUNNEL_TOKEN in deploy/.env, or drop compose.tunnel.yml}"
+    # ON ITS OWN NETWORK WITH CADDY AND NOTHING ELSE. The target of a tunnel is
+    # chosen in Cloudflare's dashboard, so this is what makes "point it at
+    # poolhound:8787" impossible rather than merely wrong: from here that name
+    # does not resolve and that address cannot be reached, so every request
+    # crosses Caddy's sign-in, strips and proxy secret first.
+    networks: [tunnel]
+    depends_on: [caddy]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 256m
+    pids_limit: 128
+
+networks:
+  # NOT internal: cloudflared must reach Cloudflare. It is the only thing on
+  # this network that wants to. The subnet is PINNED because Caddy trusts it by
+  # address; TUNNEL_SUBNET in deploy/.env moves it if it collides with one of
+  # yours (docker then refuses to create the network, and says so).
+  tunnel:
+    ipam:
+      config:
+        - subnet: *tunnel_subnet

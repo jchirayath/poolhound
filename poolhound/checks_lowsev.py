@@ -221,7 +221,7 @@ def t_the_command_log_pairs_its_durable_rows():
 # DERIVED FROM bin/, not typed: a new collector added to that directory and not
 # to this list would be exactly the exception this check exists to prevent, and
 # a hand-kept roster is how aqualink.py stayed the exception to append_row.
-COLLECTORS = ("wg-collect", "leslies", "watch", "chem", "backup")
+COLLECTORS = ("wg-collect", "leslies", "watch", "chem", "backup", "updates")
 
 
 def t_no_collector_runs_off_the_deployment():
@@ -582,11 +582,17 @@ def t_the_tree_names_no_real_deployment():
         "example.com", "example.org", "example.net", "example.invalid",
         "poolhound.example.com", "pool.example.com", "auth.example.com",
         "github.com", "raw.githubusercontent.com", "docs.github.com",
+        # THE UPDATE CHECK: bin/updates asks this host, once a day, for the
+        # newest release of `[updates] repo` -- and only when that is set.
+        "api.github.com",
         "waterguru.com", "lesliespool.com", "api.openai.com",
         # THE WEATHER SOURCE: its two endpoints, which bin/weather calls with a
         # location rounded to 0.1 degree, and its home page, which the Guide
         # links because the data is CC BY 4.0 and asks to be credited.
+        # Its geocoder too, which Settings asks once when the pool's postal
+        # code changes -- the code and a country are all that is sent.
         "api.open-meteo.com", "archive-api.open-meteo.com", "open-meteo.com",
+        "geocoding-api.open-meteo.com",
         "img.shields.io", "rfc-editor.org", "www.rfc-editor.org",
         "html.spec.whatwg.org", "developer.mozilla.org", "caddyserver.com",
         "smtp.gmail.com", "fonts.googleapis.com", "fonts.gstatic.com",
@@ -594,6 +600,18 @@ def t_the_tree_names_no_real_deployment():
         # deploy/install.sh offers Docker's own install script when Docker is
         # missing, and names the manual instructions when it is declined.
         "get.docker.com", "docs.docker.com",
+        # THE OPTIONAL TUNNEL (deploy/compose.tunnel.yml): DEPLOY.md sends
+        # somebody with no open ports to Cloudflare's dashboard to make one.
+        # Listed because choosing that mode makes Cloudflare a party to every
+        # request, and THREAT_MODEL.md's B1-prime says so.
+        "one.dash.cloudflare.com",
+        # GitHub's container registry: .github/workflows/image.yml publishes
+        # the server image there and deploy/install.sh pulls it -- after
+        # cosign checks the image's provenance was signed for a GitHub
+        # Actions run, whose OIDC issuer is the second name.
+        "ghcr.io", "token.actions.githubusercontent.com",
+        # Where DEPLOY.md sends somebody to install cosign.
+        "docs.sigstore.dev",
         # Azure's own service endpoints, which name no tenant.
         "storage.file.core.windows.net", "vault.azure.net",
         # Standards and vendor documentation the design notes cite.

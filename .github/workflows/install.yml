@@ -1,0 +1,291 @@
+# A stranger's install, run for real on a fresh machine.
+#
+# WHY THIS EXISTS
+#
+# CLAUDE.md says a change to what a deploy needs must reach deploy/install.sh
+# and DEPLOY.md, "otherwise the path a stranger follows breaks while the
+# author's deploy stays green". Nothing checked that: the gates read the
+# installer as text, and the author deploys with bootstrap-server.sh, so
+# install.sh could stop working and every light stayed green. This job runs it
+# the way DEPLOY.md tells a newcomer to -- unattended, from the environment --
+# on a runner that has never seen poolhound, then signs in, gives a second
+# person a role, and runs it again to prove a re-run keeps the settings.
+#
+# pool.localhost, because a CI runner has no public DNS name: Caddy signs any
+# *.localhost name with its own local authority instead of asking Let's
+# Encrypt, and curl resolves it to this machine by itself. So the certificate
+# step is the one thing this cannot prove; everything after it is real.
+name: install
+
+on:
+  push:
+    paths:
+      - "deploy/**"
+      - "poolhound/**"
+      - "DEPLOY.md"
+      - ".github/workflows/install.yml"
+  # pull_request, never pull_request_target: see gates.yml.
+  pull_request:
+    paths:
+      - "deploy/**"
+      - "poolhound/**"
+      - "DEPLOY.md"
+      - ".github/workflows/install.yml"
+  # And weekly, because the base images and Docker's own packages move without
+  # anybody touching this repository.
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+# No ${{ }} anywhere in this file, for the reason gates.yml gives.
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # TWO names, because a comma-separated list once produced a Caddyfile
+      # that would not load at all, and one name could never show it.
+      POOLHOUND_HOST: pool.localhost,www.pool.localhost
+      POOLHOUND_EMAIL: ci@example.com
+      POOLHOUND_TZ: America/Los_Angeles
+      # A throwaway password for a throwaway machine. It protects nothing.
+      POOLHOUND_PASSWORD: ci-only-not-a-secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # `sudo env VAR=...`, not `sudo -E`: the runner's sudo refuses to keep
+      # the environment ("preserving the entire environment is not
+      # supported"), and so does a growing number of distributions' -- the
+      # first run of this job proved it, and the installer's own header now
+      # says the same.
+      - name: install, exactly as DEPLOY.md says
+        run: sudo env POOLHOUND_HOST="$POOLHOUND_HOST" POOLHOUND_EMAIL="$POOLHOUND_EMAIL" POOLHOUND_TZ="$POOLHOUND_TZ" POOLHOUND_PASSWORD="$POOLHOUND_PASSWORD" ./deploy/install.sh
+
+      - name: the public page is served
+        run: |
+          code=$(curl -sk -o /tmp/index.html -w '%{http_code}' https://pool.localhost/)
+          test "$code" = 200
+          grep -q 'poolhound' /tmp/index.html
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://www.pool.localhost/)" = 200
+
+      - name: the private page wants a password, and takes the right one
+        run: |
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://pool.localhost/admin.html)" = 401
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -u owner:wrong-password https://pool.localhost/admin.html)" = 401
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -u "owner:$POOLHOUND_PASSWORD" https://pool.localhost/admin.html)" = 200
+
+      - name: the API answers through the proxy
+        run: curl -fsk https://pool.localhost/api/health >/dev/null
+
+      - name: a second person, with a role, and the owner kept as admin
+        run: |
+          sudo env POOLHOUND_HOST="$POOLHOUND_HOST" POOLHOUND_EMAIL="$POOLHOUND_EMAIL" POOLHOUND_TZ="$POOLHOUND_TZ" POOLHOUND_PASSWORD="$POOLHOUND_PASSWORD" ./deploy/install.sh --add-user kid --role operate
+          sudo ./deploy/install.sh --roles | tee /tmp/roles.txt
+          grep -Eq '^ *operate +kid$' /tmp/roles.txt
+          grep -Eq '^ *admin +owner$' /tmp/roles.txt
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -u "kid:$POOLHOUND_PASSWORD" https://pool.localhost/admin.html)" = 200
+
+      - name: a re-run keeps the settings
+        run: |
+          before=$(sudo sha256sum deploy/.env deploy/agent.token)
+          sudo env POOLHOUND_HOST="$POOLHOUND_HOST" POOLHOUND_EMAIL="$POOLHOUND_EMAIL" POOLHOUND_TZ="$POOLHOUND_TZ" POOLHOUND_PASSWORD="$POOLHOUND_PASSWORD" ./deploy/install.sh
+          test "$before" = "$(sudo sha256sum deploy/.env deploy/agent.token)"
+          sudo ./deploy/install.sh --roles | grep -Eq '^ *operate +kid$'
+
+      - name: the collectors are scheduled
+        run: sudo ./deploy/install-cron.sh --check
+
+      - name: --check grades a fresh install as not broken
+        # A fresh install has no backup, no Pi and no job history yet: those
+        # are warnings, and a warning must not fail the check.
+        run: sudo ./deploy/install.sh --check
+
+      - name: --restore puts a history back, and refuses what is not one
+        run: |
+          mkdir -p "$RUNNER_TEMP/h" && cd "$RUNNER_TEMP/h"
+          printf 'ts,pump\n2026-01-01T00:00:00-08:00,1\n' > samples.csv
+          tar czf good.tgz samples.csv
+          tar czf empty.tgz -T /dev/null
+          python3 -c 'import tarfile,io; t=tarfile.open("evil.tgz","w:gz"); i=tarfile.TarInfo("../samples.csv"); d=b"x\n"; i.size=len(d); t.addfile(i,io.BytesIO(d)); t.close()'
+          cd "$GITHUB_WORKSPACE"
+          # `if`, not `!`: bash -e ignores a negated command's failure.
+          for bad in empty evil; do
+            if sudo env POOLHOUND_YES=1 ./deploy/install.sh --restore "$RUNNER_TEMP/h/$bad.tgz"; then exit 1; fi
+          done
+          if sudo ./deploy/install.sh --restore "$RUNNER_TEMP/h/good.tgz" < /dev/null; then exit 1; fi
+          sudo env POOLHOUND_YES=1 ./deploy/install.sh --restore "$RUNNER_TEMP/h/good.tgz"
+          sudo docker compose -f deploy/compose.yml --env-file deploy/.env exec -T poolhound \
+            grep -q '2026-01-01T00:00:00-08:00' /data/samples.csv
+          sudo sh -c 'ls /var/lib/poolhound/backups/pre-restore-*.tgz'
+          curl -fsk https://pool.localhost/api/health >/dev/null
+
+      # The off-site copy as DEPLOY.md tells a stranger to take it: a key that
+      # may fetch backups and nothing else, a pull over plain ssh into a 0700
+      # directory, and --check hearing about it. localhost stands in for the
+      # other machine; the server side is exactly what a real one gets.
+      - name: an off-site pull over ssh, with a key that can do nothing else
+        run: |
+          if ! sudo systemctl start ssh 2>/dev/null; then
+            sudo apt-get update -q && sudo apt-get install -y -q openssh-server
+            sudo systemctl start ssh
+          fi
+          k="$RUNNER_TEMP/pullkey"
+          dest="$RUNNER_TEMP/offsite"
+          ssh-keygen -q -t ed25519 -N '' -f "$k" -C ci-pull
+          sudo ./deploy/install.sh --add-backup-key "$(cat "$k.pub")"
+          sudo ./deploy/install.sh --add-backup-key "$(cat "$k.pub")"
+          test "$(sudo grep -c ci-pull /var/lib/poolhound/backup-home/.ssh/authorized_keys)" = 1
+          sudo env POOLHOUND_STATUS_DIR= ./deploy/collect.sh backup
+          export POOLHOUND_PULL_FROM=poolhound-backup@localhost POOLHOUND_PULL_KEY="$k" POOLHOUND_PULL_DIR="$dest"
+          ./deploy/pull-backup.sh
+          f=$(find "$dest" -maxdepth 1 -name 'poolhound-*.tgz' | head -1)
+          test -n "$f"
+          test "$(stat -c %a "$dest")" = 700
+          test "$(stat -c %a "$f")" = 600
+          tar -tzf "$f" | grep -qx samples.csv
+          # A second run finds it already here, and still succeeds.
+          ./deploy/pull-backup.sh
+          ./deploy/pull-backup.sh --check
+          # The same key cannot run anything else.
+          out=$(ssh -i "$k" -o BatchMode=yes -o IdentitiesOnly=yes poolhound-backup@localhost id 2>&1 || true)
+          printf '%s\n' "$out"
+          if printf '%s' "$out" | grep -q 'uid='; then echo "the backup key ran a command"; exit 1; fi
+          out=$(ssh -i "$k" -o BatchMode=yes -o IdentitiesOnly=yes poolhound-backup@localhost 'get ../../../etc/passwd' 2>&1 || true)
+          if printf '%s' "$out" | grep -q 'root:'; then echo "the backup key read outside the backups"; exit 1; fi
+          # The server now knows a copy exists elsewhere.
+          sudo ./deploy/install.sh --check | tee "$RUNNER_TEMP/check.txt"
+          grep -q 'copied off this machine' "$RUNNER_TEMP/check.txt"
+          # And the daily schedule goes into the crontab once, however often it is installed.
+          ./deploy/pull-backup.sh --install-schedule
+          ./deploy/pull-backup.sh --install-schedule
+          test "$(crontab -l | grep -c '# poolhound-backup-pull$')" = 1
+
+      - name: what the stack said, if anything failed
+        if: failure()
+        run: |
+          sudo docker compose -f deploy/compose.yml --env-file deploy/.env ps || true
+          sudo docker compose -f deploy/compose.yml --env-file deploy/.env logs --tail 80 || true
+
+  # NO OPEN PORTS (deploy/compose.tunnel.yml, DEPLOY.md "No open ports?").
+  #
+  # A runner cannot reach a real Cloudflare tunnel, so this proves what can be
+  # proved without one: the overlay composes to what it claims (Caddy publishes
+  # nothing; cloudflared shares a network with Caddy and not with poolhound),
+  # the installer writes the token into .env at 0600 and into nothing it
+  # prints, Caddy serves the site and the sign-in over http inside the stack,
+  # --check fails LOUDLY on a tunnel that never connects, and --reconfigure
+  # with the tunnel off puts 80/443 back. The token is fake and says so;
+  # cloudflared refuses it and restarts, which is deterministic, not flaky.
+  tunnel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      POOLHOUND_HOST: pool.localhost
+      POOLHOUND_EMAIL: ci@example.com
+      POOLHOUND_TZ: America/Los_Angeles
+      POOLHOUND_PASSWORD: ci-only-not-a-secret
+      FAKE_TUNNEL_TOKEN: ci-fake-tunnel-token-not-a-secret-0123456789
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: the overlay composes to no published port, and a network poolhound is not on
+        run: |
+          e="$RUNNER_TEMP/env"
+          printf 'PUBLIC_HOSTS="pool.localhost"\nACME_EMAIL="ci@example.com"\nTUNNEL_TOKEN="x"\nTUNNEL_SITES="http://pool.localhost"\n' > "$e"
+          docker compose -f deploy/compose.yml --env-file "$e" config --format json > "$RUNNER_TEMP/plain.json"
+          docker compose -f deploy/compose.yml --env-file "$e" -f deploy/compose.tunnel.yml config --format json > "$RUNNER_TEMP/tunnel.json"
+          test "$(jq -c '[.services.caddy.ports[].published] | sort' "$RUNNER_TEMP/plain.json")" = '["443","80"]'
+          test "$(jq -c '.services.caddy.ports // []' "$RUNNER_TEMP/tunnel.json")" = '[]'
+          test "$(jq -c '[.services[] | select(.ports) | .ports[]] | length' "$RUNNER_TEMP/tunnel.json")" = 0
+          test "$(jq -c '.services.cloudflared.networks | keys' "$RUNNER_TEMP/tunnel.json")" = '["tunnel"]'
+          test "$(jq -c '.services.caddy.networks | keys' "$RUNNER_TEMP/tunnel.json")" = '["default","tunnel"]'
+          test "$(jq -c '.services.poolhound.networks | keys' "$RUNNER_TEMP/tunnel.json")" = '["default"]'
+          test "$(jq -r '.services.caddy.environment.POOLHOUND_PUBLIC_HOSTS' "$RUNNER_TEMP/tunnel.json")" = 'http://pool.localhost'
+          jq -e '.services.cloudflared.command | index("--token") == null' "$RUNNER_TEMP/tunnel.json"
+          jq -e '.services.cloudflared | has("ports") | not' "$RUNNER_TEMP/tunnel.json"
+
+      - name: install in tunnel mode, the token from a root-only file
+        shell: bash
+        run: |
+          printf '%s' "$FAKE_TUNNEL_TOKEN" > "$RUNNER_TEMP/t"
+          sudo install -m 600 -o root -g root "$RUNNER_TEMP/t" /root/tunnel.token
+          rm -f "$RUNNER_TEMP/t"
+          sudo env POOLHOUND_HOST="$POOLHOUND_HOST" POOLHOUND_EMAIL="$POOLHOUND_EMAIL" POOLHOUND_TZ="$POOLHOUND_TZ" POOLHOUND_PASSWORD="$POOLHOUND_PASSWORD" POOLHOUND_TUNNEL_TOKEN_FILE=/root/tunnel.token ./deploy/install.sh 2>&1 | tee "$RUNNER_TEMP/install.log"
+
+      - name: the token is in .env, at 0600, and in nothing the installer printed
+        run: |
+          if grep -qF "$FAKE_TUNNEL_TOKEN" "$RUNNER_TEMP/install.log"; then echo "the token was printed"; exit 1; fi
+          sudo grep -qxF "TUNNEL_TOKEN=\"$FAKE_TUNNEL_TOKEN\"" deploy/.env
+          test "$(sudo stat -c '%a %U' deploy/.env)" = "600 root"
+          grep -q 'tunnel mode' "$RUNNER_TEMP/install.log"
+
+      - name: nothing listens on 80 or 443
+        run: |
+          test -z "$(sudo ss -ltnH 'sport = :80')"
+          test -z "$(sudo ss -ltnH 'sport = :443')"
+
+      - name: Caddy serves the site and the sign-in, over http, inside the stack
+        run: |
+          dc() { sudo docker compose -f deploy/compose.yml --env-file deploy/.env -f deploy/compose.tunnel.yml "$@"; }
+          v='Cf-Visitor: {"scheme":"https"}'
+          dc exec -T caddy wget -q -O /dev/null --header 'Host: pool.localhost' --header "$v" http://127.0.0.1/api/health
+          dc exec -T caddy wget -S -q -O /dev/null --header 'Host: pool.localhost' --header "$v" http://127.0.0.1/admin.html 2>&1 | grep -q ' 401'
+          dc exec -T caddy wget -q -O /dev/null --header 'Host: pool.localhost' --header "$v" \
+            --header "Authorization: Basic $(printf 'owner:%s' "$POOLHOUND_PASSWORD" | base64 -w0)" http://127.0.0.1/admin.html
+          # Without Cloudflare's word that the visit was https: a 308 to
+          # https, and no password challenge before it.
+          dc exec -T caddy wget -S -q -O /dev/null --header 'Host: pool.localhost' http://127.0.0.1/admin.html 2>&1 \
+            | grep -m1 'HTTP/' | grep -q ' 308'
+
+      - name: from the tunnel's network, Caddy answers and poolhound does not exist
+        run: |
+          img="$(sed -nE 's/^ *image: (caddy:2@sha256:[0-9a-f]+).*/\1/p' deploy/compose.yml | head -1)"
+          probe() { sudo docker run --rm --network "$1" --entrypoint wget "$img" -T 5 -q -O /dev/null "${@:2}"; }
+          first() { sudo docker run --rm --network "$1" --entrypoint wget "$img" -S -T 5 -q -O /dev/null "${@:2}" 2>&1 | grep -m1 'HTTP/' || true; }
+          v='Cf-Visitor: {"scheme":"https"}'
+          probe deploy_tunnel --header 'Host: pool.localhost' --header "$v" http://caddy/api/health
+          if probe deploy_tunnel http://poolhound:8787/api/health; then echo "poolhound is reachable from the tunnel network"; exit 1; fi
+          # A plain-http visit is sent to https before the sign-in can ask.
+          first deploy_tunnel --header 'Host: pool.localhost' --header 'Cf-Visitor: {"scheme":"http"}' http://caddy/admin.html | grep -q ' 308'
+          # And Cf-Visitor is believed from the tunnel network alone: the same
+          # header from the docker bridge poolhound is on still gets a 308.
+          first deploy_default --header 'Host: pool.localhost' --header "$v" http://caddy/admin.html | grep -q ' 308'
+
+      - name: --check fails, loudly, on a tunnel that never connected, and prints no token
+        run: |
+          if sudo ./deploy/install.sh --check > "$RUNNER_TEMP/check.log" 2>&1; then cat "$RUNNER_TEMP/check.log"; exit 1; fi
+          cat "$RUNNER_TEMP/check.log"
+          grep -q 'cloudflared has no connection to Cloudflare' "$RUNNER_TEMP/check.log"
+          grep -q 'the private page asks who you are (401)' "$RUNNER_TEMP/check.log"
+          if grep -qF "$FAKE_TUNNEL_TOKEN" "$RUNNER_TEMP/check.log"; then exit 1; fi
+
+      # Whether the render itself succeeds is the main job's business; this is
+      # about collect.sh driving the same project install.sh started.
+      - name: the collectors drive the same project, so cloudflared is no orphan
+        run: |
+          sudo ./deploy/collect.sh render > "$RUNNER_TEMP/render.log" 2>&1 || true
+          cat "$RUNNER_TEMP/render.log"
+          if grep -qiE 'orphan|not running' "$RUNNER_TEMP/render.log"; then exit 1; fi
+
+      - name: --reconfigure with the tunnel off puts 80/443 back
+        shell: bash
+        run: |
+          sudo env POOLHOUND_HOST="$POOLHOUND_HOST" POOLHOUND_EMAIL="$POOLHOUND_EMAIL" POOLHOUND_TZ="$POOLHOUND_TZ" POOLHOUND_PASSWORD="$POOLHOUND_PASSWORD" POOLHOUND_TUNNEL_TOKEN=off ./deploy/install.sh --reconfigure 2>&1 | tee "$RUNNER_TEMP/off.log"
+          sudo grep -qx 'TUNNEL_TOKEN=""' deploy/.env
+          test -z "$(sudo docker ps -aq --filter label=com.docker.compose.service=cloudflared)"
+          test -n "$(sudo ss -ltnH 'sport = :443')"
+          curl -fsk https://pool.localhost/api/health >/dev/null
+          if grep -qF "$FAKE_TUNNEL_TOKEN" "$RUNNER_TEMP/off.log"; then exit 1; fi
+
+      - name: what the stack said, if anything failed
+        if: failure()
+        run: |
+          sudo docker compose -f deploy/compose.yml --env-file deploy/.env -f deploy/compose.tunnel.yml ps || true
+          sudo docker compose -f deploy/compose.yml --env-file deploy/.env -f deploy/compose.tunnel.yml logs --tail 80 caddy poolhound || true

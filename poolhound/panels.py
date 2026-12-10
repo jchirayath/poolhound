@@ -1642,6 +1642,21 @@ def settings_panel():
     PUMP_W = config.pump_watts(CFG)
     KWH = config.kwh_cost(CFG)
 
+    # WHERE THE POOL IS, for the weather. The postal code is what a person
+    # knows; what is stored and sent is the place's centre rounded to 0.1
+    # degree, and the place's NAME is shown back so a wrong match is visible
+    # to the person who typed the code, not discovered in a rain chart later.
+    from . import weather as _wx
+    WX = CFG.get("weather") or {}
+    WX_POSTAL = str(WX.get("postal_code") or "")
+    WX_COUNTRY = str(WX.get("country") or "US")
+    _loc, _why = _wx.location(CFG)
+    WX_NOTE = (f'Weather is collected for <b>{esc(str(WX.get("place") or "the coordinates in config.toml"))}</b> '
+               f'— latitude {_loc[0]:.1f}, longitude {_loc[1]:.1f}, which is all that is sent.'
+               if _loc else
+               'No location yet, so no weather is collected and the rain chart and the '
+               'calcium-and-rain estimate on Home stay empty.')
+
     # THERE IS NOTHING TO SET HERE ANY MORE, and there has not been since the
     # move to the server. These two boxes configured the address of the workstation
     # poller, which is now deleted; the Pi's agent reaches AqualinkD over its
@@ -1663,6 +1678,27 @@ def settings_panel():
                '<a href="#collection" data-tab-link="collection">Collection</a>.'
                '</div>')
 
+    # WHETHER A NEWER POOLHOUND EXISTS. A box only where there is something to
+    # switch: an install with no `[updates] repo` asks nobody, and a box there
+    # would offer to stop a request that is never made.
+    from . import updates as _upd
+    _up_repo = _upd.configured_repo(CFG)
+    _up_on = _upd.switched_on(CFG)
+    UPD_SECTION = (
+        f'<label class="check"><input type="checkbox" name="updates_check" '
+        f'{"checked" if _up_on else ""}> <span>Ask GitHub once a day whether a '
+        f'newer poolhound is published</span></label>'
+        f'<p class="sub" style="margin:10px 0 0">One request to '
+        f'<code>{_upd.API_HOST}</code> for the newest release of '
+        f'<code>{esc(_up_repo)}</code>. Nothing about the pool is sent, but '
+        f'GitHub sees this server\u2019s IP address each time. The answer is on '
+        f'<a href="#collection" data-tab-link="collection">Collection</a>.</p>'
+        if _up_repo else
+        '<p class="sub" style="margin:0 0 4px">This install does not know which '
+        'public repository it came from, so it never asks whether a newer '
+        'version exists and sends nothing. <code>deploy/install.sh</code> sets '
+        'this up when it is run from a public GitHub checkout.</p>')
+
     # Reported, not editable here. A form that can grant admin is a form that
     # can be used to grant admin, and the one identity that must never depend on
     # the policy is the one editing it — so the policy lives in config.toml,
@@ -1677,6 +1713,11 @@ def settings_panel():
             (", ".join(esc(x) for x in (_acc.get(key) or [])) or "<i>nobody</i>") + "</li>"
             for lvl, key in (("admin", "admins"), ("operate", "operators"),
                              ("view", "viewers")))
+        _rmap = access.role_map(CFG)
+        if _rmap:
+            _rows += ('<li><b>by sign-in role</b> \u2014 ' + ", ".join(
+                f'{esc(r)} \u2192 {esc(lvl)}' for r, lvl in sorted(_rmap.items()))
+                + ' <i>(a person gets the higher of this and the list above)</i></li>')
         _dflt = esc(str(_acc.get("default") or "view"))
         ACCESS_NOTE = (
             '<p class="sub" style="margin:0 0 8px">A policy is set. Anyone the '
@@ -1768,12 +1809,43 @@ the addresses and volumes in it are never part of the code.</p>
       — a variable-speed pump throttled to half speed draws far less than its
       label, so the measurement is always the better number when there is one.</p>
 
+      <h3 class="fh">Average depth</h3>
+      <p class="sub" style="margin:0 0 10px">Only for turning a logged drain into
+      the share of water it replaced, for the calcium-and-rain section on Home.
+      A shape traced on the Volume tab measures this and is used instead; leave
+      it empty if you have one.</p>
+      <div class="frow">
+        <label class="f f-sm"><span>Average depth <i>feet</i></span>
+          <input type="number" name="average_depth_ft" step="0.1" min="1" max="15"
+                 value="{esc(str(POOL.get("average_depth_ft") or ""))}"
+                 placeholder="not entered"></label>
+      </div>
+
+      <h3 class="fh">Where the pool is</h3>
+      <p class="sub" style="margin:0 0 10px">For the weather: daily rain, air
+      temperature and sun from Open-Meteo, which the Home charts and the
+      calcium-and-rain estimate read. The postal code is looked up once, when it
+      changes, and only the town it belongs to is kept.</p>
+      <div class="frow">
+        <label class="f f-sm"><span>Postal code</span>
+          <input type="text" name="weather_postal" maxlength="10"
+                 autocomplete="postal-code" value="{esc(WX_POSTAL)}"
+                 placeholder="not entered"></label>
+        <label class="f f-sm"><span>Country <i>two letters</i></span>
+          <input type="text" name="weather_country" maxlength="2"
+                 value="{esc(WX_COUNTRY)}" placeholder="US"></label>
+      </div>
+      <p class="sub" style="margin:0 0 4px">{WX_NOTE}</p>
+
       <h3 class="fh">Chemical prices</h3>
       <p class="sub" style="margin:0 0 10px">What you pay, for the cost column of
       the upkeep table on the Chemicals tab. Left empty, a price falls back to the
       typical retail figure shown in the box, and the table says so beside every
       cost it priced that way. Acid is per gallon at the strength set above.</p>
       <div class="frow" style="align-items:flex-end">{_price_inputs()}</div>
+
+      <h3 class="fh">Newer versions</h3>
+      {UPD_SECTION}
 
       <h3 class="fh">Pool controller</h3>
       {AQ_NOTE}

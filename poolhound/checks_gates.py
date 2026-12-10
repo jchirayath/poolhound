@@ -506,7 +506,7 @@ def t_the_public_routes_are_not_gated():
 
 
 # ---------------------------------------------------------- the cron roster
-COLLECTORS = {"wg-collect", "leslies", "weather", "watch", "render", "backup"}
+COLLECTORS = {"wg-collect", "leslies", "weather", "updates", "watch", "render", "backup"}
 
 
 def cron_collectors(path=None):
@@ -693,6 +693,37 @@ def t_identity_is_not_believed_on_network_position_alone():
     last_strip = src.rfind("request_header -X-")
     check("the vhost sets the proxy header", set_at > 0, True)
     check("and sets it AFTER every strip", set_at > last_strip, True)
+
+
+def t_every_header_the_server_trusts_is_stripped_first():
+    """A header the server believes must be one no client can supply.
+
+    server.py trusts IDENTITY_HEADERS for WHO and GROUPS_HEADER for the
+    provider's roles, and a role grants a level as surely as an address does.
+    Both are believed only because the vhost deletes them from every request
+    before anything authenticates -- so each one the server reads must have
+    its `request_header -` line, ahead of the first sign-in hop. A new trusted
+    header added to server.py and not to the strip block is a forgeable one.
+    """
+    from . import config, server
+    print("\n  the vhost strips every header the server trusts")
+    vhost = config.caddy_vhost()
+    if not vhost or not os.path.exists(vhost):
+        skipped("the vhost strips every header the server trusts",
+                "no Caddy vhost in this checkout")
+        return
+    # Directives only: the vhost's comments name forward_auth in prose long
+    # before the first hop, and a match there would put the hop at line 39.
+    src = "\n".join(l for l in open(vhost).read().split("\n")
+                    if not l.lstrip().startswith("#"))
+    first_hop = min([i for i in (src.find("import poolhound_auth"),
+                                 src.find("import poolhound_identity"),
+                                 src.find("forward_auth ")) if i >= 0] or [len(src)])
+    trusted = list(server.IDENTITY_HEADERS) + [server.GROUPS_HEADER]
+    unstripped = [h for h in trusted
+                  if not (0 <= src.lower().find(f"request_header -{h}".lower()) < first_hop)]
+    check("every trusted header is deleted before the first sign-in hop",
+          unstripped, [])
 
 
 def _unquoted_heredoc_expansions(path):

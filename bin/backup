@@ -195,6 +195,11 @@ def run(cfg=None, out=None):
             pass
         raise
     os.replace(part, path)
+    # OWNER AND GROUP, NOBODY ELSE, said rather than left to a umask. The
+    # group is the one the off-site backup user joins (install.sh
+    # --add-backup-key), so this is what it reads; the world has no business
+    # with a copy of config.toml and audit.csv.
+    os.chmod(path, 0o640)
 
     size = os.path.getsize(path)
     pruned = prune(dest, KEEP_DAYS)

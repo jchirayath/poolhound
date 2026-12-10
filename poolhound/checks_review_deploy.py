@@ -194,6 +194,43 @@ def t_the_installers_hand_the_pi_a_token_only_it_can_read():
     check("and git will never pick the server's token up", r.returncode, 0)
 
 
+def t_install_pulls_nothing_it_has_not_verified():
+    """install.sh uses a published image only after cosign verified where it came from.
+
+    The first version pulled ghcr.io/<owner>/<repo>:<sha> and trusted the
+    image's own /app/REVISION -- a file anybody who can push to that package
+    writes, and it was read by RUNNING the unverified image. Now: the signed
+    SLSA provenance is verified first (this repository's image.yml, this
+    commit, one digest), then verified again BY that digest, and only then is
+    anything pulled, run or tagged -- by digest, never by the tag a registry
+    can move. Read as text, in order, because the order is the whole control.
+    """
+    print("\n  deploy — install.sh pulls nothing it has not verified")
+    inst = _read("deploy/install.sh", "install.sh verifies before it pulls")
+    if inst is None:
+        return
+    att = _shell_function(inst, "attested_digest") or ""
+    use = _shell_function(inst, "use_published_image") or ""
+    check("the verifier pins issuer, signer workflow and commit, and reads the commit back",
+          ("cosign verify-attestation" in att,
+           "--certificate-oidc-issuer https://token.actions.githubusercontent.com" in att,
+           '--certificate-identity-regexp "$2"' in att,
+           '--certificate-github-workflow-sha "$3"' in att,
+           '"\\"gitCommit\\":\\"$3\\""' in att,
+           "/\\\\.github/workflows/image\\\\.yml@refs/" in use),
+          (True,) * 6)
+    calls = [m.start() for m in re.finditer(r"attested_digest ", use)]
+    docker = [(m.start(), m.group(0)) for m in
+              re.finditer(r"docker (?:pull|run|tag|create|image|load)\b[^\n]*", use)]
+    check("verified twice, by tag and then by digest, before any docker step",
+          (len(calls) == 2 and bool(docker)
+           and all(i > calls[-1] for i, _ in docker)), True)
+    check("and every docker step names the verified digest, never the tag",
+          [line for _, line in docker if '"$pinned"' not in line], [])
+    check("and nothing else in install.sh pulls an image",
+          len(re.findall(r"docker pull\b", inst)), 1)
+
+
 def t_the_pools_zone_is_the_deployments_not_the_authors():
     """config.DEPLOY_TZ reads the deployment's zone.
 
@@ -283,6 +320,79 @@ def t_every_ci_job_has_a_time_limit():
                 missing.append(f"{name}:{m.group(1)}")
     check(f"every job sets timeout-minutes ({jobs} job(s))", missing, [])
     check("and some jobs were actually read", jobs >= 3, True)
+
+
+# The one expression a workflow may hold: the run's own token, as the value of
+# an env key, so a step's shell reads it from its environment like any other
+# variable. GITHUB_TOKEN is not in a step's environment unless the workflow
+# puts it there, and an expression is the only way to; it is minted by GitHub
+# for the run and nothing in an event can change it.
+_TOKEN_ENV = re.compile(r"^\s+[A-Z][A-Z0-9_]*: \$\{\{ secrets\.GITHUB_TOKEN \}\}\s*$")
+# And a step output of THIS workflow, handed to an action as an input: the
+# action receives it as a string and no shell parses it. Never `run:` (a shell)
+# and never `script:` (actions/github-script evaluates it as JavaScript). An
+# output is only as clean as the step that wrote it, so image.yml checks the
+# shape of each one before writing it.
+_STEP_INPUT = re.compile(r"^\s+(?!run:|script:)[a-z][a-z0-9-]*: "
+                         r"\$\{\{ steps\.[a-z][a-z0-9_-]*\.outputs\.[a-z][a-z0-9_-]* \}\}\s*$")
+# `${{ }}`, EMPTY, is what the comments write when they say there is none. It
+# carries no data, and GitHub refuses it outright in a place it would evaluate.
+_EMPTY_EXPR = re.compile(r"\$\{\{\s*\}\}")
+_PINNED_USE = re.compile(r"^\s*(?:- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40} # v\S+\s*$")
+
+
+def t_ci_interpolates_nothing_but_its_own_token():
+    """No event field reaches a shell, and every action is pinned to a commit.
+
+    Every documented Actions injection begins with an event field -- a branch
+    name, a commit message, a PR title -- interpolated into a shell by `${{ }}`.
+    gates.yml said "no ${{ }} anywhere in this file" and nothing checked it.
+    image.yml needs three: the registry token can be put in a step's
+    environment no other way, and the attestation action takes the image's
+    name and digest only as inputs. So the rule is held as: no expression at
+    all except `NAME: ${{ secrets.GITHUB_TOKEN }}`, or an action input
+    `name: ${{ steps.ID.outputs.KEY }}`, each on a line of its own. Read
+    line by line, comments included: a `#` line inside a `run: |` block is
+    shell, not YAML, and GitHub evaluates an expression there too.
+
+    And `uses:` is a full commit SHA with the version in a comment, because a
+    tag is a mutable pointer in somebody else's repository.
+    """
+    print("\n  CI — no expression but the run's own token, and every action pinned")
+    d = _path(".github/workflows")
+    if not os.path.isdir(d):
+        skipped("CI interpolates nothing but its own token", ".github/ is not in this tree")
+        return
+    bad_expr, bad_use, files = [], [], 0
+    for name in sorted(os.listdir(d)):
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        files += 1
+        for n, line in enumerate(open(os.path.join(d, name), encoding="utf-8"), 1):
+            if ("${{" in _EMPTY_EXPR.sub("", line) and not _TOKEN_ENV.match(line)
+                    and not _STEP_INPUT.match(line)):
+                bad_expr.append(f"{name}:{n}")
+            if re.match(r"^\s*(?:- )?uses:", line) and not _PINNED_USE.match(line):
+                bad_use.append(f"{name}:{n}")
+        if "pull_request_target" in "".join(
+                l for l in open(os.path.join(d, name), encoding="utf-8")
+                if not l.lstrip().startswith("#")):
+            bad_expr.append(f"{name}: pull_request_target")
+    check(f"no expression but the token, no pull_request_target ({files} file(s))",
+          bad_expr, [])
+    check("every action pinned to a commit SHA, version in a comment", bad_use, [])
+    # THE IMAGE JOB RUNS IN A PUBLIC REPOSITORY ONLY. In the private one it
+    # would spend up to two hours of paid minutes per push on an image that can
+    # never be attested, so never pulled. The visibility is the one event
+    # field any workflow may read, and only as that job's condition.
+    img = os.path.join(d, "image.yml")
+    body = open(img, encoding="utf-8").read() if os.path.exists(img) else ""
+    events = [l.strip() for l in body.splitlines()
+              if "github.event" in l and not l.lstrip().startswith("#")]
+    check("image.yml's job runs only where the repository is public, and reads no other event field",
+          (bool(re.search(r"(?m)^  image:\n(?:    #.*\n)*    if: github\.event\.repository\."
+                          r"visibility == 'public'\n", body)),
+           events), (True, ["if: github.event.repository.visibility == 'public'"]))
 
 
 # ------------------------------------------------------------------ ignore
@@ -738,14 +848,158 @@ def t_the_base_images_are_pinned_by_digest():
     check("every FROM names a digest",
           [f for f in froms if not re.search(r"@sha256:[0-9a-f]{64}$", f)], [])
     bad = []
-    for rel in ("deploy/compose.yml", "deploy/compose.poolhound.yml"):
+    for rel in ("deploy/compose.yml", "deploy/compose.poolhound.yml",
+                "deploy/compose.tunnel.yml"):
         p = _path(rel)
         if not os.path.exists(p):
             continue
         for img in re.findall(r"(?m)^\s+image:\s*(\S+)", open(p, encoding="utf-8").read()):
-            if img.startswith(("caddy", "python")) and "@sha256:" not in img:
+            if img.startswith(("caddy", "python", "cloudflare/")) and "@sha256:" not in img:
                 bad.append(f"{rel}: {img}")
     check("and every third-party image a compose file pulls", bad, [])
+
+
+def t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy():
+    """No open ports means none, and the tunnel reaches Caddy and nothing else.
+
+    deploy/compose.tunnel.yml is the overlay install.sh adds when deploy/.env
+    holds a TUNNEL_TOKEN, and each of its properties is one line somebody could
+    edit away while the stack kept serving. Caddy's 80 and 443 are RESET, not
+    added to: the point of the mode is that nothing listens on the internet.
+    cloudflared is on a network poolhound is NOT on: the tunnel's target is
+    typed into Cloudflare's dashboard, and pointed at poolhound:8787 it would
+    otherwise skip the sign-in, the header strips and the proxy secret -- this
+    makes that name fail to resolve instead. And the token reaches cloudflared
+    through its environment, never its command line, where `ps` shows it to
+    every user on the host.
+
+    install.sh's half: the prompt is silent, like the password's, and no line
+    that prints anything names the variable holding the token.
+    """
+    print("\n  deploy — the tunnel publishes nothing, and its only door is Caddy")
+    case = "the tunnel publishes nothing and its only door is Caddy"
+    tun = _read("deploy/compose.tunnel.yml", case)
+    inst = _read("deploy/install.sh", case)
+    if tun is None or inst is None:
+        return
+
+    def block(name):
+        m = re.search(rf"\n  {name}:\n(.*?)(?=\n  \S|\n\S|\Z)", tun, re.S)
+        return m.group(1) if m else ""
+    caddy, cfd = block("caddy"), block("cloudflared")
+    check("Caddy's published ports are reset to none",
+          re.findall(r"(?m)^    ports:.*$", caddy), ["    ports: !reset []"])
+    check("and that is the only ports line in the overlay",
+          len(re.findall(r"(?m)^\s+ports:", tun)), 1)
+    check("cloudflared is on the tunnel network and no other",
+          re.findall(r"(?m)^    networks:.*$", cfd), ["    networks: [tunnel]"])
+    check("which Caddy is on, and poolhound is not",
+          (re.findall(r"(?m)^    networks:.*$", caddy),
+           re.findall(r"(?m)^    networks:.*$", block("poolhound"))),
+          (["    networks: [default, tunnel]"], []))
+    cmd = re.findall(r"(?m)^    command:.*$", cfd)
+    check("the token comes from cloudflared's environment, never its command line",
+          (len(cmd), any("token" in c.lower() or "$" in c for c in cmd),
+           '      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?' in cfd),
+          (1, False, True))
+    prompts = re.findall(r'(?m)^\s*read\b[^\n]*Tunnel token[^\n]*$', inst)
+    check("install.sh asks for the token silently",
+          (len(prompts) > 0, [p for p in prompts if " -s " not in p]), (True, []))
+    loud = re.compile(r"\b(echo|printf|ok|warn|die|bad|c)\b\s")
+    check("and no line that prints names the variable holding it",
+          [l.strip() for l in inst.splitlines()
+           if "TUNNEL_TOKEN_NEW" in l and loud.search(l)], [])
+    check("the overlay is used only when .env holds a token",
+          bool(re.search(r'if tunnel_on; then COMPOSE\+=\(-f "\$D/compose\.tunnel\.yml"\); fi',
+                         inst)), True)
+
+
+def _caddy_code(text):
+    """Caddyfile text without comments or blank lines, one directive a line."""
+    out = []
+    for line in text.splitlines():
+        s = line.split("#", 1)[0].strip() if not line.strip().startswith("#") else ""
+        if s:
+            out.append(s)
+    return out
+
+
+def t_the_tunnel_sends_plain_http_back_before_any_sign_in():
+    """Behind a tunnel, a password is never asked for over plain http.
+
+    In tunnel mode Caddy serves http to cloudflared, so its own http→https
+    redirect is gone: a visitor who reached Cloudflare over http would be
+    challenged for the basic-auth password and send it, and the session
+    cookie, across the internet in clear. deploy/caddy/edge-tunnel.caddyfile
+    redirects (308, to a literal https) anything that is not BOTH from the
+    tunnel network (or loopback) AND marked https by Cloudflare's Cf-Visitor;
+    the vhost imports it as the FIRST line of its route, before the strips and
+    before any sign-in; and compose.tunnel.yml is what mounts it. And the
+    forward-auth snippet's sign-in redirect names `https`, never {scheme},
+    which is `http` on every request in this mode.
+    """
+    print("\n  deploy — behind a tunnel, plain http is sent back before any sign-in")
+    case = "the tunnel sends plain http back before any sign-in"
+    edge = _read("deploy/caddy/edge-tunnel.caddyfile", case)
+    vhost = _read("deploy/poolhound.caddy", case)
+    tun = _read("deploy/compose.tunnel.yml", case)
+    fwd = _read("deploy/caddy/auth-forward.caddy", case)
+    if None in (edge, vhost, tun, fwd):
+        return
+    code = _caddy_code(edge)
+    check("the edge redirects whatever is not a tunnel request marked https",
+          code[:5], ["@not_https_visit not {",
+                     "remote_ip {$POOLHOUND_TUNNEL_CIDR} 127.0.0.1/32",
+                     "header Cf-Visitor *https*", "}",
+                     "redir @not_https_visit https://{host}{uri} 308"])
+    v = _caddy_code(vhost)
+    i = v.index("route {") if "route {" in v else -1
+    check("and the vhost splices it in as the first line of its route",
+          v[i + 1] if i >= 0 else None, "import /etc/caddy/edge/*.caddyfile")
+    check("which only the tunnel overlay mounts",
+          "- ./caddy/edge-tunnel.caddyfile:/etc/caddy/edge/tunnel.caddyfile:ro" in tun, True)
+    check("no redirect is built from {scheme}",
+          [l for l in _caddy_code(fwd) + code + v if "redir" in l and "{scheme}" in l], [])
+
+
+def t_only_the_tunnel_is_believed_about_the_client():
+    """CF-Connecting-IP is believed from the pinned tunnel subnet, and only there.
+
+    In tunnel mode every request reaches Caddy from cloudflared, so without
+    help the per-client limits are one bucket for the internet. The fix trusts
+    a header, which is only safe if exactly one peer can send it: the tunnel
+    network's subnet is pinned in compose.tunnel.yml, that one spelling is what
+    the network uses and what Caddy is told, Caddyfile.tunnel trusts it and no
+    wider range (private_ranges would include the bridge poolhound is on), and
+    the ordinary Caddyfile -- every deployment that is not a tunnel -- trusts
+    nothing and reads no client header at all.
+    """
+    print("\n  deploy — only the tunnel is believed about the client")
+    case = "only the tunnel is believed about the client"
+    tun = _read("deploy/compose.tunnel.yml", case)
+    ct = _read("deploy/caddy/Caddyfile.tunnel", case)
+    base = _read("deploy/caddy/Caddyfile", case)
+    if None in (tun, ct, base):
+        return
+    t = _caddy_code(ct)
+    check("Caddyfile.tunnel trusts the pinned tunnel subnet and nothing else",
+          [l for l in t if l.startswith("trusted_proxies")],
+          ["trusted_proxies static {$POOLHOUND_TUNNEL_CIDR}"])
+    check("and reads the client from CF-Connecting-IP",
+          [l for l in t if l.startswith("client_ip_headers")],
+          ["client_ip_headers CF-Connecting-IP"])
+    check("the ordinary Caddyfile does neither",
+          [l for l in _caddy_code(base)
+           if l.startswith(("trusted_proxies", "client_ip_headers"))], [])
+    anchor = re.search(r'(?m)^x-tunnel-subnet: &tunnel_subnet "\$\{TUNNEL_SUBNET:-'
+                       r'(\d+\.\d+\.\d+\.\d+/(\d+))\}"$', tun)
+    check("the subnet is pinned once, and is small",
+          bool(anchor) and int(anchor.group(2)) >= 24, True)
+    check("and that one spelling is both the network's and Caddy's",
+          ("        - subnet: *tunnel_subnet" in tun,
+           "      POOLHOUND_TUNNEL_CIDR: *tunnel_subnet" in tun,
+           "- ./caddy/Caddyfile.tunnel:/etc/caddy/Caddyfile:ro" in tun),
+          (True, True, True))
 
 
 def t_the_process_cannot_rewrite_its_own_code():
@@ -1648,6 +1902,20 @@ def _register():
         (t_the_installers_hand_the_pi_a_token_only_it_can_read,
          lambda: _break_source_file("deploy/install-pi.sh", "POOLHOUND_TZ=$tz", "TZ=$tz"),
          "the Pi's zone in TZ, where the agent compares it with itself"),
+        (t_install_pulls_nothing_it_has_not_verified,
+         lambda: _break_source_file("deploy/install.sh",
+                                    '    if ! digest="$(attested_digest',
+                                    '    docker tag "$name:$sha" "$local_img"\n'
+                                    '    if ! digest="$(attested_digest'),
+         "the published image tagged for use before its provenance is verified"),
+        (t_install_pulls_nothing_it_has_not_verified,
+         lambda: _break_source_file("deploy/install.sh",
+                                    '--entrypoint cat "$pinned"', '--entrypoint cat "$name:$sha"'),
+         "the image run by its movable tag rather than its verified digest"),
+        (t_install_pulls_nothing_it_has_not_verified,
+         lambda: _break_source_file("deploy/install.sh",
+                                    ' --certificate-github-workflow-sha "$3"', ""),
+         "any commit's image accepted as this checkout's"),
         (t_the_pools_zone_is_the_deployments_not_the_authors, _ignore_the_deployments_zone,
          "the pool's zone hard-coded to the author's again"),
         (t_an_append_reads_the_header_not_the_history, _scan_the_history_on_every_append,
@@ -1715,6 +1983,62 @@ def _register():
                                     "FROM python:3.12-slim@sha256:",
                                     "FROM python:3.12-slim\n# @sha256:"),
          "a base image named by tag alone"),
+        (t_the_base_images_are_pinned_by_digest,
+         lambda: _break_source_file("deploy/compose.tunnel.yml",
+                                    "cloudflare/cloudflared:2026.12.0@sha256:",
+                                    "cloudflare/cloudflared:latest\n# @sha256:"),
+         "the tunnel's image named by tag alone"),
+        (t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy,
+         lambda: _break_source_file("deploy/compose.tunnel.yml",
+                                    "ports: !reset []", 'ports: ["443:443"]'),
+         "Caddy publishing a port in the mode whose point is none"),
+        (t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy,
+         lambda: _break_source_file("deploy/compose.tunnel.yml",
+                                    "    networks: [tunnel]\n", "    networks: [tunnel, default]\n"),
+         "cloudflared able to reach poolhound past Caddy"),
+        (t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy,
+         lambda: _break_source_file("deploy/compose.tunnel.yml", '"run"]',
+                                    '"run", "--token", "${TUNNEL_TOKEN}"]'),
+         "the tunnel token on cloudflared's command line"),
+        (t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy,
+         lambda: _break_source_file("deploy/install.sh", 'read -r -s -p "  No open ports?',
+                                    'read -r -p "  No open ports?'),
+         "the tunnel token echoed as it is typed"),
+        (t_the_tunnel_publishes_nothing_and_its_only_door_is_caddy,
+         lambda: _break_source_file("deploy/install.sh", '  TUNNEL_TOKEN_NEW="$t"\n',
+                                    '  TUNNEL_TOKEN_NEW="$t"\n  ok "tunnel token: $TUNNEL_TOKEN_NEW"\n'),
+         "the tunnel token printed by the installer"),
+        (t_the_tunnel_sends_plain_http_back_before_any_sign_in,
+         lambda: _break_source_file("deploy/caddy/edge-tunnel.caddyfile",
+                                    "\tremote_ip {$POOLHOUND_TUNNEL_CIDR} 127.0.0.1/32\n", ""),
+         "Cf-Visitor believed from any peer on the bridge"),
+        (t_the_tunnel_sends_plain_http_back_before_any_sign_in,
+         lambda: _break_source_file("deploy/caddy/edge-tunnel.caddyfile",
+                                    "https://{host}{uri} 308", "{scheme}://{host}{uri} 308"),
+         "the tunnel's redirect built from {scheme}, which is http there"),
+        (t_the_tunnel_sends_plain_http_back_before_any_sign_in,
+         lambda: _break_source_file("deploy/poolhound.caddy",
+                                    "\t\timport /etc/caddy/edge/*.caddyfile\n", ""),
+         "the vhost no longer splicing the tunnel's redirect in first"),
+        (t_the_tunnel_sends_plain_http_back_before_any_sign_in,
+         lambda: _break_source_file("deploy/caddy/auth-forward.caddy",
+                                    "?rd=https%3A%2F%2F", "?rd={scheme}%3A%2F%2F"),
+         "the sign-in's return address built from {scheme}"),
+        (t_only_the_tunnel_is_believed_about_the_client,
+         lambda: _break_source_file("deploy/caddy/Caddyfile.tunnel",
+                                    "trusted_proxies static {$POOLHOUND_TUNNEL_CIDR}",
+                                    "trusted_proxies static private_ranges"),
+         "every private range trusted to name the client"),
+        (t_only_the_tunnel_is_believed_about_the_client,
+         lambda: _break_source_file("deploy/caddy/Caddyfile",
+                                    "\temail {$POOLHOUND_ACME_EMAIL}\n",
+                                    "\temail {$POOLHOUND_ACME_EMAIL}\n\tservers {\n"
+                                    "\t\tclient_ip_headers CF-Connecting-IP\n\t}\n"),
+         "a client header believed outside tunnel mode"),
+        (t_only_the_tunnel_is_believed_about_the_client,
+         lambda: _break_source_file("deploy/compose.tunnel.yml",
+                                    "        - subnet: *tunnel_subnet\n", ""),
+         "the tunnel network on whatever subnet docker picks"),
         (t_the_process_cannot_rewrite_its_own_code,
          lambda: _break_source_file("deploy/Dockerfile",
                                     "RUN chmod -R u=rwX,go=rX /app",
@@ -1768,6 +2092,31 @@ def _register():
          lambda: _break_source_file(".github/workflows/gates.yml",
                                     "    timeout-minutes: 30\n", ""),
          "a CI job with no time limit"),
+        (t_ci_interpolates_nothing_but_its_own_token,
+         lambda: _break_source_file(".github/workflows/gates.yml",
+                                    "        run: python bin/render\n",
+                                    '        run: echo "${{ github.event.head_commit.message }}"'
+                                    " && python bin/render\n"),
+         "a commit message interpolated into a CI shell"),
+        (t_ci_interpolates_nothing_but_its_own_token,
+         lambda: _break_source_file(".github/workflows/image.yml",
+                                    "        run: printf '%s' \"$GITHUB_TOKEN\"",
+                                    "        run: printf '%s' \"${{ secrets.GITHUB_TOKEN }}\""),
+         "the token interpolated into a shell rather than read from its environment"),
+        (t_ci_interpolates_nothing_but_its_own_token,
+         lambda: _break_source_file(".github/workflows/image.yml",
+                                    "        run: docker logout ghcr.io",
+                                    "        run: ${{ steps.build.outputs.name }}"),
+         "a step output used as a shell command rather than an action's input"),
+        (t_ci_interpolates_nothing_but_its_own_token,
+         lambda: _break_source_file(".github/workflows/image.yml",
+                                    "    if: github.event.repository.visibility == 'public'\n", ""),
+         "the multi-arch build run in the private repository, for an image nobody can pull"),
+        (t_ci_interpolates_nothing_but_its_own_token,
+         lambda: _break_source_file(".github/workflows/gates.yml",
+                                    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+                                    "actions/checkout@v7"),
+         "an action pinned to a tag somebody else can move"),
         (t_the_proxy_check_counts_a_wildcard_and_not_a_body_limit,
          _match_routes_literally,
          "the proxy's routes matched as literal strings again"),
@@ -1787,3 +2136,63 @@ def _register():
 
 
 _register()
+
+
+# ------------------------------------------------ a collector a deploy just added
+def t_a_collector_not_yet_due_is_not_absent():
+    """The deploy that ADDS a daily collector must not fail on its silence.
+
+    MEASURED: `updates` (11:35 UTC daily) joined the crontab, the deploy ran
+    at 07:00, and `bootstrap-server.sh --check` graded the new job "filed NO
+    status at all" -- the deploy exited 1 over a slot four hours away. A
+    collector whose fixed daily time has not come round since the container
+    started has had no chance to report; one whose time HAS passed, or that
+    runs hourly, is still absent and still a failure.
+    """
+    import shutil
+    import tempfile
+    print("\n  bootstrap --check — not due yet is not absent")
+    body = _read("deploy/bootstrap-server.sh", "a collector not yet due is not absent")
+    if body is None:
+        return
+    fn = _shell_function(body, "not_due_yet")
+    check("bootstrap-server.sh defines not_due_yet", fn is not None, True)
+    if fn is None:
+        return
+    work = tempfile.mkdtemp(prefix="poolhound-due-")
+    try:
+        os.makedirs(os.path.join(work, "deploy"))
+        with open(os.path.join(work, "deploy", "poolhound-cron"), "w") as f:
+            f.write("# 35 11 * * * root collect.sh commented\n"
+                    "35 11 * * * root $STACK/poolhound/collect.sh updates >> x 2>&1\n"
+                    "0 * * * * root $STACK/poolhound/collect.sh wg-collect >> x 2>&1\n"
+                    "40 09 * * * root $STACK/poolhound/collect.sh backup >> x 2>&1\n")
+        day = 1796860800          # a midnight UTC
+
+        def due(tool, started, now):
+            r = subprocess.run(["bash", "-c", "SRC=$1; " + fn + 'not_due_yet "$2" "$3" "$4"',
+                                "_", work, tool, str(started), str(now)],
+                               capture_output=True, text=True, timeout=30)
+            return r.returncode == 0
+
+        at = lambda h, m=0: day + h * 3600 + m * 60
+        check("started 07:00, now 07:10, slot 11:35: not due yet",
+              due("updates", at(7), at(7, 10)), True)
+        check("started 07:00, now 12:00: the slot passed, so it is absent",
+              due("updates", at(7), at(12)), False)
+        check("started yesterday 12:00 (after its slot), now 07:00: not due yet",
+              due("updates", at(-12), at(7)), True)
+        check("started two days ago, now 07:00: yesterday's slot passed -- absent",
+              due("updates", at(-36), at(7)), False)
+        check("started 12:00 after today's slot, now 13:00: not due until tomorrow",
+              due("updates", at(12), at(13)), True)
+        check("an hourly collector is never 'not due'",
+              due("wg-collect", at(7), at(7, 10)), False)
+        check("a zero-padded hour (09) reads as 9, not as bad octal",
+              due("backup", at(8), at(8, 30)), True)
+        check("a start time that is not a number counts as due",
+              due("updates", "", at(7, 10)), False)
+        check("a collector the crontab does not schedule counts as due",
+              due("nonesuch", at(7), at(7, 10)), False)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

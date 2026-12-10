@@ -14,13 +14,19 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 if [[ ! -f compose.yml && -f deploy/compose.yml ]]; then
   export COMPOSE_FILE="$PWD/deploy/compose.yml"
+  # Tunnel mode (install.sh, compose.tunnel.yml): the same project install.sh
+  # starts, so cloudflared is a service of it rather than an "orphan" every run
+  # warns about. Asks only whether a token is set; the value is never read out.
+  if grep -qE '^TUNNEL_TOKEN="?[A-Za-z0-9+/=_-]' deploy/.env 2>/dev/null; then
+    COMPOSE_FILE="$COMPOSE_FILE:$PWD/deploy/compose.tunnel.yml"
+  fi
 fi
 
-TOOL="${1:?usage: collect.sh <wg-collect|leslies|weather|watch|render|backup> [args...]}"
+TOOL="${1:?usage: collect.sh <wg-collect|leslies|weather|updates|watch|render|backup> [args...]}"
 shift || true
 
 case "$TOOL" in
-  wg-collect|leslies|weather|watch|render|chem|backup) ;;
+  wg-collect|leslies|weather|updates|watch|render|chem|backup) ;;
   *) echo "refusing to run '$TOOL' — not a known collector" >&2; exit 2 ;;
 esac
 
@@ -133,7 +139,7 @@ fi
 # send mail with a 30 s SMTP timeout per message, render rewrites two pages,
 # and backup tars the whole history off a CIFS share under per-file locks.
 case "$TOOL" in
-  wg-collect|leslies|weather) LIMIT=300 ;;
+  wg-collect|leslies|weather|updates) LIMIT=300 ;;
   chem)                       LIMIT=120 ;;
   watch|render)               LIMIT=600 ;;
   backup)                     LIMIT=1800 ;;

@@ -245,6 +245,18 @@ buttons live for a reader.
 
 The policy is not editable through the UI, on purpose.
 
+**Two sources of a level, and a person gets the higher.** The address lists in
+`[access]`, and the identity provider's groups (Entra security groups by object id, or app roles) mapped by `[access.roles]`
+(oauth2-proxy passes them as `X-Auth-Request-Groups`). The role header is
+believed exactly as far as the identity is — read only for a request
+`whoami()` accepted as proxied, and stripped from every client by the vhost,
+which a gate checks for every header the server trusts, with a breaker that
+proves it fires. A schedule fires with nobody present, so the roles a person
+last presented are recorded (`access-roles.json`) and the fire-time check
+reads them; the record is as fresh as that person's last visit and lapses after `roles_remembered_days` (30), and the
+optional `POOLHOUND_ALLOWED_ROLES` filter turns a person holding no role away
+at the proxy.
+
 ### V9 · Self-contained Tokens — **n/a**
 
 No JWTs are issued, parsed or validated by this application. The agent token is

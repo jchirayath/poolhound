@@ -1358,11 +1358,15 @@ def help_panel(public=False):
     rows = {
          "home": (_tablink("home", "Home", public),
           "<b>What, if anything, needs doing today.</b> It opens with "
-          "<i>What to do next</i>, which ranks the measurements that are off "
-          "target by how much waiting costs rather than by how far off they are, "
-          "and it says which lab and which date each ranking came from. Below "
-          "that: where the water is now, the trend, lab history as small "
-          "multiples, what changed between the last two lab results, what is "
+          "<i>Where the water is now</i>, every current reading with its source "
+          "and age, then <i>What to do next</i>, which ranks the measurements "
+          "that are off target by how much waiting costs rather than by how far "
+          "off they are, and says which lab and which date each ranking came "
+          "from. Below that: the trend of every daily measure and of the "
+          "weather (rain and air temperature) on one clock, lab history as small "
+          "multiples, <i>Calcium and rain</i> — how much calcium an inch of rain "
+          "costs this pool, graded by how sure the record is — what changed "
+          "between the last two lab results, what is "
           "running right now, what the pool did, <i>Power and runtime</i> — "
           "pump hours and what they cost — and how close the model is to "
           "having enough doses to fit this pool's own response.",

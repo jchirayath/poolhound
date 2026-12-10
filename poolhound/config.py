@@ -426,6 +426,15 @@ DURABLE_FILES = HISTORY_FILES + (
     "corrections.csv", "audit.csv", "runs.csv", "wg_targets.csv",
     "pool_shape.json", "config.toml", "weather.csv", "maintenance.csv",
     "schedules.json", "scenes.json",
+    # The WaterGuru cassette's history and the vendor's dosing advice
+    # (collect_wg.py). The raw responses they are drawn from are NOT backed
+    # up, so these are the only durable copy.
+    "pod.csv", "wg_advice.csv",
+    # The provider roles each person last presented (access.remember). Kept,
+    # because a schedule made by somebody whose only standing is a role is
+    # judged by this record when it fires; restored without it, those
+    # schedules would be withdrawn before their authors next visited.
+    "access-roles.json",
 )
 
 # EVERY OTHER FILE A WRITER NAMES, AND WHY A BACKUP LEAVES IT OUT. Decided one
@@ -445,6 +454,8 @@ NOT_BACKED_UP = {
     "activity.json": "the Pi agent's activity list, on tmpfs by design",
     "config.example.toml": "the shipped template, in the image",
     "pda-program-screens.json": "a fixture in the package, not data",
+    "updates.json": "the newest release GitHub named; the next daily check "
+                    "asks again",
 }
 
 

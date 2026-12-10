@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Entry point — see poolhound/updates.py
+
+Asks the public repository's newest release, once a day from cron, and stores
+the answer in updates.json for the Collection tab. An install with no
+`[updates] repo` (or with the check switched off) asks nobody and records a
+skip saying why.
+
+    bin/updates             ask, store, record the run
+    bin/updates --dry-run   ask and print; writes nothing (allowed anywhere)
+"""
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from poolhound import config, runlog, updates     # noqa: E402
+
+# Collection runs on the web server: updates.json is written into the data
+# directory, and a workstation's would be a file nothing serves. --dry-run
+# writes nothing and is let through, as bin/weather lets it through.
+_DRY = "--dry-run" in sys.argv[1:]
+if not _DRY:
+    config.refuse_off_deployment("updates")
+
+if _DRY:
+    repo, why = updates.settings(config.load())
+    if not repo:
+        print(f"  not set up — {why}")
+        sys.exit(0)
+    try:
+        rel = updates.fetch(repo)
+    except updates.NoRelease as e:
+        print(f"  {e}")
+        sys.exit(0)
+    from poolhound.render import revision
+    c = updates.compare(revision(), rel["tag"])
+    print(f"  newest release of {repo}: {rel['tag'] or '(none)'} {rel['url']}")
+    print(f"  {c['state']}: {c['why']}")
+    sys.exit(0)
+
+_before = (updates.load().get("latest") or {}).get("tag")
+with runlog.Run("updates", by=runlog.started_by()) as _r:
+    s = updates.check()
+    _r.outcome, _r.detail, _r.added = s["outcome"], s["detail"], 0
+_after = (updates.load().get("latest") or {}).get("tag")
+
+# BOTH builds, and only when the newest release changed -- see bin/wg-collect.
+# The notice is on the private build alone; the public one is rebuilt with it
+# because build_all() is the one spelling of "render the site".
+if s.get("configured") and _after != _before:
+    try:
+        from poolhound import render
+        render.build_all()
+    except Exception as e:
+        print(f"  (render skipped: {e})", file=sys.stderr)
+
+print(f"  {s['detail']}")
+sys.exit(1 if s["outcome"] == "failed" else 0)

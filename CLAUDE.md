@@ -32,9 +32,10 @@ documents are:
 Since 2026-09-12 the system of record is **the server**, not a workstation.
 
 **Nothing operational runs on a workstation, and the code now enforces it.**
-`bin/wg-collect`, `bin/leslies`, `bin/weather`, `bin/watch`, `bin/chem` and
-`bin/backup` call `config.refuse_off_deployment()` before they do anything
-(`bin/weather` after letting `--dry-run` through, since it writes nothing) and exit with an
+`bin/wg-collect`, `bin/leslies`, `bin/weather`, `bin/updates`, `bin/watch`,
+`bin/chem` and `bin/backup` call `config.refuse_off_deployment()` before they
+do anything (`bin/weather` and `bin/updates` after letting `--dry-run` through,
+since it writes nothing) and exit with an
 explanation when `POOLHOUND_DATA` is unset — which is the marker the image sets
 and a checkout does not, and which `save_settings` already treats as the
 difference between a durable deployment and a scratch directory. The override
@@ -117,11 +118,12 @@ bin/contrast         # WCAG on every palette
 bin/screenshots      # retake docs/screenshots and the landing page's cards
 bin/brand            # rewrite docs/poolhound*.svg from brand.py
 
-# These six REFUSE on a workstation, and the server is where they run:
+# These seven REFUSE on a workstation, and the server is where they run:
 bin/watch            # has a collector gone quiet? notify if so
 bin/wg-collect       # pull WaterGuru (spends one of the two calls a day we respect)
 bin/leslies          # pull Leslie's; returns the whole history, safe to re-run
 bin/weather          # Open-Meteo, ended days only; --dry-run is allowed here
+bin/updates          # newest GitHub release, if [updates] repo is set; --dry-run allowed
 bin/chem --help      # log a dose, and see the whole chemical catalogue
 bin/backup           # copy the history OFF the share; 02:40 UTC in cron; 30 days, 8 weeks, 12 months kept
 
@@ -129,7 +131,7 @@ bin/serve            # the container's entry point; not something to run here
 bin/agent            # the Pi side; do not run it on a workstation
 
 # Installing your own (run ON the machine, with sudo; DEPLOY.md):
-deploy/install.sh              # the server: asks 4 questions; --add-user NAME, --reconfigure
+deploy/install.sh              # the server: asks a few questions; --add-user NAME, --reconfigure, --check, --restore
 deploy/install-pi.sh           # the Pi: server address, agent token, time zone
 
 # The off-box copy. A PULL, so it runs HERE and not on the server, and it is

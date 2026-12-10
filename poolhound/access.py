@@ -245,7 +245,206 @@ def configured(cfg=None):
     """
     a = _cfg_section(cfg)
     return (any(a.get(k) for k in ("admins", "operators", "viewers"))
+            or bool(role_map(cfg))
             or bool(str(a.get("default") or "").strip()))
+
+
+# ------------------------------------------------------------ provider roles
+#
+# TWO WAYS TO SAY WHO HOLDS WHAT, AND A PERSON GETS THE HIGHER.
+#
+# The address lists above are typed into config.toml. An identity provider can
+# say the same thing as a GROUP carried in the sign-in token, and oauth2-proxy
+# with `--set-xauthrequest` hands them over as X-Auth-Request-Groups. Under
+# Entra ID and oauth2-proxy's default claim those are security groups by
+# object id; with `--oidc-groups-claim=roles`, the app's App roles by value.
+# Both are called "roles" here. `[access.roles]` maps each to a level:
+#
+#   [access.roles]
+#   "<object id of Poolhound Admins>"    = "admin"
+#   "<object id of Poolhound Operators>" = "operate"
+#
+# Both are supported by design and neither replaces the other: the list is how
+# an install without a provider says anything at all, and how an owner keeps a
+# way in that does not depend on a directory. A person named in the list AND
+# holding a role gets whichever level is higher -- never the lower, because a
+# role being withheld is not the same statement as the list demoting someone.
+#
+# The header is believed exactly as far as the identity headers are, and no
+# further: server.roles() reads it only for a request whoami() has already
+# accepted as proxied, and the vhost strips it from every client first.
+
+# Bounds on what a header may carry. Generous for a household, and a ceiling
+# on what a misbehaving proxy can make the server parse or remember.
+MAX_ROLES = 32
+MAX_ROLE_LEN = 64
+
+
+def role_map(cfg=None):
+    """{role value, lowercased: level} from `[access] roles`, invalid entries dropped.
+
+    Lowercased because a role value typed into a config file should not have
+    to match the directory's capitalisation, any more than an address does.
+    A level that is not one of LEVELS is dropped rather than guessed at.
+    """
+    raw = _cfg_section(cfg).get("roles") or {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        k, v = str(k).strip().lower(), str(v).strip().lower()
+        if k and v in _RANK:
+            out[k] = v
+    return out
+
+
+def parse_roles(values):
+    """Header values -> a sorted tuple of role values, bounded.
+
+    oauth2-proxy joins several groups with commas, and a proxy may equally
+    send the header more than once; both shapes arrive here as a list of
+    strings and come out the same.
+    """
+    out = set()
+    for v in values or ():
+        for part in str(v).split(","):
+            part = part.strip()
+            if part and len(part) <= MAX_ROLE_LEN:
+                out.add(part)
+            if len(out) >= MAX_ROLES:
+                return tuple(sorted(out))
+    return tuple(sorted(out))
+
+
+def _role_level(roles, cfg):
+    """The highest level any of `roles` maps to, or None."""
+    m = role_map(cfg)
+    best = None
+    for r in roles or ():
+        lvl = m.get(str(r).strip().lower())
+        if lvl and (best is None or _RANK[lvl] > _RANK[best]):
+            best = lvl
+    return best
+
+
+# WHAT THE PROVIDER LAST SAID, FOR THE DECISIONS MADE WITH NOBODY PRESENT.
+#
+# A role arrives on a request. A schedule fires with nobody signed in, and
+# schedule.tick()/look() re-ask "may whoever made this still make it?" at
+# every firing -- which, for a person whose only standing is a role, would
+# answer "view" and withdraw every schedule they ever made. So the server
+# records the roles each person last presented (server.py, on /api/health,
+# which every open page polls) and role() falls back to that record when it
+# is not handed a request's own.
+#
+# Only roles that map to a level are kept: a directory's group ids mean
+# nothing here and would only grow the file. A change is written; an
+# unchanged answer is not, so a poll does not rewrite the share every minute.
+#
+# THE HONEST LIMIT: the record is as fresh as the person's last visit. Remove
+# someone's role in the directory and their schedules are withdrawn the next
+# time they open the page -- not before, because nothing here can ask the
+# directory on its own. To withdraw at once, take them out of the address list
+# AND the role, then delete the schedules on the Control tab.
+#
+# AND SO IT EXPIRES. Without a lifetime, somebody removed from the directory
+# who simply never came back kept a standing instruction to light the heater
+# for ever -- a fail-open on exactly the person the removal was aimed at. A
+# record older than `[access] roles_remembered_days` (default 30, several of
+# oauth2-proxy's default seven-day sessions) is no record: their role-only
+# schedules are withdrawn and alerted, as for somebody dropped from the list.
+# Anybody who uses the page renews it on every visit. A restored backup
+# carries its stamps, so restoring does not refresh anybody.
+ROLES_SEEN = "access-roles.json"
+ROLES_REMEMBERED_DAYS = 30
+
+
+def remembered_days(cfg=None):
+    """How long a recorded role stands without a visit, in days (1..365)."""
+    try:
+        n = int(_cfg_section(cfg).get("roles_remembered_days") or ROLES_REMEMBERED_DAYS)
+    except (TypeError, ValueError):
+        n = ROLES_REMEMBERED_DAYS
+    return min(max(n, 1), 365)
+
+
+def _seen_path(cfg):
+    import os
+    from . import config
+    return os.path.join(config.data_dir(cfg), ROLES_SEEN)
+
+
+def remembered(who, cfg=None, now=None):
+    """The roles `who` last presented, or () -- never raises.
+
+    () as well when the record is older than remembered_days(), unstamped, or
+    stamped in the future (wall clock read across restarts: a future stamp is
+    dropped rather than believed, as the assistant's budget does).
+    """
+    if not role_map(cfg):
+        return ()
+    import datetime as dt, json
+    try:
+        with open(_seen_path(cfg)) as f:
+            rec = (json.load(f) or {}).get(str(who or "").strip().lower()) or {}
+        at = dt.datetime.fromisoformat(str(rec.get("at")))
+        if at.tzinfo is None:
+            return ()
+        age = (now or dt.datetime.now(dt.timezone.utc)) - at
+        if age < dt.timedelta(0) or age > dt.timedelta(days=remembered_days(cfg)):
+            return ()
+        return parse_roles(rec.get("roles") or ())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ()
+
+
+def remember(who, roles, cfg=None, now=None):
+    """Record the mapped roles a signed-in person presented. True if written.
+
+    Called only for a person (never the console, anonymous or a machine), and
+    only when a role map is configured: an install without one has nothing to
+    remember, and writing a file it never reads would be noise on the share.
+    Failure to write is swallowed -- a page load must not fail because the
+    record could not be kept -- and costs nothing worse than a stale record.
+    """
+    who = str(who or "").strip()
+    m = role_map(cfg)
+    if not m or not who or who in (CONSOLE, ANONYMOUS) or who in MACHINES:
+        return False
+    keep = sorted({r for r in (roles or ()) if str(r).strip().lower() in m})
+    import datetime as dt, json, os
+    from . import config, locking
+    try:
+        data = config.data_dir(cfg)
+        path = _seen_path(cfg)
+        with locking.exclusive(data, "access-roles"):
+            try:
+                with open(path) as f:
+                    rec = json.load(f) or {}
+                if not isinstance(rec, dict):
+                    rec = {}
+            except (OSError, ValueError):
+                rec = {}
+            key = who.lower()
+            old = rec.get(key)
+            now = now or dt.datetime.now(dt.timezone.utc)
+            if isinstance(old, dict) and sorted(old.get("roles") or []) == keep:
+                # Unchanged: renewed at most daily, so the lifetime counts from
+                # the last visit without a poll rewriting the share each minute.
+                try:
+                    if dt.timedelta(0) <= now - dt.datetime.fromisoformat(
+                            str(old.get("at"))) < dt.timedelta(days=1):
+                        return False
+                except (TypeError, ValueError):
+                    pass
+            elif not keep and key not in rec:
+                return False
+            rec[key] = {"roles": keep, "at": now.isoformat(timespec="seconds")}
+            locking.replace_atomically(path, lambda f: json.dump(rec, f, indent=1,
+                                                                 sort_keys=True))
+        return True
+    except Exception:
+        return False
 
 
 def _listed(a, key, who):
@@ -257,8 +456,14 @@ def _listed(a, key, who):
     return who.lower() in {str(v).strip().lower() for v in vals if str(v).strip()}
 
 
-def role(who, cfg=None):
+def role(who, cfg=None, roles=None):
     """The level this identity holds.
+
+    `roles` is what the identity provider said on THIS request (server.roles());
+    None means "not asked on a request" -- a schedule firing -- and falls back
+    to what this person last presented (remembered()). An empty tuple means the
+    request carried none, and is believed: it is how a withdrawn role takes
+    effect for the person who is actually here.
 
     `local` is always admin: that is the loopback case with no proxy in front,
     where being on the machine IS the authentication — the same reasoning
@@ -298,19 +503,24 @@ def role(who, cfg=None):
     a = _cfg_section(cfg)
     if not configured(cfg):
         return "admin"                      # no policy: as it always behaved
-    if _listed(a, "admins", who):    return "admin"
-    if _listed(a, "operators", who): return "operate"
-    if _listed(a, "viewers", who):   return "view"
-    fallback = str(a.get("default") or "view").strip().lower()
-    return fallback if fallback in _RANK else "view"
+    if _listed(a, "admins", who):    listed = "admin"
+    elif _listed(a, "operators", who): listed = "operate"
+    elif _listed(a, "viewers", who):   listed = "view"
+    else:
+        fallback = str(a.get("default") or "view").strip().lower()
+        listed = fallback if fallback in _RANK else "view"
+    granted = _role_level(remembered(who, cfg) if roles is None else roles, cfg)
+    if granted and _RANK[granted] > _RANK[listed]:
+        return granted
+    return listed
 
 
 def allows(have, need):
     return _RANK.get(have, -1) >= _RANK.get(need, len(LEVELS))
 
 
-def may(who, route, cfg=None):
+def may(who, route, cfg=None, roles=None):
     """(allowed, needed_level, held_level) for one write route."""
     need = NEEDS.get(route, "admin")
-    have = role(who, cfg)
+    have = role(who, cfg, roles)
     return allows(have, need), need, have
