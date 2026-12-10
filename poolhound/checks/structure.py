@@ -3029,6 +3029,10 @@ def _register_saturation():
          rend("if ca_card is None and s_now is not None and s_now < LO:",
               "if False:", module="actions"),
          "aggressive water with calcium in band left off Home"),
+        (S.t_home_shows_the_index_as_a_tile,
+         rend('if lsi is None or abs(lab["value"] - lsi) >= LAB_INDEX_SHOWN_FROM:',
+              "if False:"),
+         "a lab index that disagrees with ours left off the tile"),
         (S.t_the_public_build_carries_no_household_index,
          lambda: _break_live_code(
              "poolhound/chemistry.py", "poolhound.chemistry",

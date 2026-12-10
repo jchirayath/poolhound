@@ -29,6 +29,7 @@ COLOUR
 """
 import contextlib, csv, datetime as dt, html, json, math, os, re, sys, time
 from . import config, style, locking
+from . import chemicals as _chemicals
 from . import csvcache as _csvcache
 from . import access as _access
 from . import schedule_ui as _schedule_ui
@@ -858,6 +859,48 @@ def _sat_reported(leslies, lab, manual):
         return newest([r for r in rs if num(r.get("saturation_index")) is not None])
     return ((has(leslies), "Leslie's"), (has(lab), "WaterGuru lab"),
             (has(manual), "By hand"))
+
+
+# How far a lab's own index may sit from ours before the tile names it. The
+# labs report two decimals and work from their own pH and an assumed
+# temperature, so a few hundredths apart is the same answer said twice.
+LAB_INDEX_SHOWN_FROM = 0.05
+
+
+def saturation_tile(sat):
+    """Home's saturation-index tile, beside the readings it is built from.
+
+    The figure is this page's own (saturation.py), at the water's temperature
+    NOW, because that is the index the plaster is living with: a lab works
+    from the sample it was posted, at a temperature it assumes. When the
+    newest lab index says something different it is named under the figure,
+    the way the free-chlorine tile names WaterGuru's range -- two labs
+    disagreeing is data, and neither is called wrong.
+    """
+    now = sat.get("now") or {}
+    lsi = (now.get("result") or {}).get("lsi")
+    lo, hi = _chemicals.LSI_BALANCED
+    if sat.get("missing"):
+        note = "needs " + " and ".join(sat["missing"])
+    elif lsi is None:
+        note = "needs a water temperature from the panel"
+    else:
+        note = "below takes calcium from plaster, above scales"
+    labs = sorted(sat.get("reported") or [],
+                  key=lambda r: when(r.get("measured")) or dt.datetime.min)
+    if labs:
+        lab = labs[-1]
+        if lsi is None or abs(lab["value"] - lsi) >= LAB_INDEX_SHOWN_FROM:
+            note += f"; {lab['source']} said {lab['value']:+.2f}, {lab['age']}"
+    src = ""
+    if lsi is not None:
+        src = f"computed at the water's {now['temp_f']:.0f}°F · {now.get('age', '')}"
+        oldest = sat.get("oldest")
+        if oldest:
+            src += (f" · oldest input {oldest['name']}, "
+                    f"{tested(oldest.get('measured')) or oldest.get('age', '')}")
+    return tile("Saturation index", lsi, "", (lo, (lo + hi) / 2, hi), note,
+                "{:+.2f}", src=src.strip(" ·"), help="saturation index")
 
 
 def setup_missing(gallons, have_readings, have_weather, have_panel):
@@ -1764,6 +1807,14 @@ def _build(public=False, out_name=None):
              measure="ch"),
     ]
 
+    # Not even computed for the public build. Home is cut out of that page
+    # whole, but "it is in a panel that gets removed" is the hidden-not-absent
+    # argument this project refuses everywhere else: the computed index is a
+    # fact about this household's water, so it never enters that assembly.
+    SAT = None if public else current_saturation(samples)
+    if SAT is not None:
+        tiles.append(saturation_tile(SAT))
+
     # -- charts ---------------------------------------------------------------
     # EVERY SOURCE THAT REPORTS THIS MEASURE, not just the two that used to fit.
     # The pod is the line; Leslie's and anything typed by hand are marks on the
@@ -1989,11 +2040,6 @@ def _build(public=False, out_name=None):
     # -- what to do next ------------------------------------------------------
     HEALTH = collector_health(samples, readings, leslies, weather_rows)
     TRAJ = trajectory(readings, samples, "free_cl")
-    # Not even computed for the public build. Home is cut out of that page
-    # whole, but "it is in a panel that gets removed" is the hidden-not-absent
-    # argument this project refuses everywhere else: the computed index is a
-    # fact about this household's water, so it never enters that assembly.
-    SAT = None if public else current_saturation(samples)
     ACTS = actions(LAB, latest, TG, chems, HEALTH,
                    config.volume(CFG),
                    float(POOL.get("acid_pct", 31.45)), traj=TRAJ, DAILY=DAILY,

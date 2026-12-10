@@ -397,3 +397,44 @@ def t_the_assistant_is_sent_the_index_as_a_fixed_field():
               "needs a calcium reading" in ctx, True)
     finally:
         render.rows = real
+
+
+def t_home_shows_the_index_as_a_tile():
+    """The index sits in Home's reading row, and a lab's own figure is named.
+
+    It was on Home only as an action, a lab-history chart and a phrase in the
+    pod's alert text; the row of current readings had the six inputs and not
+    the answer built from them. The tile carries this page's figure at the
+    water's temperature now, and names the newest lab index under it when the
+    two differ by more than LAB_INDEX_SHOWN_FROM.
+    """
+    from .. import render
+    print("\n  saturation — Home's reading row carries the index")
+    now = {"temp_f": 50.0, "age": "6 min ago", "result": {"lsi": -0.376}}
+    lab = {"source": "WaterGuru lab", "value": -0.49,
+           "measured": "2026-12-09T14:55:00", "age": "21 hours ago"}
+    oldest = {"name": "calcium", "source": "WaterGuru lab",
+              "measured": "2026-12-09T14:55:00", "age": "21 hours ago"}
+    base = {"missing": [], "now": now, "reported": [lab], "oldest": oldest}
+
+    t = render.saturation_tile(base)
+    check("the figure is this page's own, signed", "-0.38" in t, True)
+    check("below -0.3 reads as low", 's-low"' in t, True)
+    check("a lab that says something different is named",
+          "WaterGuru lab said -0.49, 21 hours ago" in t, True)
+    check("and the source says what it was computed at",
+          "50°F" in t and "computed at the water" in t, True)
+
+    close = dict(base, reported=[dict(lab, value=-0.40)])
+    check("a lab within a few hundredths is not repeated",
+          "said" in render.saturation_tile(close), False)
+
+    ok = dict(base, now=dict(now, result={"lsi": 0.05}))
+    check("balanced water reads as ok", 's-ok"' in render.saturation_tile(ok), True)
+
+    gap = dict(base, missing=["a calcium reading"], now={}, oldest=None)
+    tg = render.saturation_tile(gap)
+    check("with an input missing it shows no figure", ">—<" in tg, True)
+    check("and says which reading it needs", "needs a calcium reading" in tg, True)
+    check("while still naming what the lab said",
+          "WaterGuru lab said -0.49" in tg, True)
