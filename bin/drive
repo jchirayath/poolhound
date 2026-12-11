@@ -603,6 +603,21 @@ def drive_schedule(sync_playwright, port):
             check("every 'then off after' names its device",
                   len(set(before["afterSelects"])) == len(before["afterSelects"]) > 0,
                   True)
+            # A TIME STARTS COMPLETE, AND HALF A TIME IS SAID IN WORDS. The
+            # field used to start empty, and "07 00" typed into a 12-hour
+            # field is not a time until AM or PM is chosen: the browser
+            # refused the form with "Invalid value", naming nothing.
+            check("the schedule's time starts filled in, so AM or PM is already chosen",
+                  pg.evaluate("() => /^\\d\\d:00$/.test(document.getElementById('sched-time').value)"),
+                  True)
+            pg.fill("#sched-time", "")
+            pg.click("#sched-time")
+            for k in "0700":
+                pg.keyboard.press(k)
+            half = pg.evaluate("""() => { var t = document.getElementById('sched-time');
+                t.form.checkValidity(); return t.validationMessage; }""")
+            check("a time typed without AM or PM says what is missing",
+                  "AM or PM" in half, True)
             import datetime as _dt
             tomorrow = (_dt.date.today() + _dt.timedelta(days=1)).isoformat()
             pg.select_option("#sched-what", "set|Aux_1|1")

@@ -535,7 +535,14 @@ SCRIPT = r"""
 
   /* Sensible starting values: today, the next whole hour. */
   var now = new Date();
-  date.value = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
+  /* The comment above promised the hour and only the date was ever set, so
+     the time started empty -- and a 12-hour field typed as "07 00" is not a
+     time until AM or PM is chosen too: the browser refused the form with
+     "Invalid value" while the PM it showed was only its placeholder. */
+  var next = new Date(now.getTime() + 3600000);
+  next.setMinutes(0, 0, 0);
+  date.value = next.getFullYear() + '-' + pad(next.getMonth() + 1) + '-' + pad(next.getDate());
+  time.value = pad(next.getHours()) + ':00';
   shape();
   load();
   /* The countdowns tick locally; the list is re-read every half minute, and

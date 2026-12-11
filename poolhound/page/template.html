@@ -419,6 +419,31 @@ function health() {
   };
 })();
 
+/* A DATE OR TIME TYPED HALF-WAY IS SAID IN WORDS, for every form at once.
+   A 12-hour time field typed as "07 00" is not a time until AM or PM is
+   chosen as well, and the PM it shows meanwhile is only a placeholder: the
+   browser's value is empty and it refuses the form with "Invalid value"
+   (Safari) or "The field is incomplete" (Chrome), naming nothing. One
+   listener on the document, in the capture phase because `invalid` does not
+   bubble, covers the schedule form, the maintenance log, doses, stock and
+   readings without each repeating it. */
+(function () {
+  var KINDS = {time: 1, date: 1, 'datetime-local': 1};
+  function words(el) {
+    return el.type === 'date'
+      ? 'This date is not complete — fill in the day, month and year.'
+      : 'This time is not complete — choose AM or PM as well as the hour and minutes.';
+  }
+  document.addEventListener('invalid', function (e) {
+    var el = e.target;
+    if (el && KINDS[el.type] && el.validity.badInput) el.setCustomValidity(words(el));
+  }, true);
+  document.addEventListener('input', function (e) {
+    var el = e.target;
+    if (el && KINDS[el.type]) el.setCustomValidity('');
+  }, true);
+})();
+
 /* Hover layer. Charts are SVG, so the tooltip is a fixed div positioned from
    the dot's screen rect — no coordinate maths against the viewBox. */
 (function () {
