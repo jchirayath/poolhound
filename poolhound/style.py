@@ -767,6 +767,15 @@ input:focus, select:focus { outline:2px solid var(--pump); outline-offset:-1px;
 .fmsg { font-size:12.5px; color:var(--ink3); }
 .fmsg.ok { color:var(--good); }
 .fmsg.bad { color:var(--bad); }
+/* The schedule form's read-back: what will happen, as a sentence a person
+   can check before pressing. Set apart, like a quotation of the plan. */
+.sched-says { font-size:15px; line-height:1.5; color:var(--ink); margin:14px 0 4px;
+  padding:9px 13px; border-left:3px solid var(--accent); background:var(--bg);
+  border-radius:0 6px 6px 0; max-width:var(--measure); }
+.sched-says:empty { display:none; }
+/* Its two lead-ins ("One tap…", "Or say what…") introduce the row beneath
+   them, so they sit close to it rather than a paragraph's gap away. */
+#sched-form > .sub { margin:4px 0 8px; }
 .blurb { font-family:var(--serif); font-size:15px; line-height:1.6;
   color:var(--ink2); margin:0; max-width:var(--measure); }
 

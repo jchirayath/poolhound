@@ -170,8 +170,7 @@ ROLE_UI = {
     "/api/refresh":          ".refresh-wrap button",
     "/api/maintenance":      "#maint-form button, #maint-form input, #maint-form select",
     "/api/ask":              "#ask-form button, #ask-form input, #ask-form textarea",
-    "/api/schedule":         ("#sched-form button, #sched-form input, #sched-form select, "
-                              "#quick-off-card button, #quick-off-card select"),
+    "/api/schedule":         "#sched-form button, #sched-form input, #sched-form select",
     # The Cancel buttons are drawn by the page script from /api/schedules, so
     # there is nothing in the rendered markup for a selector to find -- and the
     # check that every selector here matches the page is right to refuse one

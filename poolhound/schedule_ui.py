@@ -90,7 +90,10 @@ def after_select(device, cfg=None, idn=""):
 
 
 def _mins(m):
-    return f"{m} min" if m < 60 else f"{m / 60:g} h"
+    if m < 60:
+        return f"{m} min"
+    h = m / 60
+    return f"{h:g} hour" + ("" if h == 1 else "s")
 
 
 # One tap each: (what, minutes from now). Pump and everything at two hours,
@@ -100,35 +103,34 @@ QUICK_OFFS = (("set|Filter_Pump|0", 120), ("heat|Pool_Heater|0", 60),
 
 
 def quick_offs(cfg=None):
-    """The "switch off later" card: one-off OFFs counted from now (create's
-    `in_min`), as presets and as a pick-any pair. Only offs: an ON offered at
-    one tap is a heater lit by a stray touch."""
+    """The one-tap shortcuts at the top of the schedule card: one-off OFFs
+    counted from now (create's `in_min`). Only offs: an ON offered at one tap
+    is a heater lit by a stray touch. Anything else is the sentence below."""
     labels = {v: lbl for v, lbl, k, _, _ in _choices(cfg) if k == "off"}
-    presets = "".join(
+    return "".join(
         f'<button type="button" class="btn" data-what="{esc(v)}" data-in="{m}" '
-        f'aria-label="Schedule: {esc(labels[v])} in {_mins(m)}">'
+        f'aria-label="Schedule now: {esc(labels[v])} in {_mins(m)}">'
         f'{esc(labels[v])} in {_mins(m)}</button>'
         for v, m in QUICK_OFFS if v in labels)
-    whats = "".join(f'<option value="{esc(v)}">{esc(lbl)}</option>' for v, lbl in labels.items())
-    ins = "".join(f'<option value="{m}"{" selected" if m == 120 else ""}>in {_mins(m)}</option>'
-                  for m in schedule.IN_MIN_CHOICES)
-    return f'''
-  <div class="card" id="quick-off-card">
-    <h3 class="fh">Switch off later</h3>
-    <p class="sub">One tap sets a one-off schedule, counted from now; it appears
-    under Due below, where it can be cancelled.</p>
-    <div class="factions" id="quick-off">{presets}</div>
-    <div class="frow">
-      <label class="f"><span>Switch off</span>
-        <select id="quick-what" aria-label="What to switch off later">{whats}</select></label>
-      <label class="f f-sm"><span>When</span>
-        <select id="quick-in" aria-label="How long from now">{ins}</select></label>
-    </div>
-    <div class="factions">
-      <button type="button" class="btn primary" id="quick-add">Schedule it</button>
-      <span class="fmsg" id="quick-msg" role="status"></span>
-    </div>
-  </div>'''
+
+
+# THE "WHEN" LIST IS THE ONE PLACE BOTH KINDS OF SCHEDULE ARE CHOSEN. It used
+# to be two cards asking the same two questions -- "Switch off later" counted
+# from now, and the schedule form took a clock time -- so a person had to know
+# which card they wanted before they could say what they wanted. A value is
+# either "in:<minutes>" (create's `in_min`, counted on the server's clock) or a
+# key of schedule.REPEATS, which reveals the date or time it needs.
+WHEN_REPEATS = (("once", "on a date, at a time…"), ("daily", "every day at…"),
+                ("weekdays", "on weekdays at…"), ("weekends", "at weekends at…"))
+
+
+def when_options():
+    soon = "".join(f'<option value="in:{m}"{" selected" if m == 120 else ""}>'
+                   f'in {_mins(m)}</option>' for m in schedule.IN_MIN_CHOICES)
+    later = "".join(f'<option value="{k}">{esc(w)}</option>'
+                    for k, w in WHEN_REPEATS if k in schedule.REPEATS)
+    return (f'<optgroup label="From now">{soon}</optgroup>'
+            f'<optgroup label="At a set time">{later}</optgroup>')
 
 
 def section(cfg=None):
@@ -138,8 +140,6 @@ def section(cfg=None):
         rng = f' data-min="{lo}" data-max="{hi}"' if lo is not None else ""
         return f'<option value="{esc(v)}" data-kind="{k}"{rng}>{esc(lbl)}</option>'
     opts = "".join(_opt(*c) for c in _choices(cfg))
-    reps = "".join(f'<option value="{esc(k)}">{esc(w)}</option>'
-                   for k, w in schedule.REPEAT_WORDS.items())
     after = '<option value="">never</option>' + "".join(
         f'<option value="{h:g}">{h:g} h</option>' for h in schedule.OFF_AFTER_CHOICES)
     autos = schedule.auto_off_hours(cfg)
@@ -168,28 +168,36 @@ def section(cfg=None):
   not on this page. Devices that can be switched off automatically:
   {esc(autos_txt)}.</p>
   <div class="v-warn" id="sched-dead" role="alert" hidden style="margin-bottom:14px"></div>
-  {quick_offs(cfg)}
-  <div class="card">
+  <div class="card" id="sched-card">
+    <h3 class="fh">Schedule something</h3>
     <form id="sched-form" class="form">
+      <p class="sub">One tap, counted from now:</p>
+      <div class="factions" id="quick-off">{quick_offs(cfg)}</div>
+      <p class="sub">Or say what, and when:</p>
       <div class="frow">
         <label class="f"><span>What</span>
-          <select id="sched-what" aria-label="What the schedule does">{opts}</select></label>
-        <label class="f f-sm" id="sched-val-wrap" hidden><span>Value</span>
+          <select id="sched-what" aria-label="What to do">{opts}</select></label>
+        <label class="f f-sm" id="sched-val-wrap" hidden><span>To</span>
           <input type="number" id="sched-val" step="1"
-                 aria-label="The setpoint value to schedule"></label>
+                 aria-label="The temperature to set"></label>
+        <label class="f f-sm"><span>When</span>
+          <select id="sched-when" aria-label="When to do it">{when_options()}</select></label>
       </div>
-      <div class="frow">
-        <label class="f f-sm"><span>Repeat</span>
-          <select id="sched-rep" aria-label="How often it repeats">{reps}</select></label>
+      <div class="frow" id="sched-at-row" hidden>
         <label class="f f-sm" id="sched-date-wrap"><span>Date</span>
           <input type="date" id="sched-date" aria-label="The date it runs"></label>
-        <label class="f f-sm"><span>Time</span>
+        <label class="f f-sm" id="sched-time-wrap"><span>Time</span>
           <input type="time" id="sched-time" aria-label="The time it runs"></label>
-        <label class="f f-sm" id="sched-after-wrap"><span>Then off after</span>
+      </div>
+      <div class="frow" id="sched-after-wrap" hidden>
+        <label class="f f-sm"><span>Then switch it off after</span>
           <select id="sched-after" aria-label="Switch it off again after">{after}</select></label>
       </div>
+      <!-- What will happen, in words, redrawn on every change. Not a live
+           region: it would speak on every keystroke; #sched-msg speaks. -->
+      <p class="sched-says" id="sched-says"></p>
       <div class="factions">
-        <button type="submit" class="btn primary" id="sched-add">Add the schedule</button>
+        <button type="submit" class="btn primary" id="sched-add">Schedule it</button>
         <span class="fmsg" id="sched-msg" role="status"></span>
       </div>
     </form>
@@ -235,14 +243,22 @@ SCRIPT = r"""
   var what = document.getElementById('sched-what');
   var valWrap = document.getElementById('sched-val-wrap');
   var val = document.getElementById('sched-val');
-  var rep = document.getElementById('sched-rep');
+  var when = document.getElementById('sched-when');
+  var atRow = document.getElementById('sched-at-row');
   var dateWrap = document.getElementById('sched-date-wrap');
   var date = document.getElementById('sched-date');
   var time = document.getElementById('sched-time');
   var afterWrap = document.getElementById('sched-after-wrap');
   var after = document.getElementById('sched-after');
   var msg = document.getElementById('sched-msg');
+  var says = document.getElementById('sched-says');
   var AUTO = {}, last = null;
+
+  /* "in:120" is two hours from now; anything else is a REPEATS key. */
+  function soon() {
+    return when.value.indexOf('in:') === 0 ? Number(when.value.slice(3)) : null;
+  }
+  function repeat() { return soon() === null ? when.value : 'once'; }
 
   function say(t, cls) { msg.textContent = t; msg.className = 'fmsg ' + (cls || ''); }
 
@@ -264,11 +280,49 @@ SCRIPT = r"""
       val.min = c.opt.getAttribute('data-min'); val.max = c.opt.getAttribute('data-max');
       val.placeholder = val.min + '–' + val.max;
     }
-    dateWrap.hidden = rep.value !== 'once';
+    atRow.hidden = soon() !== null;
+    dateWrap.hidden = when.value !== 'once';
     var canAfter = c.kind !== 'off' && AUTO[c.device] !== undefined;
     afterWrap.hidden = !canAfter;
     if (!canAfter) after.value = '';
+    sentence();
   }
+
+  /* THE FORM READS BACK WHAT IT WILL DO, as one sentence, before anything is
+     pressed -- the heater, every day, at its hour, then off two hours later.
+     A form of selects is a puzzle; a sentence is a promise a person can check.
+     The time from now is the browser's estimate for reading only -- the server
+     counts `in_min` on its own clock. */
+  function hm(v) {
+    if (!v) return '';
+    var p = v.split(':'), h = Number(p[0]);
+    return ((h + 11) % 12 + 1) + ':' + p[1] + (h < 12 ? ' AM' : ' PM');
+  }
+  function words() {
+    var c = chosen();
+    if (!c.opt) return '';
+    var w = c.opt.textContent.replace('…', c.value === null ? '…' : ' ' + c.value + '°');
+    var m = soon();
+    if (m !== null) {
+      var t = new Date(Date.now() + m * 60000);
+      var today = t.toDateString() === new Date().toDateString();
+      w += ', ' + when.options[when.selectedIndex].textContent + ' (about '
+        + hm(pad(t.getHours()) + ':' + pad(t.getMinutes())) + (today ? '' : ' tomorrow') + ')';
+    } else if (when.value === 'once') {
+      var d = date.value ? new Date(date.value + 'T12:00') : null;
+      w += d ? ', on ' + d.toLocaleDateString([], {weekday: 'long', day: 'numeric', month: 'long'})
+             : ', on a date';
+      w += time.value ? ' at ' + hm(time.value) : '';
+    } else {
+      w += ', ' + when.options[when.selectedIndex].textContent.replace('…', ' ' + (hm(time.value) || '…'));
+    }
+    if (after.value && !afterWrap.hidden) {
+      var off = c.opt.textContent.replace(/ on$/, ' off');
+      w += ', then ' + off + ' after ' + after.value + (after.value === '1' ? ' hour' : ' hours');
+    }
+    return w + '.';
+  }
+  function sentence() { says.textContent = words(); }
 
   function pad(n) { return (n < 10 ? '0' : '') + n; }
   function countdown(iso) {
@@ -498,59 +552,52 @@ SCRIPT = r"""
   };
   if (window.SCENES) window.offerScenes(window.SCENES);
   what.addEventListener('change', shape);
-  rep.addEventListener('change', shape);
+  when.addEventListener('change', shape);
+  [val, date, time, after].forEach(function (el) {
+    el.addEventListener('input', sentence); el.addEventListener('change', sentence);
+  });
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     var c = chosen();
-    if (!time.value) { say('Choose a time.', 'bad'); time.focus(); return; }
-    if (rep.value === 'once' && !date.value) { say('Choose a date.', 'bad'); date.focus(); return; }
-    if (c.kind === 'set' && c.value === null) { say('Type a value.', 'bad'); val.focus(); return; }
-    var body = {action: c.action, device: c.device, value: c.value, repeat: rep.value,
-                time: time.value, at: date.value + 'T' + time.value,
+    var m = soon();
+    if (c.kind === 'set' && c.value === null) { say('Type a temperature.', 'bad'); val.focus(); return; }
+    if (m === null && !time.value) { say('Choose a time.', 'bad'); time.focus(); return; }
+    if (when.value === 'once' && !date.value) { say('Choose a date.', 'bad'); date.focus(); return; }
+    var body = {action: c.action, device: c.device, value: c.value, repeat: repeat(),
                 off_after_h: after.value ? Number(after.value) : null};
+    if (m !== null) body.in_min = m;
+    else { body.time = time.value; body.at = date.value + 'T' + time.value; }
+    var plan = words();
     /* Gas, scheduled, is the one worth a second look. */
     if ((c.device === 'Pool_Heater' || c.device === 'Spa_Heater' || c.device === 'Spa'
          || (c.kind === 'scene' && c.opt && c.opt.getAttribute('data-heats')))
         && c.kind !== 'off'
-        && !confirm('This will ' + c.opt.textContent.replace('…', ' ' + (c.value || ''))
-                    + ' ' + (rep.value === 'once' ? 'on ' + date.value : rep.options[rep.selectedIndex].textContent)
-                    + ' at ' + time.value + ', whoever is home. Schedule it?')) return;
+        && !confirm(plan + ' This happens whoever is home. Schedule it?')) return;
     say('saving…');
     post('/api/schedule', body).then(function (res) {
       if (!res.ok) { say(res.j.error || 'refused', 'bad'); return; }
-      say('scheduled: ' + c.opt.textContent.replace('…', ' ' + (c.value || '')), 'ok');
+      say('Scheduled: ' + plan + ' It is listed under Due, where it can be cancelled.', 'ok');
       load();
     });
   });
 
-  /* Switch off later: a one-off OFF, `in_min` from now by the server's clock. */
-  var qmsg = document.getElementById('quick-msg');
-  function quick(v, mins, label) {
-    var p = v.split('|');
-    qmsg.textContent = 'saving…'; qmsg.className = 'fmsg';
-    post('/api/schedule', {action: p[0], device: p[1] || null,
-                           value: p[0] === 'all_off' ? null : Number(p[2]),
-                           repeat: 'once', in_min: mins}).then(function (res) {
-      if (!res.ok) { qmsg.textContent = res.j.error || 'refused'; qmsg.className = 'fmsg bad'; return; }
-      qmsg.textContent = 'scheduled: ' + label; qmsg.className = 'fmsg ok';
-      load();
-    });
-  }
-  /* Dimmed for a reader without `operate` by access.UI's selector, as the
-     form is; the server refuses regardless. */
+  /* The one-tap shortcuts: a one-off OFF, `in_min` from now by the server's
+     clock. Dimmed for a reader without `operate` by access.UI's selector, as
+     the rest of the form is; the server refuses regardless. */
   document.querySelectorAll('#quick-off button[data-what]').forEach(function (b) {
     b.addEventListener('click', function () {
-      quick(b.getAttribute('data-what'), Number(b.getAttribute('data-in')), b.textContent);
+      var p = b.getAttribute('data-what').split('|');
+      say('saving…');
+      post('/api/schedule', {action: p[0], device: p[1] || null,
+                             value: p[0] === 'all_off' ? null : Number(p[2]),
+                             repeat: 'once', in_min: Number(b.getAttribute('data-in'))})
+        .then(function (res) {
+          if (!res.ok) { say(res.j.error || 'refused', 'bad'); return; }
+          say('Scheduled: ' + b.textContent + '. It is listed under Due, where it can be cancelled.', 'ok');
+          load();
+        });
     });
   });
-  var qadd = document.getElementById('quick-add');
-  if (qadd) {
-    qadd.addEventListener('click', function () {
-      var w = document.getElementById('quick-what'), n = document.getElementById('quick-in');
-      quick(w.value, Number(n.value), w.options[w.selectedIndex].textContent + ' '
-            + n.options[n.selectedIndex].textContent);
-    });
-  }
 
   /* Sensible starting values: today, the next whole hour. */
   var now = new Date();

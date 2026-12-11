@@ -347,8 +347,8 @@ def _scenes_shot(browser, site, data, out):
     pg.wait_for_selector("#quick-off button[data-what]")
     pg.wait_for_timeout(350)
     # TWO PICTURES, because one card cannot hold both and still be read: the
-    # scenes from their heading to the "New scene" row, and the Switch off
-    # later card on its own. Each is clipped from its heading, so neither card
+    # scenes from their heading to the "New scene" row, and the Schedule
+    # something card on its own. Each is clipped from its heading, so neither card
     # opens on a sliver of the menu above it.
     clip = """(ids) => {
         const a = document.querySelector(ids[0]).getBoundingClientRect();
@@ -358,7 +358,7 @@ def _scenes_shot(browser, site, data, out):
     }"""
     shots = []
     for stem, ids in ((SCENES_STEM, ["#ctl-scenes > h2", "#scene-new"]),
-                      (QUICK_STEM, ["#quick-off-card", "#quick-off-card"])):
+                      (QUICK_STEM, ["#sched-card", "#sched-card"])):
         dest = os.path.join(out, f"{stem}.png")
         pg.screenshot(path=dest, full_page=True, clip=pg.evaluate(clip, ids))
         if stem == SCENES_STEM:

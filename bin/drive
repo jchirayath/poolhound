@@ -638,6 +638,25 @@ def drive_schedule(sync_playwright, port):
             check("the schedule's time starts filled in, so AM or PM is already chosen",
                   pg.evaluate("() => /^\\d\\d:00$/.test(document.getElementById('sched-time').value)"),
                   True)
+            # ONE FORM, ONE "WHEN". It opens on "in 2 hours", so no date or
+            # time is asked for; choosing a set time reveals them.
+            opened = pg.evaluate("""() => ({when: document.getElementById('sched-when').value,
+                atHidden: document.getElementById('sched-at-row').hidden,
+                says: document.getElementById('sched-says').textContent})""")
+            check("the form opens on 'in 2 hours' with no date or time to fill in",
+                  (opened["when"], opened["atHidden"]), ("in:120", True))
+            check("and reads back what it will do, in words",
+                  opened["says"].startswith("Everything off, in 2 hours (about "), True)
+            pg.select_option("#sched-when", "daily")
+            pg.select_option("#sched-what", "heat|Spa_Heater|1")
+            pg.fill("#sched-time", "07:00")
+            pg.select_option("#sched-after", "2")
+            check("a repeating heater reads as one sentence, its off included",
+                  pg.evaluate("() => document.getElementById('sched-says').textContent"),
+                  "Spa heater on, every day at 7:00 AM, then Spa heater off after 2 hours.")
+            check("the one-off date stays hidden for a repeating schedule",
+                  pg.evaluate("() => document.getElementById('sched-date-wrap').hidden"), True)
+            pg.select_option("#sched-when", "once")
             pg.fill("#sched-time", "")
             pg.click("#sched-time")
             for k in "0700":
@@ -649,7 +668,6 @@ def drive_schedule(sync_playwright, port):
             import datetime as _dt
             tomorrow = (_dt.date.today() + _dt.timedelta(days=1)).isoformat()
             pg.select_option("#sched-what", "set|Aux_1|1")
-            pg.select_option("#sched-rep", "once")
             pg.fill("#sched-date", tomorrow)
             pg.fill("#sched-time", "07:30")
             pg.click("#sched-add")
