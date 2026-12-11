@@ -4041,3 +4041,17 @@ def _register_lab_times():
 
 
 _register_lab_times()
+
+
+def _register_type_scale():
+    from . import gates as G
+    PROVES.append(
+        (G.t_every_font_size_is_on_the_type_scale,
+         lambda: _break_source_file("poolhound/style.py",
+                                    "button, input, select, textarea { font-family:inherit; }\n",
+                                    "button, input, select, textarea { font-family:inherit; }\n"
+                                    ".drift { font-size:14px; }\n"),
+         "a half-pixel-off size slipped back into the stylesheet"))
+
+
+_register_type_scale()

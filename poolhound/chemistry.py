@@ -1507,8 +1507,8 @@ EXTRA_CSS = """
 .lede b { color:var(--ink); font-weight:600; }
 .vol { display:inline-flex; align-items:baseline; gap:6px; background:var(--panel);
   border:1px solid var(--line); border-radius:8px; padding:5px 11px;
-  font-variant-numeric:tabular-nums; font-size:13px; margin:10px 0 4px; }
-.vol b { font-size:16px; }
+  font-variant-numeric:tabular-nums; font-size:13.5px; margin:10px 0 4px; }
+.vol b { font-size:15.5px; }
 .toc { display:flex; gap:7px; flex-wrap:wrap; margin:16px 0 30px; }
 .toc a { font-size:12.5px; padding:5px 11px; border-radius:99px; text-decoration:none;
   background:var(--panel); border:1px solid var(--line); color:var(--ink2); }
@@ -1519,16 +1519,16 @@ EXTRA_CSS = """
   scroll-margin-top:14px; }
 .fhead { display:flex; align-items:baseline; gap:14px; flex-wrap:wrap;
   padding-bottom:11px; border-bottom:1px solid var(--line); margin-bottom:13px; }
-.fhead h3 { font-size:17px; margin:0; letter-spacing:-.2px; }
+.fhead h3 { font-size:15.5px; margin:0; letter-spacing:-.2px; }
 .fnow { display:flex; align-items:baseline; gap:9px; margin-left:auto; flex-wrap:wrap; }
-.fv { font-size:20px; font-weight:640; font-variant-numeric:tabular-nums; }
+.fv { font-size:21px; font-weight:640; font-variant-numeric:tabular-nums; }
 .fwhat { font-size:13.5px; color:var(--ink2); margin:0 0 9px; max-width:72ch; }
 .fwhy { font-size:13.5px; color:var(--ink2); margin:0 0 15px; max-width:72ch; }
 .fwhy b, .fnote b { color:var(--ink); }
 .updown { display:grid; gap:14px; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); }
 .ud h4 { font-size:11.5px; text-transform:uppercase; letter-spacing:.07em;
   margin:0 0 9px; display:flex; align-items:center; gap:6px; }
-.ud .ar { font-size:9px; }
+.ud .ar { font-size:11.5px; }
 .ud.up h4 { color:var(--warn); }
 .ud.dn h4 { color:var(--good); }
 .ud ul { list-style:none; margin:0; padding:0; }
@@ -1536,12 +1536,12 @@ EXTRA_CSS = """
 .ud.up li { border-left-color:color-mix(in srgb, var(--warn) 45%, var(--line)); }
 .ud.dn li { border-left-color:color-mix(in srgb, var(--good) 45%, var(--line)); }
 .dh { display:flex; align-items:center; gap:9px; flex-wrap:wrap; margin-bottom:3px; }
-.dn { font-size:13px; font-weight:600; }
-.str { font-size:10.5px; color:var(--ink3); text-transform:uppercase;
+.dn { font-size:13.5px; font-weight:600; }
+.str { font-size:11.5px; color:var(--ink3); text-transform:uppercase;
   letter-spacing:.05em; display:inline-flex; align-items:center; gap:5px; }
 /* The phone's small-print floor, as style.py sets it for the rest of the
    page: 12px for uppercase labels. */
-@media (max-width:640px) { .ud h4, .str { font-size:12px; } }
+@media (max-width:640px) { .ud h4, .str { font-size:12.5px; } }
 .bars { display:inline-flex; gap:2px; }
 .bars i { width:4px; height:9px; border-radius:1px; background:var(--line);
   display:inline-block; }
@@ -1555,7 +1555,7 @@ table.mx th[scope=row] { width:30%; text-transform:none; letter-spacing:0; font-
   color:var(--ink2); font-weight:500; padding-right:14px; border-bottom:1px solid var(--line2); }
 table.mx thead th a { color:var(--ink3); text-decoration:none; }
 table.mx thead th a:hover { color:var(--ink); }
-table.mx td { text-align:center; font-weight:700; font-size:14px;
+table.mx td { text-align:center; font-weight:700; font-size:13.5px;
   border-bottom:1px solid var(--line2); padding:6px 0; }
 table.mx td.up { color:var(--warn); }
 table.mx td.dn { color:var(--good); }
@@ -1564,7 +1564,7 @@ table.mx td.m0 { color:var(--line); font-weight:400; }
    every glyph renders at the full token contrast bin/contrast measures. */
 table.mx td.m1, table.mx td.m2, table.mx td.m3 { letter-spacing:-0.5px; }
 .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); }
-.mxkey { font-size:12px; color:var(--ink3); margin-top:10px; display:flex; gap:16px;
+.mxkey { font-size:12.5px; color:var(--ink3); margin-top:10px; display:flex; gap:16px;
   flex-wrap:wrap; }
 
 .tension { border-left:3px solid var(--pump); }
@@ -1574,7 +1574,7 @@ table.mx td.m1, table.mx td.m2, table.mx td.m3 { letter-spacing:-0.5px; }
   margin:14px 0 4px; }
 .tside { background:var(--bg); border-radius:9px; padding:13px 15px; }
 .tside h4 { margin:0 0 7px; font-size:12.5px; }
-.tside p { margin:0; font-size:13px; }
+.tside p { margin:0; font-size:13.5px; }
 .resolve { border-top:1px solid var(--line); padding-top:13px; margin-top:14px !important; }
 """
 
@@ -1591,7 +1591,7 @@ weather, and some are what gets poured in. This is the causal map: for each fact
 is a volume, and a volume is meaningless without knowing the pool it goes into.</p>
 
 @@vol_badge@@
-<p class="lede" style="font-size:13px">@@est_note@@</p>
+<p class="lede" style="font-size:13.5px">@@est_note@@</p>
 <p class="lede" style="font-size:12.5px">Lab values here come from @@src_line@@.
 WaterGuru analyses a posted sample, Leslie's a carried-in one, and anything entered
 by hand is whatever you tested with. Where more than one reports a measure the more

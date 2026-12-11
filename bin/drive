@@ -35,7 +35,7 @@ import sys
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from poolhound import config, contrast, headers, render      # noqa: E402
+from poolhound import config, contrast, headers, render, style  # noqa: E402
 
 FAILS = []
 
@@ -452,6 +452,34 @@ HEADINGS_PROBE = r"""() => {
     }
   }
   return skips;
+}"""
+
+
+# ONE TYPE, ON THE SCALE: what the browser actually renders, every tab. The
+# static gate reads the stylesheet and cannot see what is NOT in it -- a
+# button left on the browser's own Arial, a bare h3 at the browser's 1.17em,
+# which is how both reached the page. SVG text scales with its viewBox and is
+# left out; a checkbox carries no text.
+TYPE_PROBE = r"""(scale) => {
+  const bad = new Set();
+  for (const tab of document.querySelectorAll('[role=tab]')) {
+    tab.click();
+    for (const e of document.querySelectorAll('body *')) {
+      if (e.closest('svg') || !e.getClientRects().length) continue;
+      if (e.tagName === 'INPUT' && /^(checkbox|radio|range|color|hidden)$/.test(e.type)) continue;
+      const text = [...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());
+      if (!text && !/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)) continue;
+      const cs = getComputedStyle(e);
+      const tag = e.tagName.toLowerCase() + (e.id ? '#' + e.id : '')
+        + (e.type ? '[' + e.type + ']' : '') + (e.name ? '[name=' + e.name + ']' : '');
+      if (!/apple-system|system-ui|ui-serif|Charter|Georgia|monospace|Menlo/.test(cs.fontFamily))
+        bad.add(tag + ' in ' + cs.fontFamily.split(',')[0]);
+      const px = parseFloat(cs.fontSize);
+      if (!scale.includes(px) && !(px === 16 && /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)))
+        bad.add(tag + ' at ' + cs.fontSize);
+    }
+  }
+  return [...bad].sort().slice(0, 12);
 }"""
 
 
@@ -1137,6 +1165,8 @@ def main():
                     check("and Ask AI, not set up, carries no alarm dot",
                           [t for t, _l in dots if t == "ask"], [])
                 check("no tab skips a heading level", pg.evaluate(HEADINGS_PROBE), [])
+                check("every text and control is in the page's type, at a size on its scale",
+                      pg.evaluate(TYPE_PROBE, list(style.TYPE_SCALE + style.TYPE_SCALE_PHONE)), [])
                 if page_name == "admin.html":
                     # A DIMMED CONTROL SAYS WHY. The stand-in has no agent, so
                     # every control is disabled: each must point at the banner

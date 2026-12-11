@@ -1380,3 +1380,45 @@ def t_agent_ok_is_never_read_as_a_boolean():
     check("every call to agent_ok() unpacks its pair",
           (calls, unpacked), (calls, calls))
     check("and there is more than one, so the count above means something", calls >= 2, True)
+
+
+def t_every_font_size_is_on_the_type_scale():
+    """Every HTML font-size is one of style.TYPE_SCALE.
+
+    MEASURED, 2026-12-10: the signed-in page rendered 21 distinct sizes, eight
+    of them half a pixel apart between 11 and 14.5 px, against a scale that
+    named six. Hard-coded sizes had drifted in one rule at a time and nothing
+    compared them with the scale. SVG rules (they carry fill:) are exempt --
+    their text scales with the viewBox -- and so is the phone rule that sets
+    form fields to 16px, which iOS needs to stop zooming into the field.
+    """
+    print("\n  gates — every font size is on the type scale")
+    import glob, os, re
+    from .. import config, style
+    pkg = os.path.join(config.root(), "poolhound")
+    paths = sorted(p for p in glob.glob(os.path.join(pkg, "*.py"))
+                   if os.path.basename(p) not in ("mail.py", "brand.py"))
+    paths.append(os.path.join(pkg, "page", "template.html"))
+    block = re.compile(r"([^{}]*)\{([^{}]*)\}")
+    size = re.compile(r"font-size:\s*([0-9.]+)px")
+    scale = {float(v) for v in style.TYPE_SCALE}
+    off, seen = [], 0
+    for path in paths:
+        src = open(path, encoding="utf-8").read()
+        for m in block.finditer(src):
+            sel, body = m.group(1), m.group(2)
+            if "fill:" in body:
+                continue
+            for v in size.findall(body):
+                seen += 1
+                if float(v) == 16 and "textarea" in sel:
+                    continue
+                if float(v) not in scale:
+                    off.append(f"{os.path.basename(path)}: {sel.strip()[-40:]} {v}px")
+        for v in re.findall(r'style="[^"]*font-size:\s*([0-9.]+)px', src):
+            seen += 1
+            if float(v) not in scale:
+                off.append(f"{os.path.basename(path)}: inline {v}px")
+    check("every font size an HTML rule sets is on the type scale", off, [])
+    check("and the scan reached the stylesheet, so the empty list means something",
+          seen >= 100, True)
