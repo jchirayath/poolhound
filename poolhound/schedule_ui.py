@@ -478,6 +478,21 @@ SCRIPT = r"""
     what.appendChild(g);
   };
   if (window.SCENES) window.offerScenes(window.SCENES);
+  /* A scene card's "Schedule…": this form, with that scene already chosen
+     and the cursor in the time -- the one form, not a second copy of it
+     inside every card, so a scene is scheduled exactly as anything else is.
+     Run is chosen; Stop is one step down in the same list. */
+  window.scheduleScene = function (id) {
+    var v = 'scene|' + id + '|';
+    if (!what.querySelector('option[value="' + v + '"]')) return false;
+    what.value = v;
+    shape();
+    say('');
+    if (typeof FOLD !== 'undefined' && FOLD.openFor) FOLD.openFor(form);
+    form.scrollIntoView({block: 'center'});
+    time.focus({preventScroll: true});
+    return true;
+  };
   what.addEventListener('change', shape);
   rep.addEventListener('change', shape);
   form.addEventListener('submit', function (e) {

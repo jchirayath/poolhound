@@ -681,7 +681,17 @@ def drive_schedule(sync_playwright, port):
                 buttons: [...c.querySelectorAll('.factions button')].map(b => b.textContent),
                 state: (c.querySelector('.scene-state') || {}).textContent || ''})""")
             check("the panel reports it on, so the one button is Stop, not Run",
-                  (card["buttons"], "On now" in card["state"]), (["Stop", "Edit", "Delete"], True))
+                  (card["buttons"], "On now" in card["state"]),
+                  (["Stop", "Schedule…", "Edit", "Delete"], True))
+            # SCHEDULE FROM THE CARD: the one schedule form, this scene chosen,
+            # the cursor in the time -- not a second form inside every card.
+            pg.click('#scene-list .scene-card button[aria-label^="Schedule the scene"]')
+            chosen = pg.evaluate("""() => { var w = document.getElementById('sched-what');
+                return [w.options[w.selectedIndex].textContent,
+                        (document.activeElement || {}).id,
+                        document.getElementById('sched-after-wrap').hidden]; }""")
+            check("Schedule… chooses this scene in the schedule form and waits for a time",
+                  chosen, ["Run the scene: Spa session", "sched-time", True])
             pg.click('#scene-list .scene-card button[aria-label^="Stop the scene"]')
             pg.wait_for_selector('#scene-list .scene-out li.bad', timeout=15000)
             out = pg.text_content('#scene-list .scene-out')

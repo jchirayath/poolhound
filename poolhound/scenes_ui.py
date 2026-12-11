@@ -185,13 +185,21 @@ SCRIPT = r"""
       stop.type = 'button';
       stop.setAttribute('aria-label', 'Stop the scene ' + sc.name + ': switch off ' + sc.stop.join(', '));
     }
+    /* To the schedule form below, this scene chosen: the one place a
+       schedule is made. Absent when that form is not on the page. */
+    var sched = null;
+    if (document.getElementById('sched-form')) {
+      sched = el('button', 'btn', 'Schedule…');
+      sched.type = 'button';
+      sched.setAttribute('aria-label', 'Schedule the scene ' + sc.name);
+    }
     var edit = el('button', 'btn', 'Edit');
     edit.type = 'button';
     edit.setAttribute('aria-label', 'Edit the scene ' + sc.name);
     var del = el('button', 'btn', 'Delete');
     del.type = 'button';
     del.setAttribute('aria-label', 'Delete the scene ' + sc.name);
-    [run, stop, edit, del].forEach(function (b) { if (!b) return; b.disabled = !may(); acts.appendChild(b); });
+    [run, stop, sched, edit, del].forEach(function (b) { if (!b) return; b.disabled = !may(); acts.appendChild(b); });
     c.appendChild(acts);
     /* Kept across redraws: the list is re-read to follow the panel, and the
        outcome of the last press must not vanish with the old card. */
@@ -203,6 +211,13 @@ SCRIPT = r"""
     c.appendChild(out);
     if (run) run.addEventListener('click', function () { runScene(sc, run, out); });
     if (stop) stop.addEventListener('click', function () { stopScene(sc, stop, out); });
+    if (sched) sched.addEventListener('click', function () {
+      /* The form's list is filled from the scenes this section last read,
+         so a scene saved a moment ago is offered before it is chosen. */
+      if (window.offerScenes) window.offerScenes(window.SCENES || []);
+      if (!window.scheduleScene || !window.scheduleScene(sc.id))
+        say('The schedule form could not find ' + sc.name + ' — reload the page.', 'bad');
+    });
     edit.addEventListener('click', function () { openEditor(sc, sc.id); });
     del.addEventListener('click', function () {
       if (!confirm('Delete the scene ' + sc.name + '? A schedule that runs it will then do nothing.')) return;
