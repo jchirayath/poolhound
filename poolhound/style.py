@@ -1467,6 +1467,15 @@ input[type=password]:focus { outline:2px solid var(--pump); outline-offset:-1px;
 .scene-steps { margin:0 0 6px; font-size:13.5px; line-height:1.7; color:var(--ink3); }
 .scene-step { color:var(--ink); white-space:nowrap; }
 .scene-then, .scene-sched { margin:0 0 4px; }
+/* A scene's times, on its card: one line each, its cancel beside it. */
+.scene-times { list-style:none; margin:6px 0 8px; padding:0; display:flex;
+  flex-direction:column; gap:6px; }
+.scene-time { display:flex; align-items:center; justify-content:space-between; gap:10px;
+  font-size:13.5px; color:var(--ink2); background:var(--panel); border:1px solid var(--line);
+  border-radius:8px; padding:4px 4px 4px 11px; font-variant-numeric:tabular-nums; }
+.scene-time-x { padding:4px 10px; min-width:44px; }
+.scene-add-time { margin:2px 0 10px; }
+.scene-when { margin:0 0 12px; padding:12px; border:1px dashed var(--line); border-radius:9px; }
 .scene-card .factions { padding-top:8px; }
 .scene-out { font-size:12.5px; }
 .scene-progress { margin:8px 0 0; color:var(--warn); font-weight:600; }

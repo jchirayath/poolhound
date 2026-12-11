@@ -706,37 +706,46 @@ def drive_schedule(sync_playwright, port):
             check("the scene's Stop says what it switches off, heater first",
                   label, "Stop the scene Spa session: switch off Spa heater, Spa, Filter pump")
             card = pg.eval_on_selector('#scene-list .scene-card', """c => ({
-                buttons: [...c.querySelectorAll('.factions button')].map(b => b.textContent),
+                buttons: [...c.querySelectorAll(':scope > .factions button')].map(b => b.textContent),
                 state: (c.querySelector('.scene-state') || {}).textContent || ''})""")
             check("the panel reports it on, so the one button is Stop, not Run",
                   (card["buttons"], "On now" in card["state"]),
-                  (["Stop", "Schedule…", "Edit", "Delete"], True))
-            # SCHEDULE FROM THE CARD: the one schedule form, this scene chosen,
-            # the cursor in the time -- not a second form inside every card.
-            pg.click('#scene-list .scene-card button[aria-label^="Schedule the scene"]')
-            chosen = pg.evaluate("""() => { var w = document.getElementById('sched-what');
-                return [w.options[w.selectedIndex].textContent,
-                        (document.activeElement || {}).id,
-                        document.getElementById('sched-after-wrap').hidden]; }""")
-            check("Schedule… chooses this scene in the schedule form and waits for a time",
-                  chosen, ["Run the scene: Spa session", "sched-time", True])
-            # THE CARD SAYS WHETHER IT IS ALREADY SCHEDULED, from the schedule
-            # list's own read -- so a second schedule is not made by mistake.
-            sched_line = "() => (document.querySelector('#scene-list .scene-sched') || {}).textContent"
+                  (["Stop", "Edit", "Delete"], True))
+            # A SCENE IS SCHEDULED ON ITS OWN CARD: its times listed there, and
+            # "+ Add a time" opens a form in the card -- a start, an optional
+            # stop, a repeat. A start with a stop is one line and one cancel.
+            times = "() => [...document.querySelectorAll('#scene-list .scene-timebox')].map(b => b.textContent)"
             check("before any schedule, the card says it is not scheduled",
-                  pg.evaluate(sched_line), "Not scheduled.")
-            pg.select_option("#sched-rep", "once")
-            pg.fill("#sched-date", tomorrow)
-            pg.fill("#sched-time", "19:00")
-            pg.click("#sched-add")
+                  pg.evaluate(times), ["Not scheduled."])
+            pg.click('#scene-list .scene-card button[aria-label^="Add a time for the scene"]')
+            opened = pg.evaluate("""() => [!document.querySelector('#scene-list .scene-when').hidden,
+                (document.activeElement.getAttribute('aria-label') || '')]""")
+            check("+ Add a time opens the card's own form, the cursor in the start",
+                  opened, [True, "Start Spa session at"])
+            pg.fill('#scene-list input[aria-label="Start Spa session at"]', "19:00")
+            pg.fill('#scene-list input[aria-label^="Stop Spa session at"]', "21:00")
+            pg.select_option('#scene-list select[aria-label="How often Spa session runs"]', "daily")
+            pg.click('#scene-list button[aria-label="Save this time for Spa session"]')
+            pg.wait_for_selector('#scene-list .scene-time', timeout=10000)
+            check("saved, the card shows the window as one line",
+                  pg.eval_on_selector_all('#scene-list .scene-time > span',
+                                          "els => els.map(e => e.textContent)"),
+                  ["Every day, 7:00 PM – 9:00 PM"])
+            check("the gas question was asked before a heater was scheduled",
+                  "gas heater" in dialogs[-1], True)
+            with open(os.path.join(box, "data", "schedules.json")) as f:
+                pair = json.load(f)["schedules"]
+            check("on disk it is the start and the stop, tied by one window",
+                  (sorted(r["action"] for r in pair), len({r.get("window") for r in pair})),
+                  (["scene", "scene_stop"], 1))
             pg.wait_for_function(
-                "() => /^Scheduled: runs once, /.test((document.querySelector("
-                "'#scene-list .scene-sched') || {}).textContent)", timeout=10000)
-            check("scheduled, the card names when it runs",
-                  "19:00" in pg.evaluate(sched_line), True)
-            pg.click("#sched-list [data-sched-cancel]")
+                "() => document.querySelectorAll('#sched-list [data-sched-cancel]').length === 1",
+                timeout=10000)
+            check("and the schedule list below shows it as one line too",
+                  "stopped at 21:00" in pg.text_content("#sched-list"), True)
+            pg.click('#scene-list .scene-time-x')
             pg.wait_for_function(
-                "() => (document.querySelector('#scene-list .scene-sched') || {})"
+                "() => (document.querySelector('#scene-list .scene-timebox') || {})"
                 ".textContent === 'Not scheduled.'", timeout=10000)
             pg.click('#scene-list .scene-card button[aria-label^="Stop the scene"]')
             pg.wait_for_selector('#scene-list .scene-out li.bad', timeout=15000)

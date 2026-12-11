@@ -541,9 +541,72 @@ def t_a_scenes_stop_can_be_scheduled_and_is_an_off():
         _unbox(d, prev)
 
 
+def t_a_scenes_time_window_is_made_and_cancelled_as_one():
+    """"Every day 7 to 9", saved once from the scene's card.
+
+    The start and the stop stay two schedules -- each keeps its own rules --
+    tied by a shared `window` id, never by matching times. Cancelling either
+    half removes both: a start left alone lights a spa nobody stops, a stop
+    left alone stops one nobody started. The tie survives the trip to the
+    other machine, or the Pi would hand back two loose halves.
+    """
+    print("\n  scenes — a time window: one save, one cancel, both halves")
+    from .. import config, scenes as SC, schedule as S
+    from .schedule import _get, _u
+    d, prev = _box()
+    try:
+        cfg = config.load()
+        spa, _ = SC.save(SC.templates()[0], "someone@example.com", cfg)
+        now = _u(2026, 10, 10, 1)
+        row, err = S.create({"action": "scene", "device": spa["id"], "repeat": "daily",
+                             "time": "19:00", "until": "21:00"}, "a@example.com", cfg,
+                            data=d, now=now)
+        rows = _get(d, now)["schedules"]
+        check("one save makes the start and the stop",
+              (err, sorted((r["action"], r["time"]) for r in rows)),
+              (None, [("scene", "19:00"), ("scene_stop", "21:00")]))
+        check("tied by one window id, not by their times",
+              len({r.get("window") for r in rows}) == 1 and bool(rows[0].get("window")), True)
+        check("a repeating window that ends before it starts is refused",
+              "same day" in (S.create({"action": "scene", "device": spa["id"], "repeat": "daily",
+                                       "time": "22:00", "until": "01:00"}, "x", cfg,
+                                      data=d, now=now)[1] or ""), True)
+        once, _ = S.create({"action": "scene", "device": spa["id"], "repeat": "once",
+                            "at": "2026-10-12T22:00", "until": "01:00"}, "x", cfg,
+                           data=d, now=now)
+        stop = [r for r in _get(d, now)["schedules"]
+                if r.get("window") == once["window"] and r["action"] == "scene_stop"][0]
+        check("a one-off window may run past midnight: it stops the next morning",
+              S._parse(stop["at"]) - S._parse(once["at"]), __import__("datetime").timedelta(hours=3))
+        check("the window survives the trip to the other machine",
+              (S.clean_synced(rows[1], cfg) or {}).get("window"), rows[1]["window"])
+        S.cancel({"id": row["id"]}, "a@example.com", cfg, data=d, now=now)
+        left = [r for r in _get(d, now)["schedules"] if r.get("window") == row["window"]]
+        check("cancelling the start cancels its stop with it", left, [])
+        off_only, _ = SC.save({"name": "Lights off", "steps": [
+            {"action": "set", "device": "Aux_1", "value": 0}]}, "x", cfg)
+        check("a scene that switches nothing on cannot be given a stop time",
+              "nothing to stop" in (S.create({"action": "scene", "device": off_only["id"],
+                                              "repeat": "daily", "time": "19:00",
+                                              "until": "21:00"}, "x", cfg, data=d,
+                                             now=now)[1] or ""), True)
+    finally:
+        _unbox(d, prev)
+
+
 def _register():
     from .structure import PROVES
     PROVES.extend([
+        (t_a_scenes_time_window_is_made_and_cancelled_as_one,
+         _live("poolhound/schedule.py",
+               "                for p in partners:\n                    _remove(st, p, now, \"schedule\")\n",
+               "                for p in []:\n                    _remove(st, p, now, \"schedule\")\n"),
+         "cancelling a window's start leaving its stop behind"),
+        (t_a_scenes_time_window_is_made_and_cancelled_as_one,
+         _live("poolhound/schedule.py",
+               '        out["window"] = win ',
+               '        out["windowx"] = win '),
+         "a window's tie dropped on the way to the other machine"),
         (t_a_scenes_stop_can_be_scheduled_and_is_an_off,
          _live("poolhound/schedule.py",
                'elif cmd["action"] in ("all_off", "scene_stop"):',

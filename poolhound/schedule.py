@@ -590,17 +590,70 @@ def create(body, who, cfg=None, data=None, now=None):
         if err:
             return None, err
         row["off_after_h"] = h
+    rows = [row]
+    if body.get("until") not in (None, ""):
+        stop, err = _window_stop(row, body.get("until"), cfg)
+        if err:
+            return None, err
+        rows.append(stop)
     with _locked(data):
         st = _load_w(data, now)
-        if len(st["schedules"]) >= SCHEDULES_MAX:
+        if len(st["schedules"]) + len(rows) > SCHEDULES_MAX:
             return None, f"{SCHEDULES_MAX} schedules is the limit; cancel one first"
-        st["schedules"].append(row)
+        st["schedules"] += rows
         _history(st, now, "created", _what(cmd), "scheduled",
                  describe_when(row) + (f", off after {row['off_after_h']:g} h"
-                                       if row["off_after_h"] else ""),
+                                       if row["off_after_h"] else "")
+                 + (f", stopped at {_until_words(rows[1])}" if len(rows) > 1 else ""),
                  by=who, device=cmd["device"], ref=row["id"])
         _save(data, st)
     return row, None
+
+
+# A TIME WINDOW: a scene's start and its stop, made in one save and shown and
+# cancelled as one. They stay two schedules -- the run and the scene_stop --
+# so each keeps its own rules unchanged: a late start is missed, a late stop
+# still runs, a failed stop is retried. What ties them is `window`, an id the
+# pair shares; never a guess from matching times, which two windows on one
+# day would defeat. cancel() removes the whole window.
+def _window_stop(row, until, cfg):
+    """The scene_stop half of a window that starts at `row`. (row, None) or
+    (None, reason)."""
+    if row["action"] != "scene":
+        return None, "only a scene's start can be given a stop time"
+    from . import scenes as SC
+    sc = SC.get(cfg if cfg is not None else config.load(), str(row["device"] or ""))
+    if sc is None or not SC.stop_steps(sc["steps"]):
+        return None, "this scene switches nothing on, so there is nothing to stop"
+    hm = _hhmm(until)
+    if not hm:
+        return None, "the stop time must be HH:MM"
+    win = row.setdefault("window", uuid.uuid4().hex[:12])
+    stop = {**row, "id": uuid.uuid4().hex[:12], "action": "scene_stop", "value": None,
+            "off_after_h": None, "last_key": None, "window": win}
+    if row["repeat"] == "once":
+        start = _parse(row["at"]).astimezone(tz())
+        end = start.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+        if end <= start:
+            end += dt.timedelta(days=1)       # a one-off may run past midnight
+        stop["at"] = _iso(end.astimezone(dt.timezone.utc))
+    else:
+        sh = _hhmm(row["time"])
+        if (hm[0], hm[1]) <= tuple(sh):
+            # A repeating window past midnight would stop on the NEXT day's
+            # set -- weekdays 22:00 to 01:00 stops Tuesday to Saturday --
+            # which is a second schedule, and better made as one.
+            return None, ("a repeating window must end later the same day; "
+                          "schedule a stop after midnight on its own")
+        stop["time"] = f"{hm[0]:02d}:{hm[1]:02d}"
+    return stop, None
+
+
+def _until_words(stop):
+    if stop.get("repeat") == "once":
+        at = _parse(stop.get("at"))
+        return at.astimezone(tz()).strftime("%a %-d %b, %H:%M") if at else "?"
+    return stop.get("time") or "?"
 
 
 def clean_synced(row, cfg=None):
@@ -645,6 +698,9 @@ def clean_synced(row, cfg=None):
         return None
     out = {"id": rid, **cmd, "repeat": rep, "off_after_h": off,
            "by": str(row.get("by") or "")[:120]}
+    win = row.get("window")
+    if cmd["action"] in SCENE_ACTIONS and isinstance(win, str) and re.fullmatch(r"[0-9a-f]{6,40}", win):
+        out["window"] = win          # the start and stop of one time window
     for k in ("created", "updated_at"):
         t = _parse(row.get(k))
         if t:
@@ -752,10 +808,16 @@ def cancel(body, who, cfg=None, data=None, now=None):
                                   "[schedule.max_on] in config.toml, and it is "
                                   "not cancelled from the page")
                 _remove(st, row, now, "schedule" if key == "schedules" else "autooff")
+                # A window goes whole: its other half would otherwise start a
+                # scene nobody stops, or stop one nobody started.
+                partners = [s for s in st["schedules"] if key == "schedules"
+                            and row.get("window") and s.get("window") == row["window"]]
+                for p in partners:
+                    _remove(st, p, now, "schedule")
                 what = _what(row.get("cmd") or row)
                 _history(st, now, "cancelled", what, "cancelled",
-                         describe_when(row) if key == "schedules"
-                         else "the automatic off", by=who,
+                         (describe_when(row) + (", and its stop" if partners else ""))
+                         if key == "schedules" else "the automatic off", by=who,
                          device=row.get("device", ""), ref=rid)
                 _save(data, st)
                 return {"id": rid, "kind": key[:-1]}, None

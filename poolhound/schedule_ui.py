@@ -326,14 +326,29 @@ SCRIPT = r"""
     /* The scene cards say which of their scenes are scheduled, from this same
        read -- one fetch, so the card and this list cannot disagree. */
     window.SCHEDULES = j.schedules;
+    window.SCHEDULES_TZ = j.tz;
     if (window.onSchedules) window.onSchedules(j.schedules);
     shape();
     var tb = document.getElementById('sched-list');
-    if (!j.schedules.length) empty(tb, 'Nothing is scheduled.');
+    /* A scene's time window is one line here as it is on its card: the stop
+       half is folded into its start's line, and the one Cancel ends both. */
+    var started = {}, stopOf = {};
+    j.schedules.forEach(function (s) {
+      if (!s.window) return;
+      if (s.action === 'scene') started[s.window] = true;
+      else if (s.action === 'scene_stop') stopOf[s.window] = s;
+    });
+    var shown = j.schedules.filter(function (s) {
+      return !(s.window && s.action === 'scene_stop' && started[s.window]);
+    });
+    if (!shown.length) empty(tb, 'Nothing is scheduled.');
     else {
       tb.textContent = '';
-      j.schedules.forEach(function (s) {
+      shown.forEach(function (s) {
         var tr = document.createElement('tr');
+        var stop = s.window && s.action === 'scene' ? stopOf[s.window] : null;
+        if (stop) s = Object.assign({}, s, {when: s.when + ', stopped at '
+          + (stop.repeat === 'once' ? stop.when.split(', ').pop() : stop.time)});
         cell(tr, countdown(s.next)).setAttribute('data-next', s.next || '');
         cell(tr, s.what + (s.then ? ', then ' + s.then + ' after ' + s.off_after_h + ' h' : ''));
         cell(tr, s.when);
@@ -482,21 +497,6 @@ SCRIPT = r"""
     what.appendChild(g);
   };
   if (window.SCENES) window.offerScenes(window.SCENES);
-  /* A scene card's "Schedule…": this form, with that scene already chosen
-     and the cursor in the time -- the one form, not a second copy of it
-     inside every card, so a scene is scheduled exactly as anything else is.
-     Run is chosen; Stop is one step down in the same list. */
-  window.scheduleScene = function (id) {
-    var v = 'scene|' + id + '|';
-    if (!what.querySelector('option[value="' + v + '"]')) return false;
-    what.value = v;
-    shape();
-    say('');
-    if (typeof FOLD !== 'undefined' && FOLD.openFor) FOLD.openFor(form);
-    form.scrollIntoView({block: 'center'});
-    time.focus({preventScroll: true});
-    return true;
-  };
   what.addEventListener('change', shape);
   rep.addEventListener('change', shape);
   form.addEventListener('submit', function (e) {

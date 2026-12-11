@@ -151,27 +151,152 @@ SCRIPT = r"""
   }
   function heats(sc) { return sc.steps.some(function (s) { return s.action === 'heat' && Number(s.value); }); }
 
-  /* A SCENE'S SCHEDULES ON ITS OWN CARD, so nobody makes a second one for a
-     scene that is already scheduled. Read from window.SCHEDULES, which the
-     schedule section sets each time it reads /api/schedules; until it has,
-     the line is left empty rather than claiming "not scheduled". */
-  function schedLine(p, id) {
-    var all = window.SCHEDULES;
-    p.textContent = '';
-    if (!all) return;
-    var mine = all.filter(function (s) {
-      return (s.action === 'scene' || s.action === 'scene_stop') && s.device === id;
+  /* A SCENE IS SCHEDULED ON ITS OWN CARD. Its times are listed there, each a
+     line with its own cancel, and "+ Add a time" opens a small form in the
+     card: a start, an optional stop, a repeat. A start with a stop is a TIME
+     WINDOW -- one save, one line, one cancel -- kept by the server as the run
+     and the scene_stop it already had, tied by a shared `window` id, so each
+     half keeps its own rules (a late start is missed, a late stop still runs).
+     The times come from window.SCHEDULES, which the schedule section sets on
+     every read of /api/schedules; until it has, nothing is claimed. */
+  var whenForms = {};
+  var REPEAT_WORDS = {daily: 'Every day', weekdays: 'Weekdays', weekends: 'Weekends'};
+  function zone() { return window.SCHEDULES_TZ || undefined; }
+  function clockOf(s) {
+    /* The pool's own zone, which is the zone the server keeps time in. */
+    if (s.repeat === 'once') return new Date(s.at).toLocaleTimeString([],
+      {hour: 'numeric', minute: '2-digit', timeZone: zone()});
+    var p = String(s.time || '0:0').split(':');
+    return new Date(2000, 0, 1, +p[0], +p[1]).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  }
+  function dayOf(s) {
+    return s.repeat === 'once'
+      ? new Date(s.at).toLocaleDateString([], {weekday: 'short', day: 'numeric', month: 'short', timeZone: zone()})
+      : (REPEAT_WORDS[s.repeat] || s.repeat);
+  }
+  function timesOf(id) {
+    var groups = [], byWin = {};
+    (window.SCHEDULES || []).forEach(function (s) {
+      if ((s.action !== 'scene' && s.action !== 'scene_stop') || s.device !== id) return;
+      if (s.window && byWin[s.window]) { byWin[s.window].push(s); return; }
+      var g = [s]; groups.push(g);
+      if (s.window) byWin[s.window] = g;
     });
-    if (!mine.length) { p.textContent = 'Not scheduled.'; return; }
-    p.textContent = 'Scheduled: ' + mine.map(function (s) {
-      return (s.action === 'scene_stop' ? 'stops ' : 'runs ')
-        + (s.repeat === 'once' ? 'once, ' : '') + s.when;
-    }).join(' · ') + '.';
+    return groups.map(function (g) {
+      var start = g.filter(function (s) { return s.action === 'scene'; })[0];
+      var stop = g.filter(function (s) { return s.action === 'scene_stop'; })[0];
+      var first = start || stop;
+      return {id: first.id, words: dayOf(first) + ', ' + (start && stop
+        ? clockOf(start) + ' – ' + clockOf(stop)
+        : start ? 'starts ' + clockOf(start) : 'stops ' + clockOf(stop))};
+    });
+  }
+  function drawTimes(box, sc) {
+    box.textContent = '';
+    if (!window.SCHEDULES) return;
+    var times = timesOf(sc.id);
+    if (!times.length) { box.appendChild(el('p', 'sub scene-sched', 'Not scheduled.')); return; }
+    var ul = el('ul', 'scene-times');
+    times.forEach(function (t) {
+      var li = el('li', 'scene-time');
+      li.appendChild(el('span', null, t.words));
+      var x = el('button', 'btn scene-time-x', '✕');
+      x.type = 'button';
+      x.setAttribute('data-scene-cancel', t.id);
+      x.setAttribute('aria-label', 'Cancel the schedule: ' + sc.name + ', ' + t.words);
+      x.disabled = !may();
+      x.addEventListener('click', function () {
+        if (!confirm('Cancel ' + sc.name + ', ' + t.words + '?')) return;
+        x.disabled = true;
+        post('/api/schedule/delete', {id: t.id}).then(function (res) {
+          if (!res.ok) { say(res.j.error || 'refused', 'bad'); x.disabled = !may(); return; }
+          say('Cancelled ' + sc.name + ', ' + t.words + '.', 'ok');
+          if (window.reloadSchedules) window.reloadSchedules();
+        });
+      });
+      li.appendChild(x);
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
   }
   window.onSchedules = function () {
-    var ps = document.querySelectorAll('#scene-list [data-scene-sched]');
-    for (var i = 0; i < ps.length; i++) schedLine(ps[i], ps[i].getAttribute('data-scene-sched'));
+    var bs = document.querySelectorAll('#scene-list [data-scene-times]');
+    for (var i = 0; i < bs.length; i++) {
+      var sc = (window.SCENES || []).filter(function (s) { return s.id === bs[i].getAttribute('data-scene-times'); })[0];
+      if (sc) drawTimes(bs[i], sc);
+    }
   };
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function isoDay(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  /* The card's own form, kept across redraws: the list is re-read every 30
+     seconds to follow the panel, and a half-filled form must survive it. */
+  function whenForm(sc) {
+    var f = whenForms[sc.id];
+    if (f) return f;
+    f = whenForms[sc.id] = el('form', 'scene-when form');
+    f.hidden = true;
+    var row = el('div', 'frow');
+    function field(name, input, cls) {
+      var l = el('label', 'f f-sm' + (cls ? ' ' + cls : ''));
+      var s = el('span', null, name);
+      l.appendChild(s); l.appendChild(input); row.appendChild(l);
+      return l;
+    }
+    var start = el('input'); start.type = 'time'; start.required = true;
+    start.setAttribute('aria-label', 'Start ' + sc.name + ' at');
+    var stop = el('input'); stop.type = 'time';
+    stop.setAttribute('aria-label', 'Stop ' + sc.name + ' at (optional)');
+    var rep = el('select');
+    rep.setAttribute('aria-label', 'How often ' + sc.name + ' runs');
+    [['daily', 'Every day'], ['weekdays', 'Weekdays'], ['weekends', 'Weekends'], ['once', 'Once']]
+      .forEach(function (o) { var op = el('option', null, o[1]); op.value = o[0]; rep.appendChild(op); });
+    var date = el('input'); date.type = 'date';
+    date.setAttribute('aria-label', 'The date ' + sc.name + ' runs');
+    field('Start', start);
+    var stopLab = field('Stop', stop);
+    stopLab.firstChild.appendChild(el('i', null, ' optional'));
+    if (!(sc.stop || []).length) stopLab.hidden = true;     // nothing to stop
+    field('Repeat', rep);
+    var dateLab = field('Date', date);
+    f.appendChild(row);
+    var acts = el('div', 'factions');
+    var save = el('button', 'btn primary', 'Save'); save.type = 'submit';
+    save.setAttribute('aria-label', 'Save this time for ' + sc.name);
+    var cancel = el('button', 'btn', 'Cancel'); cancel.type = 'button';
+    cancel.setAttribute('aria-label', 'Close the form without saving');
+    var fmsg = el('span', 'fmsg'); fmsg.setAttribute('role', 'status');
+    acts.appendChild(save); acts.appendChild(cancel); acts.appendChild(fmsg);
+    f.appendChild(acts);
+    function shape() { dateLab.hidden = rep.value !== 'once'; }
+    rep.addEventListener('change', shape);
+    f.reset_ = function () {
+      /* Next whole hour, two hours long if that ends the same day. */
+      var n = new Date(); n.setMinutes(0, 0, 0); n.setHours(n.getHours() + 1);
+      start.value = pad2(n.getHours()) + ':00';
+      stop.value = (n.getHours() + 2 < 24 && (sc.stop || []).length) ? pad2(n.getHours() + 2) + ':00' : '';
+      date.value = isoDay(n);
+      rep.value = 'daily'; fmsg.textContent = ''; shape();
+    };
+    cancel.addEventListener('click', function () { f.hidden = true; });
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (rep.value === 'once' && !date.value) { fmsg.textContent = 'Choose a date.'; date.focus(); return; }
+      var words = (rep.value === 'once' ? 'on ' + date.value : rep.options[rep.selectedIndex].textContent.toLowerCase())
+        + ' at ' + start.value + (stop.value ? ', stopped at ' + stop.value : '');
+      if (heats(sc) && !confirm('This lights a gas heater ' + words + ', whoever is home. Schedule it?')) return;
+      save.disabled = true; fmsg.className = 'fmsg'; fmsg.textContent = 'saving…';
+      post('/api/schedule', {action: 'scene', device: sc.id, repeat: rep.value,
+                             time: start.value, at: date.value + 'T' + start.value,
+                             until: stop.value || null}).then(function (res) {
+        save.disabled = !may();
+        if (!res.ok) { fmsg.className = 'fmsg bad'; fmsg.textContent = res.j.error || 'refused'; return; }
+        f.hidden = true;
+        say('Scheduled ' + sc.name + ' ' + words + '.', 'ok');
+        if (window.reloadSchedules) window.reloadSchedules();
+      });
+    });
+    return f;
+  }
 
   /* ---- the cards ---- */
   function card(sc) {
@@ -194,11 +319,23 @@ SCRIPT = r"""
       c.appendChild(el('p', 'sub scene-then',
         'No automatic off: everything stays on until it is stopped — with Stop, '
         + 'a schedule, or the panel’s own program.'));
-    /* Its schedules, from the schedule section's own read (onSchedules). */
-    var when = el('p', 'sub scene-sched');
-    when.setAttribute('data-scene-sched', sc.id);
-    schedLine(when, sc.id);
-    c.appendChild(when);
+    /* Its times, from the schedule section's own read (onSchedules), and the
+       form that adds one -- both here, not further down the page. */
+    var times = el('div', 'scene-timebox');
+    times.setAttribute('data-scene-times', sc.id);
+    drawTimes(times, sc);
+    c.appendChild(times);
+    var add = el('button', 'btn scene-add-time', '+ Add a time');
+    add.type = 'button';
+    add.setAttribute('aria-label', 'Add a time for the scene ' + sc.name);
+    add.disabled = !may();
+    var form = whenForm(sc);
+    add.addEventListener('click', function () {
+      if (form.hidden) { form.reset_(); form.hidden = false; form.querySelector('input').focus(); }
+      else form.hidden = true;
+    });
+    c.appendChild(add);
+    c.appendChild(form);
     /* ONE BUTTON THAT FOLLOWS THE PANEL: Stop while the panel reports
        everything the scene switches on as on, Run otherwise. `running` is
        null when the panel has said nothing usable, and then both are offered
@@ -219,21 +356,13 @@ SCRIPT = r"""
       stop.type = 'button';
       stop.setAttribute('aria-label', 'Stop the scene ' + sc.name + ': switch off ' + sc.stop.join(', '));
     }
-    /* To the schedule form below, this scene chosen: the one place a
-       schedule is made. Absent when that form is not on the page. */
-    var sched = null;
-    if (document.getElementById('sched-form')) {
-      sched = el('button', 'btn', 'Schedule…');
-      sched.type = 'button';
-      sched.setAttribute('aria-label', 'Schedule the scene ' + sc.name);
-    }
     var edit = el('button', 'btn', 'Edit');
     edit.type = 'button';
     edit.setAttribute('aria-label', 'Edit the scene ' + sc.name);
     var del = el('button', 'btn', 'Delete');
     del.type = 'button';
     del.setAttribute('aria-label', 'Delete the scene ' + sc.name);
-    [run, stop, sched, edit, del].forEach(function (b) { if (!b) return; b.disabled = !may(); acts.appendChild(b); });
+    [run, stop, edit, del].forEach(function (b) { if (!b) return; b.disabled = !may(); acts.appendChild(b); });
     c.appendChild(acts);
     /* Kept across redraws: the list is re-read to follow the panel, and the
        outcome of the last press must not vanish with the old card. */
@@ -245,13 +374,6 @@ SCRIPT = r"""
     c.appendChild(out);
     if (run) run.addEventListener('click', function () { runScene(sc, run, out); });
     if (stop) stop.addEventListener('click', function () { stopScene(sc, stop, out); });
-    if (sched) sched.addEventListener('click', function () {
-      /* The form's list is filled from the scenes this section last read,
-         so a scene saved a moment ago is offered before it is chosen. */
-      if (window.offerScenes) window.offerScenes(window.SCENES || []);
-      if (!window.scheduleScene || !window.scheduleScene(sc.id))
-        say('The schedule form could not find ' + sc.name + ' — reload the page.', 'bad');
-    });
     edit.addEventListener('click', function () { openEditor(sc, sc.id); });
     del.addEventListener('click', function () {
       if (!confirm('Delete the scene ' + sc.name + '? A schedule that runs it will then do nothing.')) return;
