@@ -183,10 +183,54 @@ def t_a_press_the_panel_ignored_is_not_reported_as_done():
             row, _ = SC.save(SC.templates()[3], "door:pool.html", {})
             out = r.run_scene(row["id"], "door:pool.html")
             # The pump was already on, so its step is honestly done; the sheer
-            # descent is the first the sleeping panel ignores.
+            # descent is the first the sleeping panel ignores -- pressed once
+            # more, being an Aux switch, and ignored again.
             check("the panel did not change, so the scene says so and stops there",
                   (out["ok"], "did not change" in out.get("error", ""), [c[1] for c in calls]),
-                  (False, True, ["Filter_Pump", "Aux_2"]))
+                  (False, True, ["Filter_Pump", "Aux_2", "Aux_2"]))
+    finally:
+        pi.gone()
+
+
+def t_a_scene_presses_a_light_the_panel_dropped_once_more():
+    print("\n  sync — an Aux switch the panel ignored gets one more press; a heater does not")
+    from .. import commands as C, pirunner, scenes as SC
+    pi = _Machine("pi")
+    try:
+        with pi:
+            # PartyOn, 2026-12-10: pump, pool light, sheer, then the spa light,
+            # whose first press the PD-6 dropped.
+            state = {"pump": 0, "pool_light": 0, "sheer": 0, C.state_column("Aux_3"): 0,
+                     "spa": 0, "spa_heat": 0}
+            calls, dropped = [], {"Aux_3", "Spa_Heater"}
+
+            def ex(cmd, guard):
+                calls.append(cmd["device"])
+                if cmd["device"] in dropped:
+                    dropped.discard(cmd["device"])         # ignore the FIRST press only
+                else:
+                    state[C.state_column(cmd["device"])] = 1 if cmd.get("value") else 0
+                return {"ok": True, "detail": "ok"}
+            r = pirunner.Runner(ex, guard=None, read_sample=lambda: dict(state),
+                                log=lambda *a: None, sleep=lambda s: None)
+            steps = [{"action": "set", "device": d, "value": 1}
+                     for d in ("Filter_Pump", "Aux_1", "Aux_2", "Aux_3")]
+            row, _ = SC.save({"name": "PartyOn", "steps": steps}, "door:pool.html", {})
+            out = r.run_scene(row["id"], "door:pool.html")
+            check("the dropped spa light is pressed again and the scene completes",
+                  (out["ok"], calls), (True, ["Filter_Pump", "Aux_1", "Aux_2", "Aux_3", "Aux_3"]))
+
+            calls.clear()
+            row, _ = SC.save({"name": "Hot", "steps": [
+                {"action": "heat", "device": "Spa_Heater", "value": 1}]}, "door:pool.html", {})
+            out = r.run_scene(row["id"], "door:pool.html")
+            check("a heater the panel ignored is reported, never pressed twice",
+                  (out["ok"], calls), (False, ["Spa_Heater"]))
+            check("only an Aux switch qualifies",
+                  [pirunner._retry_once({"action": a, "device": d}) for a, d in
+                   (("set", "Aux_3"), ("set", "Filter_Pump"), ("set", "Spa"),
+                    ("heat", "Pool_Heater"), ("set", "Extra_Aux"), ("setpoint", "Aux_1"))],
+                  [True, False, False, False, False, False])
     finally:
         pi.gone()
 

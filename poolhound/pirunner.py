@@ -47,14 +47,31 @@ SYNC_RETRY_S = (30, 60, 120, 300, 600)
 # "didn't find a requested menu"). A press from the app has a person and a
 # "pending" on the page to notice; a schedule at 19:00 has nobody. So a read
 # wakes the panel first, and the result is what the panel REPORTS afterwards,
-# never the 200. Not retried: the Guard's cooldowns stand between a retry and
-# a short-cycled heater, and a failure here is reported, not hidden. The
-# timings are poolhound local's, measured on this panel.
+# never the 200. A failure here is reported, not hidden. The timings are
+# poolhound local's, measured on this panel.
+#
+# ONE MORE PRESS, FOR AN AUX SWITCH IN A SCENE, AND NOTHING ELSE. The PD-6
+# switches a circuit by walking the handheld's equipment menu, and a press near
+# the end of a run of them is sometimes lost: PartyOn at 19:00 on 2026-12-10
+# lit the pump, the pool light and the sheer, and the spa light -- fourth in a
+# row, furthest down the menu -- never came on (and a spa light off was lost the
+# same way on 12-07). A light pressed twice is a light; so `RETRY_ONCE` is the
+# Aux circuits and a second press is made only when the panel's own reading
+# said the first did not take. Heaters, the spa and the pump are not retried:
+# the Guard's cooldowns stand between a retry and a short-cycled heater, and a
+# second press inside one would be refused under a reason that hides the real
+# one. Both presses are recorded; the scene still stops if the second fails.
 WAKE_S = 5
 SETTLE_S = 14
 SETTLE_SLOW_S = 45
 SETPOINT_SETTLE_S = 20
 SLOW = ("Spa", "Spa_Heater", "Pool_Heater")
+
+
+def _retry_once(step):
+    """True for a scene step worth a second press when the panel ignored the
+    first: switching an Aux circuit (a light, the sheer) on or off."""
+    return step.get("action") == "set" and str(step.get("device", "")).startswith("Aux_")
 
 
 def _data():
@@ -204,12 +221,19 @@ class Runner:
             self.sleep(SETPOINT_SETTLE_S if cmd["action"] == "setpoint" else
                        SETTLE_SLOW_S if cmd.get("device") in SLOW else SETTLE_S)
             if self._took(cmd) is False:
-                result = {"ok": False, "detail": result.get("detail"),
+                result = {"ok": False, "detail": result.get("detail"), "unchanged": True,
                           "error": "AqualinkD accepted it but the panel did not "
                                    "change; the panel may have been asleep"}
         if self.record:
             self.record(cmd, result, _source(by or cmd.get("by")))
-        self.log(f"ran {C.describe(cmd)} for {_door(by or cmd.get('by')) or 'nobody'}: "
+        # The owner's name for the circuit, as the alert and the page use it:
+        # "Aux 3 on" in the journal beside "Spa light on" in the email made
+        # two records of one press that a reader had to translate between.
+        try:
+            what = C.describe(cmd, self.cfg())
+        except Exception:                                     # noqa: BLE001
+            what = C.describe(cmd)
+        self.log(f"ran {what} for {_door(by or cmd.get('by')) or 'nobody'}: "
                  f"{'ok' if result.get('ok') else result.get('refused') or result.get('error')}")
         if result.get("ok") and self.after_ok:
             self.after_ok(cmd)
@@ -255,6 +279,11 @@ class Runner:
             extra = off if st["device"] in offs and st["action"] != "setpoint" else None
             cmd = C.new_command(st["action"], st["device"], st["value"], by, extra)
             r = self.run_command(cmd, by, verify=True, epoch=epoch)
+            if not r.get("ok") and r.get("unchanged") and _retry_once(st):
+                self.log(f"  {C.describe(st, self.cfg())} did not take; pressing it once more")
+                # A new command, so a new id: the Guard refuses a repeated id as a replay.
+                cmd = C.new_command(st["action"], st["device"], st["value"], by, extra)
+                r = self.run_command(cmd, by, verify=True, epoch=epoch)
             if not r.get("ok"):
                 why = r.get("refused") or r.get("error") or "refused"
                 return {"ok": False, "ran": ran, "scene": scene["name"],
