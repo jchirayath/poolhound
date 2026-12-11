@@ -692,6 +692,24 @@ def drive_schedule(sync_playwright, port):
                         document.getElementById('sched-after-wrap').hidden]; }""")
             check("Schedule… chooses this scene in the schedule form and waits for a time",
                   chosen, ["Run the scene: Spa session", "sched-time", True])
+            # THE CARD SAYS WHETHER IT IS ALREADY SCHEDULED, from the schedule
+            # list's own read -- so a second schedule is not made by mistake.
+            sched_line = "() => (document.querySelector('#scene-list .scene-sched') || {}).textContent"
+            check("before any schedule, the card says it is not scheduled",
+                  pg.evaluate(sched_line), "Not scheduled.")
+            pg.select_option("#sched-rep", "once")
+            pg.fill("#sched-date", tomorrow)
+            pg.fill("#sched-time", "19:00")
+            pg.click("#sched-add")
+            pg.wait_for_function(
+                "() => /^Scheduled: runs once, /.test((document.querySelector("
+                "'#scene-list .scene-sched') || {}).textContent)", timeout=10000)
+            check("scheduled, the card names when it runs",
+                  "19:00" in pg.evaluate(sched_line), True)
+            pg.click("#sched-list [data-sched-cancel]")
+            pg.wait_for_function(
+                "() => (document.querySelector('#scene-list .scene-sched') || {})"
+                ".textContent === 'Not scheduled.'", timeout=10000)
             pg.click('#scene-list .scene-card button[aria-label^="Stop the scene"]')
             pg.wait_for_selector('#scene-list .scene-out li.bad', timeout=15000)
             out = pg.text_content('#scene-list .scene-out')

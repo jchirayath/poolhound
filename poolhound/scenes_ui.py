@@ -151,6 +151,28 @@ SCRIPT = r"""
   }
   function heats(sc) { return sc.steps.some(function (s) { return s.action === 'heat' && Number(s.value); }); }
 
+  /* A SCENE'S SCHEDULES ON ITS OWN CARD, so nobody makes a second one for a
+     scene that is already scheduled. Read from window.SCHEDULES, which the
+     schedule section sets each time it reads /api/schedules; until it has,
+     the line is left empty rather than claiming "not scheduled". */
+  function schedLine(p, id) {
+    var all = window.SCHEDULES;
+    p.textContent = '';
+    if (!all) return;
+    var mine = all.filter(function (s) {
+      return (s.action === 'scene' || s.action === 'scene_stop') && s.device === id;
+    });
+    if (!mine.length) { p.textContent = 'Not scheduled.'; return; }
+    p.textContent = 'Scheduled: ' + mine.map(function (s) {
+      return (s.action === 'scene_stop' ? 'stops ' : 'runs ')
+        + (s.repeat === 'once' ? 'once, ' : '') + s.when;
+    }).join(' · ') + '.';
+  }
+  window.onSchedules = function () {
+    var ps = document.querySelectorAll('#scene-list [data-scene-sched]');
+    for (var i = 0; i < ps.length; i++) schedLine(ps[i], ps[i].getAttribute('data-scene-sched'));
+  };
+
   /* ---- the cards ---- */
   function card(sc) {
     var c = el('article', 'scene-card');
@@ -162,9 +184,21 @@ SCRIPT = r"""
       steps.appendChild(el('span', 'scene-step', stepWords(st)));
     });
     c.appendChild(steps);
+    /* EVERY CARD SAYS WHAT HAPPENS AFTER IT RUNS. Only a scene with "then
+       off after" used to carry this line, so one that had none looked as if
+       something were missing rather than saying it stays on. */
     if (sc.off_after_h)
       c.appendChild(el('p', 'sub scene-then', 'Then off after ' + sc.off_after_h + ' h: '
         + (sc.then_off || []).join(', ') + '. The filter pump stays with the panel’s program.'));
+    else if ((sc.stop || []).length)
+      c.appendChild(el('p', 'sub scene-then',
+        'No automatic off: everything stays on until it is stopped — with Stop, '
+        + 'a schedule, or the panel’s own program.'));
+    /* Its schedules, from the schedule section's own read (onSchedules). */
+    var when = el('p', 'sub scene-sched');
+    when.setAttribute('data-scene-sched', sc.id);
+    schedLine(when, sc.id);
+    c.appendChild(when);
     /* ONE BUTTON THAT FOLLOWS THE PANEL: Stop while the panel reports
        everything the scene switches on as on, Run otherwise. `running` is
        null when the panel has said nothing usable, and then both are offered

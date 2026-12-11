@@ -323,6 +323,10 @@ SCRIPT = r"""
   function draw(j) {
     last = j;
     AUTO = j.auto_off || {};
+    /* The scene cards say which of their scenes are scheduled, from this same
+       read -- one fetch, so the card and this list cannot disagree. */
+    window.SCHEDULES = j.schedules;
+    if (window.onSchedules) window.onSchedules(j.schedules);
     shape();
     var tb = document.getElementById('sched-list');
     if (!j.schedules.length) empty(tb, 'Nothing is scheduled.');

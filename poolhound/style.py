@@ -1447,7 +1447,7 @@ input[type=password]:focus { outline:2px solid var(--pump); outline-offset:-1px;
 .scene-name { margin:0 0 6px; font-size:15px; color:var(--ink); }
 .scene-steps { margin:0 0 6px; font-size:13px; line-height:1.7; color:var(--ink3); }
 .scene-step { color:var(--ink); white-space:nowrap; }
-.scene-then { margin:0 0 4px; }
+.scene-then, .scene-sched { margin:0 0 4px; }
 .scene-card .factions { padding-top:8px; }
 .scene-out { font-size:12.5px; }
 .scene-progress { margin:8px 0 0; color:var(--warn); font-weight:600; }
