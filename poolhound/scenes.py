@@ -27,6 +27,13 @@ refused off -- half a scene stopped is better than none -- except that the
 pump is NOT switched off while a heater it asked to stop has not: a pump is
 never stopped under a burner.
 
+SCHEDULED LIKE ANY COMMAND, AND SO IS STOP
+A schedule may run a scene or stop one ("scene_stop"). The schedule keeps the
+scene's id and fires whatever the scene holds when the time comes, so an
+edited scene runs as edited; a deleted one does nothing and says so. A
+scheduled Stop is an off to the scheduler (schedule.stops): run late, retried
+when it fails.
+
 "THEN OFF AFTER" LEAVES THE PUMP TO THE PANEL
 A scene may carry an off-after. It arranges an ordinary automatic off for
 every step that switched something ON -- except the filter pump, whose hours

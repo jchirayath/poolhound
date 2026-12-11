@@ -2350,45 +2350,115 @@ def t_every_detector_proves_it_fires():
             continue
         check(f"{detector.__name__} notices {what}", fired, True)
 
-    # AND EVERY DETECTOR IN EVERY checks/*.py MODULE, not just this one.
-    #
-    # This walked globals() — so it covered the two detectors in this file and
-    # said nothing about the other seventy-one, while CLAUDE.md claimed "every
-    # detector proves it fires". Demonstrated by a reviewer: a case whose only
-    # assertion was `check("this checks nothing at all", True, True)`, added to
-    # another checks_ module, was discovered, run, and left the suite green.
-    #
-    # Every example the claim rests on — selftest and contrast with no
-    # __main__, the sentinel regex, the Caddy literal matcher — is a detector
-    # in a DIFFERENT file, i.e. outside what the mechanism reached.
-    #
-    # PROVES is a registry other modules extend, so a detector there declares
-    # its breaker the same way. Cases in selftest.py itself are exempt for now
-    # and NAMED as such rather than quietly uncounted: that file predates this
-    # mechanism by seventy cases, and an exemption somebody can see is a
-    # different thing from a gap nobody measured.
-    import importlib, pkgutil, poolhound
-    unproven = []
+
+# The scan below must never again be satisfied by finding nothing. On
+# 2026-12-10 it was: the case modules had moved from poolhound/checks_*.py to
+# poolhound/checks/*.py, the scan still asked for the old names, and it printed
+# "(0 in the named backlog)" and passed for every new detector anybody wrote.
+# These floors are well under today's counts (40-odd modules, 500-odd cases)
+# and far above zero, so a scan that has lost its directory says so.
+SCAN_FLOOR_MODULES = 20
+SCAN_FLOOR_DETECTORS = 200
+
+
+def _detectors_without_breakers():
+    """(unproven names, modules scanned, detectors seen) over every checks/*.py.
+
+    PROVES is a registry other modules extend, so a detector there declares
+    its breaker the same way. Cases in selftest.py itself are exempt for now
+    and NAMED as such rather than quietly uncounted: that file predates this
+    mechanism by seventy cases, and an exemption somebody can see is a
+    different thing from a gap nobody measured.
+    """
+    import importlib, pkgutil
+    from .. import checks as _checks_pkg
+    unproven, modules, seen = [], 0, 0
+    # IMPORT EVERY CASE MODULE BEFORE READING PROVES. Many modules register
+    # their breakers as they are imported, so a `proven` set taken first knew
+    # only what happened to be imported already: run alone, this reported 157
+    # detectors without a breaker where the full suite, which has imported
+    # everything, reported 29. An answer that depends on what ran before it is
+    # not an answer.
+    mods = [importlib.import_module(f"poolhound.checks.{m.name}")
+            for m in sorted(pkgutil.iter_modules(_checks_pkg.__path__),
+                            key=lambda x: x.name)
+            if not m.ispkg]
     proven = {d for d, _, _ in PROVES}
-    for m in sorted(pkgutil.iter_modules(poolhound.__path__), key=lambda x: x.name):
-        if not m.name.startswith("checks_"):
-            continue
-        mod = importlib.import_module(f"poolhound.{m.name}")
+    for mod in mods:
+        m_name = mod.__name__.rsplit(".", 1)[1]
+        modules += 1
         for k, v in vars(mod).items():
-            if (k.startswith("t_") and callable(v)
-                    and getattr(v, "__module__", None) == mod.__name__
-                    and k != "t_every_detector_proves_it_fires"
+            if not (k.startswith("t_") and callable(v)
+                    and getattr(v, "__module__", None) == mod.__name__):
+                continue
+            seen += 1
+            if (k != "t_every_detector_proves_it_fires"
                     and v not in proven
                     and not getattr(v, "_no_breaker_because", None)):
-                unproven.append(f"{m.name}.{k}")
+                unproven.append(f"checks.{m_name}.{k}")
+    return unproven, modules, seen
+
+
+def t_no_detector_arrives_without_a_breaker():
+    """Every detector in every checks/*.py declares its breaker, or is named.
+
+    This walked globals() once, so it covered the two detectors in this file
+    and said nothing about the other seventy-one while CLAUDE.md claimed
+    "every detector proves it fires". Widened, it then went blind a second
+    time when the case modules moved into poolhound/checks/ and the scan kept
+    asking for poolhound/checks_*.py -- zero modules, zero detectors, green.
+
+    The backlog (UNPROVEN_TODAY) may only shrink: a detector added without a
+    breaker fails here at once, and a name that has gained a breaker must
+    leave the set, so the set stays a true list rather than decoration.
+    """
+    print("\n  detectors — none arrives without a breaker")
+    unproven, modules, seen = _detectors_without_breakers()
+    check(f"the scan reached the case modules ({modules} modules, {seen} detectors)",
+          modules >= SCAN_FLOOR_MODULES and seen >= SCAN_FLOOR_DETECTORS, True)
     fresh = sorted(set(unproven) - UNPROVEN_TODAY)
     check(f"no NEW detector arrives without a breaker "
           f"({len(unproven)} in the named backlog)", fresh, [])
-    # And the backlog only shrinks. A name that leaves this set has been given
-    # a breaker; letting it return would make the set decoration.
-    gone = sorted(UNPROVEN_TODAY - set(unproven))
-    check("and a detector that gained a breaker has not lost it again",
-          [n for n in gone if n in set(unproven)], [])
+    stale = sorted(UNPROVEN_TODAY - set(unproven))
+    check("every name in the backlog is still a detector without a breaker "
+          "(one that gained a breaker, or went, leaves the set)", stale, [])
+
+
+def _add_a_detector_with_no_breaker():
+    """A new case in a checks/ module, declaring nothing -- the defect itself."""
+    from . import a11y as _target
+    def t_a_detector_nobody_proved():
+        check("this checks nothing at all", True, True)
+    t_a_detector_nobody_proved.__module__ = _target.__name__
+    _target.t_a_detector_nobody_proved = t_a_detector_nobody_proved
+    def undo():
+        del _target.t_a_detector_nobody_proved
+    return undo
+
+
+def _lose_the_case_modules_again():
+    """The scan asks for a directory that holds nothing, as it did for months."""
+    global _detectors_without_breakers
+    real = _detectors_without_breakers
+    _detectors_without_breakers = lambda: ([], 0, 0)
+    def undo():
+        global _detectors_without_breakers
+        _detectors_without_breakers = real
+    return undo
+
+
+def _register_breaker_backlog():
+    PROVES.extend([
+        (t_no_detector_arrives_without_a_breaker,
+         _add_a_detector_with_no_breaker,
+         "a new detector with no breaker"),
+        (t_no_detector_arrives_without_a_breaker,
+         _lose_the_case_modules_again,
+         "a scan that finds no case modules at all"),
+    ])
+
+
+_register_breaker_backlog()
 
 
 def t_the_seam_gate_can_see_the_page_script():
@@ -3164,7 +3234,7 @@ def _register_schedule():
          lambda: _patch(S, "GRACE_S", 10 ** 9),
          "an ON run hours late"),
         (K.t_a_scheduled_off_missed_is_serious,
-         _sched_live('sev = SEVERE if C.is_off(cmd) else "info"', 'sev = "info"'),
+         _sched_live('sev = SEVERE if stops(cmd) else "info"', 'sev = "info"'),
          "a missed OFF graded as ordinary"),
         (K.t_a_schedule_is_withdrawn_when_its_author_loses_operate,
          _sched_live('authority = authority or (lambda who: access.may(who, "/api/schedule", cfg))',
@@ -3387,7 +3457,7 @@ def _register_scenes():
          "a scene that carries on to the heater after its pump was refused"),
         (K.t_a_scene_can_be_scheduled_and_is_named_by_its_name,
          lambda: _break_live_code("poolhound/schedule.py", "poolhound.schedule",
-                                  'return f"scene {sc[\'name\']}" if sc else "a scene that has since been deleted"',
+                                  'return f"{verb} {sc[\'name\']}" if sc else "a scene that has since been deleted"',
                                   'return C.describe(cmd)'),
          "a scheduled scene listed as a bare id"),
     ])

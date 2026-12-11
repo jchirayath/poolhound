@@ -2397,7 +2397,11 @@ off-after, shows as what it is. With no fresh reading, or circuits that report
 no state, the card offers both rather than guess. `/api/scenes` and the Pi's
 `/local` view carry it as `running`, and the page re-reads every 30 s and a
 few seconds after a press. A scene can be scheduled like any command, and is
-then fired by the Pi with the same ON grace as any schedule.
+then fired by the Pi with the same ON grace as any schedule. So can its Stop —
+"spa at seven, stopped at nine" is two schedules — and a scheduled Stop is an
+OFF in every way the scheduler distinguishes the two: found late it is still
+run, and one that does not take leaves each heater and circuit retried as an
+automatic off until the panel agrees, never the pump on its own.
 
 ### poolhound local and poolhound, kept in step
 
@@ -2933,7 +2937,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/scene` | POST | `operate` | Save a scene: a name, up to ten steps (a switch on or off, a heater on or off, a heater's temperature, or another setpoint such as the pump's speed) and an optional off-after. Validated step by step against `commands.py` now; run in a fixed safe order whatever order it was saved in. Running one is `/api/control` with `action: "scene"`. |
 | `/api/scene/delete` | POST | `operate` | Delete a scene. A schedule that runs it then does nothing, and says so. |
 | `/api/panel-schedules` | GET | `view` | The panel's own programs and AqualinkD's cron schedules, as the Pi last reported them, each described in words. Read-only: neither is edited here. See `docs/JANDY-PROGRAMS.md`. |
-| `/api/schedule` | POST | `operate` | Add a schedule: one command, once or daily/weekdays/weekends at a time in the pool's zone. Validated now, issued later through `/api/control`'s own path. |
+| `/api/schedule` | POST | `operate` | Add a schedule: one command, a scene run or stopped, or everything off, once or daily/weekdays/weekends at a time in the pool's zone. Validated now, issued later through `/api/control`'s own path. |
 | `/api/schedule/delete` | POST | `operate` | Cancel a schedule or a pending auto-off. The household max-on cannot be cancelled here. |
 | `/api/chemical` | POST | `operate` | Log a dose. |
 | `/api/chemical/edit` | POST | `operate` | Correct a logged dose **in place** — it is our record of something we did, and nothing should put a wrong amount back. |

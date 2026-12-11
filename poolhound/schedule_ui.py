@@ -464,6 +464,16 @@ SCRIPT = r"""
       o.setAttribute('data-heats', sc.steps.some(function (s) { return s.action === 'heat' && Number(s.value); }) ? '1' : '');
       o.textContent = 'Run the scene: ' + sc.name;
       g.appendChild(o);
+      /* Its Stop, pressed later: an off, so no off-after and no gas
+         question. Offered only for a scene that switches something on --
+         the server refuses the rest, as the Stop button does. */
+      if (sc.steps.some(function (s) { return (s.action === 'set' || s.action === 'heat') && Number(s.value); })) {
+        var x = document.createElement('option');
+        x.value = 'scene_stop|' + sc.id + '|';
+        x.setAttribute('data-kind', 'off');
+        x.textContent = 'Stop the scene: ' + sc.name;
+        g.appendChild(x);
+      }
     });
     what.appendChild(g);
   };

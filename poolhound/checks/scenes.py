@@ -462,9 +462,98 @@ def _fresh(agent, runner_cls):
         agent.CLAIM_PORT = port
 
 
+def t_a_scenes_stop_can_be_scheduled_and_is_an_off():
+    """"Spa at seven, stopped at nine." A scene's Stop, pressed later.
+
+    It is an OFF in every way the scheduler distinguishes the two: found late
+    it is still run (a spa left heating because the server was down at nine is
+    the failure this guards), and a stop that did not take leaves its heaters
+    and circuits retried as automatic offs until the panel agrees -- never the
+    pump, which retried alone could be stopped under a burner whose off also
+    failed. Refused at the form for a scene with nothing to stop, and for an
+    off-after, which an off cannot have.
+    """
+    print("\n  scenes — a scene's Stop, scheduled: late is still run, failed is retried")
+    from .. import config, pirunner, scenes as SC, schedule as S, commands as C
+    from .schedule import _Notes, _Rec, _get, _put, _sched, _u
+    d, prev = _box()
+    try:
+        cfg = config.load()
+        spa, _ = SC.save(SC.templates()[0], "someone@example.com", cfg)
+        name = SC.templates()[0]["name"]
+        sch, err = S.create({"action": "scene_stop", "device": spa["id"], "repeat": "daily",
+                             "time": "21:00"}, "someone@example.com", cfg, data=d)
+        check("a daily scene stop is scheduled, and named in words",
+              (err, sch and sch["action"], S._what(sch or {})),
+              (None, "scene_stop", "stop scene " + name))
+        check("an off-after is refused: a stop has nothing to switch off after",
+              S.create({"action": "scene_stop", "device": spa["id"], "repeat": "daily",
+                        "time": "21:00", "off_after_h": 2}, "x", cfg, data=d)[1] is not None, True)
+        off_only, _ = SC.save({"name": "Lights off", "steps": [
+            {"action": "set", "device": "Aux_1", "value": 0}]}, "x", cfg)
+        check("a scene that switches nothing on has nothing to stop",
+              "nothing to stop" in (S.create({"action": "scene_stop", "device": off_only["id"],
+                                              "repeat": "daily", "time": "21:00"},
+                                             "x", cfg, data=d)[1] or ""), True)
+        check("it survives the trip to the other machine",
+              (S.clean_synced(sch, cfg) or {}).get("action"), "scene_stop")
+        check("and is an off to the scheduler, a scene's start is not",
+              (S.stops({"action": "scene_stop"}), S.stops({"action": "scene"})), (True, False))
+
+        late = _u(2026, 10, 10, 6)                  # 23:00 PDT, two hours past 21:00
+        _put(d, {"schedules": [_sched(action="scene", device=spa["id"], value=None,
+                                      time="19:00", id="start1"),
+                               _sched(action="scene_stop", device=spa["id"], value=None,
+                                      time="21:00", id="stop1")]})
+        rec = _Rec()
+        S.tick(cfg=cfg, now=late, data=d, issue=rec, notify=_Notes(), samples=[])
+        check("found two hours late, the stop is still sent and the start is not",
+              [(c["action"], c["device"]) for c in rec.calls], [("scene_stop", spa["id"])])
+        hist = {h["ref"]: h for h in _get(d, late)["history"] if h.get("outcome") == "missed"}
+        check("and both are reported missed, the stop seriously",
+              (hist["stop1"]["severity"], hist["start1"]["severity"]), (S.SEVERE, "info"))
+
+        _put(d, {"schedules": [_sched(action="scene_stop", device=spa["id"], value=None,
+                                      time="21:00", id="stop2")]})
+        on_time = _u(2026, 10, 10, 4, 0, 30)        # 21:00:30 PDT
+        S.tick(cfg=cfg, now=on_time, data=d,
+               issue=_Rec(answer={"result": {"ok": False, "error": "not stopped: cooldown"}}),
+               notify=_Notes(), samples=[])
+        st = _get(d, on_time)
+        check("a stop that did not take leaves each off retried -- never the pump",
+              sorted(o["device"] for o in st["autooffs"]), ["Spa", "Spa_Heater"])
+        check("every retried command is an off",
+              all(C.is_off(o["cmd"]) for o in st["autooffs"]), True)
+
+        sent = []
+
+        def execute(cmd, guard):
+            sent.append((cmd["action"], cmd["device"], cmd["value"]))
+            return {"ok": True}
+        r = pirunner.Runner(execute, None, lambda: {}, log=lambda *a: None,
+                            sleep=lambda s: None)
+        out, err = r.issue({"action": "scene_stop", "device": spa["id"], "value": None},
+                           "schedule", cfg)
+        check("on the Pi it is the scene's own Stop: heater, spa, then pump",
+              (err, sent), (None, [("heat", "Spa_Heater", 0), ("set", "Spa", 0),
+                                   ("set", "Filter_Pump", 0)]))
+    finally:
+        _unbox(d, prev)
+
+
 def _register():
     from .structure import PROVES
     PROVES.extend([
+        (t_a_scenes_stop_can_be_scheduled_and_is_an_off,
+         _live("poolhound/schedule.py",
+               'elif cmd["action"] in ("all_off", "scene_stop"):',
+               'elif cmd["action"] in ("all_off",):'),
+         "a scene's scheduled Stop dropped as missed when it was found late"),
+        (t_a_scenes_stop_can_be_scheduled_and_is_an_off,
+         _live("poolhound/schedule.py",
+               'if o["device"] != SC.PUMP]',
+               'if True]'),
+         "a failed scheduled Stop retrying the pump on its own"),
         (t_stop_undoes_what_the_scene_switched_on_heaters_first_pump_last,
          _live("poolhound/scenes.py", "    return sorted(out, key=order_key)\n",
                "    return out\n"),

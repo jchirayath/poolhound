@@ -287,6 +287,9 @@ class Runner:
         """schedule.tick()'s issue(): the shape server.command() answers in."""
         if cmd.get("action") == "scene":
             r = self.run_scene(cmd.get("device"), by, epoch=self._tick_epoch)
+        elif cmd.get("action") == "scene_stop":
+            # Offs only, so no epoch: an "everything off" never cancels an off.
+            r = self.stop_scene(cmd.get("device"), by)
         else:
             r = self.run_command(C.new_command(cmd["action"], cmd["device"], cmd["value"],
                                                by, off_after_h), by, verify=True,

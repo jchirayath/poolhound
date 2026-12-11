@@ -48,6 +48,15 @@ leave stamps in the future. Each kind is handled by what it is FOR:
     for is treated as due NOW. Dropping it would leave a heater burning; the
     only safe direction for a corrupt off is sooner.
 
+A SCENE'S STOP IS AN OFF. "Spa at seven, stopped at nine" is two schedules:
+the scene run, an ON like any other, and its Stop (action "scene_stop") -- the
+Stop button pressed later, scenes.run_stop's offs, heaters first and the pump
+last. stops() says which schedules are offs, and every place the two
+directions differ asks it: a late Stop is still sent, a withdrawn one is
+serious, and one that does not take leaves each heater and circuit as a
+retried auto-off. Not the pump: retried on its own it could be stopped under
+a burner whose off had also failed, and the panel's program owns its hours.
+
 A recurring schedule remembers WHICH LOCAL DATE it last ran for, not the
 instant, so a clock stepping back two minutes after 19:00 cannot run the 19:00
 spa twice.
@@ -346,6 +355,17 @@ def max_on_hours(cfg=None):
     return out
 
 
+# A schedule that only ever STOPS something. Late, it is still run; failed,
+# it is retried; withdrawn, it is reported seriously -- the direction the
+# docstring argues for. A scene's stop is one, though it names no one device.
+SCENE_ACTIONS = ("scene", "scene_stop")
+
+
+def stops(cmd):
+    """Does this scheduled command only switch things OFF?"""
+    return C.is_off(cmd) or (cmd or {}).get("action") == "scene_stop"
+
+
 def on_direction(cmd):
     """Is this a command a later "off" would undo?"""
     return (cmd.get("action") in ("set", "setpoint", "heat")
@@ -484,10 +504,11 @@ def describe_when(s):
 def _what(cmd):
     # A scheduled SCENE is named by its name, looked up now: renamed since it
     # was scheduled, the list says what it is called today.
-    if cmd.get("action") == "scene":
+    if cmd.get("action") in SCENE_ACTIONS:
         from . import scenes as SC
         sc = SC.get(_CFG.get("cfg"), str(cmd.get("device") or ""))
-        return f"scene {sc['name']}" if sc else "a scene that has since been deleted"
+        verb = "stop scene" if cmd["action"] == "scene_stop" else "scene"
+        return f"{verb} {sc['name']}" if sc else "a scene that has since been deleted"
     return C.describe(cmd)
 
 
@@ -501,24 +522,30 @@ def create(body, who, cfg=None, data=None, now=None):
     now = now or utcnow()
     cmd = {"action": body.get("action"), "device": body.get("device"),
            "value": body.get("value")}
-    if cmd["action"] == "scene":
+    if cmd["action"] in SCENE_ACTIONS:
         # A scene: its steps were validated when it was saved, and are again,
         # one by one, when it fires. It carries its own "then off after".
+        # Its STOP is the Stop button pressed later: the off for everything the
+        # scene switched on, heaters first and the pump last (scenes.run_stop).
         from . import scenes as SC
         sc = SC.get(cfg if cfg is not None else config.load(), str(cmd["device"] or ""))
         if sc is None:
             return None, "no such scene — it may have been deleted"
         cmd["value"] = None
         if body.get("off_after_h") not in (None, "", 0, "0"):
+            if cmd["action"] == "scene_stop":
+                return None, "stopping a scene switches things off; there is nothing to switch off after"
             return None, ("a scene switches itself off by its own \u201cthen off after\u201d; "
                           "set it on the scene")
+        if cmd["action"] == "scene_stop" and not SC.stop_steps(sc["steps"]):
+            return None, "this scene switches nothing on, so there is nothing to stop"
     elif cmd["action"] == "all_off":
         # "Everything off at eleven": the Control tab's own button, pressed
         # later. Every circuit, heaters first and the pump last (agent.py).
         cmd["device"], cmd["value"] = None, None
     elif cmd["action"] not in ("set", "setpoint", "heat"):
-        return None, ("a schedule switches one circuit, sets one setpoint, runs a scene, "
-                      "or switches everything off")
+        return None, ("a schedule switches one circuit, sets one setpoint, runs or stops "
+                      "a scene, or switches everything off")
     else:
         try:
             v = C.validate({"id": "0" * 16, "issued": _iso(now), **cmd}, now=now)
@@ -588,7 +615,7 @@ def clean_synced(row, cfg=None):
     if not re.fullmatch(r"[0-9a-zA-Z]{6,40}", rid):
         return None
     cmd = {"action": row.get("action"), "device": row.get("device"), "value": row.get("value")}
-    if cmd["action"] == "scene":
+    if cmd["action"] in SCENE_ACTIONS:
         if not re.fullmatch(r"[0-9a-zA-Z]{4,16}", str(cmd["device"] or "")):
             return None
         cmd["value"] = None
@@ -1062,7 +1089,7 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                          f"who now holds {held} and it needs {need} — not sent, "
                          f"and removed",
                          by=access.SCHEDULER,
-                         severity=SEVERE if C.is_off(cmd) else "info",
+                         severity=SEVERE if stops(cmd) else "info",
                          device=cmd["device"], ref=s["id"])
                 did.append(("withdrawn", s["id"]))
                 continue
@@ -1079,12 +1106,13 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                 # retried automatic off instead -- sent, and sent again, until
                 # the panel reports the device off -- and is still reported,
                 # seriously, because it is late.
-                sev = SEVERE if C.is_off(cmd) else "info"
+                sev = SEVERE if stops(cmd) else "info"
                 _history(st, now, "missed", _what(cmd), "missed",
                          f"due {occ.astimezone(zone).strftime('%a %-d %b %H:%M')}, "
                          f"and nothing was running to send it until "
                          f"{late / 60:.0f} minutes later — "
-                         + ("too late to run safely" if not C.is_off(cmd) else
+                         + ("too late to run safely" if not stops(cmd) else
+                            "stopping it now" if cmd["action"] == "scene_stop" else
                             "switching it off now, and again until the panel "
                             "reports it off"),
                          by=access.SCHEDULER, severity=sev, device=cmd["device"],
@@ -1098,9 +1126,11 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                         "by": access.SCHEDULER, "created": _iso(now),
                         "attempts": 0, "sent_at": None, "last_try": None,
                         "alerted": True})
-                elif cmd["action"] == "all_off":
+                elif cmd["action"] in ("all_off", "scene_stop"):
                     # No one device to retry until the panel agrees, so it is
-                    # sent once, now: late, everything off is still right.
+                    # sent once, now: late, everything off -- or a scene
+                    # stopped -- is still right. A stop that then fails is
+                    # retried device by device in the settle below.
                     jobs.append(("schedule", s, cmd, occ))
                 continue
             jobs.append(("schedule", s, cmd, occ))
@@ -1208,6 +1238,23 @@ def tick(cfg=None, now=None, data=None, issue=None, notify=None, samples=None,
                                  by=access.SCHEDULER,
                                  device=cmd["device"], ref=row["id"])
                         did.append(("fired", row["id"]))
+                    elif cmd.get("action") == "scene_stop":
+                        from . import scenes as SC
+                        sc = SC.get(cfg, str(cmd.get("device") or ""))
+                        offs = [o for o in (SC.stop_steps(sc["steps"]) if sc else [])
+                                if o["device"] != SC.PUMP]
+                        for off in offs:
+                            st["autooffs"].append({
+                                "id": uuid.uuid4().hex[:12], "device": off["device"],
+                                "cmd": off, "due": _iso(now), "cause": "schedule",
+                                "by": access.SCHEDULER, "created": _iso(now),
+                                "attempts": 1, "sent_at": None, "last_try": _iso(now),
+                                "alerted": True})
+                        _history(st, now, "missed", what,
+                                 "not fully stopped — retrying each off" if offs
+                                 else "not stopped", why, by=access.SCHEDULER,
+                                 severity=SEVERE, device=cmd["device"], ref=row["id"])
+                        did.append(("missed", row["id"]))
                     elif C.is_off(cmd):
                         # An off that could not be delivered becomes a retried
                         # auto-off: the heater that should have stopped is the
