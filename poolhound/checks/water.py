@@ -47,7 +47,13 @@ def _stored(d):
         return list(csv.DictReader(f))
 
 
-NOW = dt.datetime(2026, 12, 22, 12, 0)
+# AN INSTANT, IN THE HOST'S LOCAL TIME. values.when() turns every offset
+# stamp below into naive host-local time, so a naive NOW must be in that zone
+# too: written as a bare 12:00 it was 12:00 Pacific on the workstation and
+# 12:00 UTC on a CI runner, where 19:36Z is in the future (CLAUDE.md, "a case
+# whose answer depends on the host's timezone"). 20:00Z is that same noon.
+NOW = (dt.datetime(2026, 12, 22, 20, 0, tzinfo=dt.timezone.utc)
+       .astimezone().replace(tzinfo=None))
 
 
 def _r(role, ts, raw, unit="L", battery=""):
@@ -179,7 +185,10 @@ def t_a_held_counter_is_not_water_flowing():
         {"role": "drain", "ts": "2026-12-22T11:36:08-0800", "counter_gal": "32.045"},
         {"role": "drain", "ts": "2026-12-22T11:50:00-0800", "counter_gal": "32.045"},
     ]
-    t = dt.datetime(2026, 12, 22, 11, 45)
+    # From a stamp with its offset, like the rows: a bare 11:45 was Pacific
+    # on the workstation and UTC on a CI runner, eight hours after them.
+    from ..values import when
+    t = when("2026-12-22T11:45:00-0800")
     check("the same figure re-reported is not counting",
           water.counted_since(rows, "drain", t), False)
     rows.append({"role": "drain", "ts": "2026-12-22T11:52:00-0800", "counter_gal": "0.13"})
