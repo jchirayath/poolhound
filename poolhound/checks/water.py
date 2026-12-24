@@ -1,0 +1,1041 @@
+"""The water meters and the drain valve: what is stored, and what is refused.
+
+Every case is a reading that would be WRONG while looking right. A meter
+figure a tenth of its size because Home Assistant's label was believed. A
+held counter from the last drain read as water flowing now. A retry stored
+twice. One meter's nonsense stopping the valve's rows, which are what the
+drain-open alarm reads. The figures are the ones the drain meter actually
+reported on 2026-12-22 (121.3 litres in a ten-minute run); the entity names
+and the pool are not in here.
+"""
+import contextlib
+import datetime as dt
+import json
+import os
+import shutil
+import tempfile
+
+from ..selftest import check
+
+
+@contextlib.contextmanager
+def _data():
+    """A data directory of its own, with POOLHOUND_DATA pointed at it.
+
+    The variable wins over the cfg dict, and the image sets it to /data, so a
+    fixture that does not own it reads somebody else's directory.
+    """
+    d = tempfile.mkdtemp(prefix="poolhound-water-")
+    prev = os.environ.get("POOLHOUND_DATA")
+    os.environ["POOLHOUND_DATA"] = d
+    try:
+        yield d, {"paths": {"data": d}, "_source": "<test>"}
+    finally:
+        if prev is None:
+            os.environ.pop("POOLHOUND_DATA", None)
+        else:
+            os.environ["POOLHOUND_DATA"] = prev
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _stored(d):
+    import csv
+    p = os.path.join(d, "meters.csv")
+    if not os.path.exists(p):
+        return []
+    with open(p, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+NOW = dt.datetime(2026, 12, 22, 12, 0)
+
+
+def _r(role, ts, raw, unit="L", battery=""):
+    return {"role": role, "ts": ts, "raw": raw, "unit": unit, "battery": battery}
+
+
+def t_a_meter_figure_is_converted_from_the_configured_unit():
+    """Litres become gallons once, and the label Home Assistant gives is refused.
+
+    MEASURED: the drain meter's entity is labelled `0.1L` and its figures are
+    whole litres -- 121.3 on the meter was the 32 gallons the RESTMO app
+    showed. A design that took the label would store every drain at a tenth.
+    So the unit is a setting the agent sends, `0.1L` is not one the server
+    knows, and the raw figure and unit are kept beside the conversion.
+    """
+    from .. import water
+    print("\n  water — units")
+    row = water.validate(_r("drain", "2026-12-22T19:36:08.4+00:00", "121.3"), NOW)
+    check("121.3 L is 32.04 gallons", row["counter_gal"], "32.044")
+    check("the raw figure survives", (row["raw"], row["unit"]), ("121.3", "L"))
+    check("gallons pass through", water.gallons("32", "gal"), 32.0)
+    for unit in ("0.1L", "", "litres"):
+        try:
+            water.validate(_r("drain", "2026-12-22T19:36:08+00:00", "121.3", unit), NOW)
+            got = "stored"
+        except ValueError:
+            got = "refused"
+        check(f"unit {unit!r} is refused", got, "refused")
+
+
+def t_a_reading_that_cannot_be_true_is_refused():
+    """Not a number, not finite, negative, past the bound, a stranger, the future."""
+    from .. import water
+    print("\n  water — what is refused")
+    bad = [
+        ("a word", _r("drain", "2026-12-22T19:36:08+00:00", "lots")),
+        ("NaN", _r("drain", "2026-12-22T19:36:08+00:00", "nan")),
+        ("infinity", _r("drain", "2026-12-22T19:36:08+00:00", "inf")),
+        ("negative", _r("drain", "2026-12-22T19:36:08+00:00", "-4")),
+        ("past the bound", _r("drain", "2026-12-22T19:36:08+00:00", "9e9")),
+        ("an unknown role", _r("spa", "2026-12-22T19:36:08+00:00", "1")),
+        ("no offset", _r("drain", "2026-12-22T19:36:08", "1")),
+        ("the future", _r("drain", "2026-12-23T19:36:08+00:00", "1")),
+        ("a valve half open", _r("valve", "2026-12-22T19:36:08+00:00", "50")),
+        ("a battery of 140%", _r("drain", "2026-12-22T19:36:08+00:00", "1", battery="140")),
+    ]
+    for what, rd in bad:
+        try:
+            water.validate(rd, NOW)
+            got = "stored"
+        except ValueError:
+            got = "refused"
+        check(f"{what} is refused", got, "refused")
+    gone = water.validate(_r("drain", "2026-12-22T19:36:08+00:00", "unavailable"), NOW)
+    check("an unseen meter is stored as unseen, with no figure",
+          (gone["raw"], gone["counter_gal"]), ("unavailable", ""))
+    v = water.validate(_r("valve", "2026-12-22T19:26:02+00:00", "on", unit=""), NOW)
+    check("a valve's on is stored as open", v["raw"], "open")
+
+
+def t_a_push_stores_each_reading_once_and_one_bad_one_stops_nothing():
+    """Retries, hourly re-sends, a replay, and a meter sending nonsense.
+
+    The agent re-sends its whole state every hour so the server can tell a
+    quiet meter from an agent that cannot reach Home Assistant. Those re-sends
+    must append nothing. And one meter's bad figure must not cost the valve
+    its rows: the drain-open alarm reads them.
+    """
+    from .. import water
+    print("\n  water — a push")
+    with _data() as (d, cfg):
+        body = {"read_at": "2026-12-22T19:36:10+00:00", "ha": "ok", "readings": [
+            _r("drain", "2026-12-22T19:36:08+00:00", "121.3", battery="100"),
+            _r("valve", "2026-12-22T19:36:08+00:00", "off", unit=""),
+            _r("fill", "2026-12-22T19:36:08+00:00", "nan"),
+        ]}
+        out, err = water.ingest(body, cfg, now=NOW)
+        check("the push is answered", err, None)
+        check("two stored, the bad fill refused",
+              (out["stored"], [r["role"] for r in out["refused"]]), (2, ["fill"]))
+        out, _ = water.ingest(body, cfg, now=NOW)
+        check("the same push again stores nothing", out["stored"], 0)
+        check("and the file holds two rows", len(_stored(d)), 2)
+        st = water.status(cfg)
+        check("the status says Home Assistant answered", st["ha"], "ok")
+        check("and carries the drain's battery", st["roles"]["drain"]["battery"], "100")
+        old = {"read_at": "", "ha": "ok", "readings": [
+            _r("drain", "2026-12-20T09:00:00+00:00", "5")]}
+        out, _ = water.ingest(old, cfg, now=NOW)
+        check("a reading two days older than the newest is a replay",
+              (out["stored"], len(out["refused"])), (0, 1))
+        check("every stored column is one water.COLS names",
+              sorted(set(_stored(d)[0]) - set(water.COLS)), [])
+
+
+def t_a_push_with_no_readings_still_says_the_agent_was_here():
+    """An idle pool sends no figure; the status must still move.
+
+    MEASURED: both meters went from one evening to the next morning without a
+    report, because nothing flowed. So the push that says "I reached Home
+    Assistant and nothing changed" is the ordinary one, and it is the only
+    evidence the meter reader is alive.
+    """
+    from .. import water
+    print("\n  water — an empty push")
+    with _data() as (d, cfg):
+        out, err = water.ingest({"read_at": "", "ha": "URLError", "readings": []},
+                                cfg, now=NOW)
+        check("answered, nothing stored", (err, out["stored"]), (None, 0))
+        check("the status names what failed", water.status(cfg)["ha"], "URLError")
+        out, err = water.ingest({"ha": "<script>", "readings": []}, cfg, now=NOW)
+        check("words that are not an error's name are not kept",
+              water.status(cfg)["ha"], "unreadable")
+        out, err = water.ingest({"readings": "everything"}, cfg, now=NOW)
+        check("a body that is not a list of readings is refused", out, None)
+
+
+def t_a_held_counter_is_not_water_flowing():
+    """The counter holds the last run's volume; re-reported, it is not a new run.
+
+    MEASURED: after the ten-minute drain the counter held 121.3, and when the
+    integration reloaded, Home Assistant re-reported 121.3 with a fresh time.
+    The cross-check "did the drain count water while the valve was open" must
+    read a CHANGE in the figure, or that reload would be a drain.
+    """
+    from .. import water
+    print("\n  water — what counts as counting")
+    rows = [
+        {"role": "drain", "ts": "2026-12-22T11:36:08-0800", "counter_gal": "32.045"},
+        {"role": "drain", "ts": "2026-12-22T11:50:00-0800", "counter_gal": "32.045"},
+    ]
+    t = dt.datetime(2026, 12, 22, 11, 45)
+    check("the same figure re-reported is not counting",
+          water.counted_since(rows, "drain", t), False)
+    rows.append({"role": "drain", "ts": "2026-12-22T11:52:00-0800", "counter_gal": "0.13"})
+    check("the counter starting a new run is", water.counted_since(rows, "drain", t), True)
+
+
+def t_the_valve_opening_is_dated_by_its_first_open_row():
+    """Five rows saying open are one opening, dated by the first."""
+    from .. import water
+    from ..values import when
+    print("\n  water — when the valve opened")
+    rows = [
+        {"role": "valve", "ts": "2026-12-22T11:00:00-0800", "raw": "closed"},
+        {"role": "valve", "ts": "2026-12-22T11:26:02-0800", "raw": "open"},
+        {"role": "valve", "ts": "2026-12-22T11:30:00-0800", "raw": "unavailable"},
+        {"role": "valve", "ts": "2026-12-22T11:31:00-0800", "raw": "open"},
+    ]
+    check("open since the first open row",
+          water.valve_open_since(rows), when("2026-12-22T11:26:02-0800"))
+    rows.append({"role": "valve", "ts": "2026-12-22T11:36:08-0800", "raw": "closed"})
+    check("closed is not open", water.valve_open_since(rows), None)
+
+
+# ------------------------------------------------------------- on the Pi
+TOKEN = "tok_" + "k3y" * 12        # a known token, to look for where it must not be
+
+
+class _Resp:
+    status = 200
+
+    def __init__(self, body):
+        import io
+        self._b = io.BytesIO(json.dumps(body).encode())
+
+    def read(self, n=-1):
+        return self._b.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+@contextlib.contextmanager
+def _opener(answer):
+    """urllib.request.build_opener, swapped for one that records each request."""
+    import urllib.request
+    seen = []
+
+    class Opener:
+        def open(self, req, timeout=None):
+            seen.append(req)
+            return answer(req)
+    real = urllib.request.build_opener
+    urllib.request.build_opener = lambda *a, **k: Opener()
+    try:
+        yield seen
+    finally:
+        urllib.request.build_opener = real
+
+
+ROLES = {"drain": ("sensor.drain_meter_run", "sensor.drain_meter_battery"),
+         "valve": ("switch.drain_valve", "")}
+
+
+def t_the_home_assistant_client_can_only_read():
+    """GET /api/states/<entity>, and nothing else, ever.
+
+    MEASURED, 2026-12-22: this API opened and shut the drain valve, with an
+    admin token, in a drain test. A non-admin Home Assistant user can do the
+    same, because that role restricts settings, not devices. So the client
+    poolhound puts on the Pi has one method, it is a GET, and an entity name
+    cannot be bent into another path.
+    """
+    from .. import hameters
+    print("\n  water — the Pi's Home Assistant client")
+    methods = sorted(k for k, v in vars(hameters.HomeAssistant).items()
+                     if callable(v) and not k.startswith("_"))
+    check("the client offers one method", methods, ["state"])
+    ha = hameters.HomeAssistant("http://127.0.0.1:8123", TOKEN)
+    answer = lambda req: _Resp({"state": "on", "last_updated": "2026-12-22T19:26:02+00:00"})
+    with _opener(answer) as seen:
+        hameters.read_all(ha, ROLES, "L")
+        for bad in ("switch.drain_valve/../../services/switch/turn_on",
+                    "switch.drain_valve?x=1", "../config"):
+            try:
+                ha.state(bad)
+                got = "sent"
+            except ValueError:
+                got = "refused"
+            check(f"an entity of {bad[:30]!r} is refused", got, "refused")
+    check("three reads were made", len(seen), 3)
+    check("every one a GET",
+          sorted({r.get_method() for r in seen}), ["GET"])
+    check("every one of a state, and nothing with a body",
+          all(r.full_url.startswith("http://127.0.0.1:8123/api/states/")
+              and r.data is None for r in seen), True)
+
+
+def t_the_token_never_reaches_the_log():
+    """A failed read is logged by the exception's name, never its words.
+
+    An exception raised by a request can carry the request; one whose text
+    held the Authorization header would put the token in the journal, which
+    is read by anybody debugging the Pi.
+    """
+    from .. import hameters
+    print("\n  water — the token and the journal")
+    said = []
+
+    def answer(req):
+        raise RuntimeError(f"refused: {req.get_header('Authorization')}")
+    ha = hameters.HomeAssistant("http://127.0.0.1:8123", TOKEN)
+    with _opener(answer):
+        r = hameters.Reader(ha, ROLES, "L", push=lambda b: {}, log=said.append)
+        r.once()
+    check("the failure was said", any("RuntimeError" in m for m in said), True)
+    check("and the token was not", any(TOKEN in m for m in said), False)
+
+
+def t_a_meter_read_is_pushed_on_a_change_and_hourly():
+    """A change is pushed at once; no change, once an hour; and nothing more.
+
+    The hourly push is what says the reader is alive, since an idle meter is
+    silent for days. Pushing every five minutes regardless would be 288
+    identical bodies a day for the server to turn away.
+    """
+    from .. import hameters
+    print("\n  water — when the Pi pushes")
+    states = {"sensor.drain_meter_run": ("121.3", "2026-12-22T19:36:08+00:00"),
+              "sensor.drain_meter_battery": ("100", "2026-12-22T19:10:42+00:00"),
+              "switch.drain_valve": ("off", "2026-12-22T19:36:08+00:00")}
+
+    class HA:
+        def state(self, e):
+            return states[e]
+    pushed, clock = [], [1000.0]
+    r = hameters.Reader(HA(), ROLES, "L", push=lambda b: pushed.append(b) or {},
+                        log=lambda m: None, clock=lambda: clock[0])
+    r.once()
+    check("the first read is pushed", len(pushed), 1)
+    check("with the configured unit on the meter and none on the valve",
+          [(x["role"], x["unit"]) for x in pushed[0]["readings"]],
+          [("drain", "L"), ("valve", "")])
+    clock[0] += 300
+    r.once()
+    check("an unchanged read five minutes on is not", len(pushed), 1)
+    clock[0] += hameters.RESEND_EVERY
+    r.once()
+    check("an hour on, it is pushed anyway", len(pushed), 2)
+    states["switch.drain_valve"] = ("on", "2026-12-22T20:00:00+00:00")
+    clock[0] += 300
+    r.once()
+    check("the valve opening is pushed at once", len(pushed), 3)
+
+
+def t_meter_settings_say_what_is_wrong_and_nothing_set_is_fine():
+    """No meters is a Pi like any other; half a configuration is said."""
+    from .. import hameters
+    print("\n  water — the Pi's meter settings")
+    roles, base, unit, problems = hameters.settings({})
+    check("nothing set: no meters and nothing to say", (roles, problems), ({}, []))
+    ok = {"POOLHOUND_HA": "http://127.0.0.1:8123", "POOLHOUND_METER_UNIT": "L",
+          "POOLHOUND_METER_DRAIN": "sensor.drain_meter_run,sensor.drain_meter_battery",
+          "POOLHOUND_VALVE_DRAIN": "switch.drain_valve"}
+    roles, base, unit, problems = hameters.settings(ok)
+    check("an entity and its battery", roles["drain"],
+          ("sensor.drain_meter_run", "sensor.drain_meter_battery"))
+    check("a complete setting has no problems", problems, [])
+    for what, change in (("no unit", {"POOLHOUND_METER_UNIT": ""}),
+                         ("Home Assistant's own label as the unit",
+                          {"POOLHOUND_METER_UNIT": "0.1L"}),
+                         ("plain http to the internet",
+                          {"POOLHOUND_HA": "http://203.0.113.9:8123"}),
+                         ("a path for an entity",
+                          {"POOLHOUND_VALVE_DRAIN": "switch.x/../y"}),
+                         ("no address", {"POOLHOUND_HA": ""})):
+        env = dict(ok, **change)
+        check(f"{what} is a problem", bool(hameters.settings(env)[3]), True)
+
+
+# ------------------------------------------------------------- the alerts
+T0 = dt.datetime(2026, 12, 22, 9, 0)
+
+
+def _valve(at, raw):
+    return {"role": "valve", "ts": at.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"), "raw": raw}
+
+
+def _drain(at, gal):
+    return {"role": "drain", "ts": at.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "counter_gal": str(gal), "raw": ""}
+
+
+def _fresh(now, **kw):
+    st = {"received_at": now.astimezone().isoformat(), "ha": "ok", "roles": {}}
+    st.update(kw)
+    return st
+
+
+def _run_watch(rows, status, now, st, agent_ok=True):
+    from .. import watch
+    told = []
+    watch._watch_meters({}, now, st, True, False, agent_ok=agent_ok,
+                        notify_fn=lambda **k: told.append(k) or True,
+                        meter_rows=rows, status=status, weather_rows=[], shape={})
+    return [k["title"] for k in told]
+
+
+def t_a_drain_left_open_is_said_at_once_and_again_hourly():
+    """The alarm that matters most: an open drain empties the pool.
+
+    Said as soon as the valve has been open DRAIN_OPEN_H, urgently, again
+    every hour while it stays open, and closed with one line when it shuts.
+    """
+    from .. import water
+    print("\n  water — the drain left open")
+    rows = [_valve(T0, "open"), _drain(T0 + dt.timedelta(minutes=1), 3)]
+    st = {}
+    now = T0 + dt.timedelta(hours=1)
+    check("an hour open is a drain, not an alarm", _run_watch(rows, _fresh(now), now, st), [])
+    now = T0 + dt.timedelta(hours=2, minutes=5)
+    said = _run_watch(rows, _fresh(now), now, st)
+    check("past two hours it is said", said, ["The drain valve has been open 2.1 hours"])
+    p = water.problems(rows, _fresh(now), now)["drain_open"]
+    check("critical and urgent", (p["severity"], p["urgent"]), ("critical", True))
+    now += dt.timedelta(minutes=30)
+    check("not again half an hour later", _run_watch(rows, _fresh(now), now, st), [])
+    now += dt.timedelta(minutes=31)
+    check("again an hour after it was said",
+          len(_run_watch(rows, _fresh(now), now, st)), 1)
+    rows.append(_valve(now, "closed"))
+    now += dt.timedelta(minutes=5)
+    check("and once when it shuts", _run_watch(rows, _fresh(now), now, st),
+          ["The drain valve is shut"])
+    check("and never again", _run_watch(rows, _fresh(now), now, st), [])
+
+
+def t_an_open_valve_with_nothing_counted_is_said():
+    """The valve is open and the meter counts nothing: water not flowing, or
+    the meter or its gateway not reporting. Either way the drain is unaccounted."""
+    from .. import water
+    print("\n  water — open and counting nothing")
+    rows = [_drain(T0 - dt.timedelta(days=1), 32.044), _valve(T0, "open")]
+    now = T0 + dt.timedelta(minutes=15)
+    check("fifteen minutes open, nothing counted",
+          "drain_not_counting" in water.problems(rows, _fresh(now), now), True)
+    rows.append(_drain(T0 + dt.timedelta(seconds=4), 0.13))
+    check("the counter starting a new run clears it",
+          "drain_not_counting" in water.problems(rows, _fresh(now), now), False)
+
+
+def t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is():
+    """A meter that reports nothing is a pool where nothing flowed.
+
+    MEASURED: the meters went from one evening to the next morning without a
+    single report. What CAN be judged is the reader: it pushes hourly, so a
+    status hours old is a reader that stopped -- unless the agent itself is
+    down, which the pool controller's alarm already says.
+    """
+    from .. import water
+    print("\n  water — idle is not broken")
+    now = T0
+    check("no rows for days and a fresh status: nothing wrong",
+          water.problems([], _fresh(now), now), {})
+    old = _fresh(now - dt.timedelta(hours=5))
+    check("a status five hours old: the reader has stopped",
+          sorted(water.problems([], old, now)), ["meter_reader"])
+    check("unless the agent is down, which is said elsewhere",
+          water.problems([], old, now, agent_ok=False), {})
+    check("an install with no meters says nothing", water.problems([], None, now), {})
+
+
+def t_home_assistant_down_is_said_after_an_hour_not_at_once():
+    """A restart of Home Assistant is not an outage; an hour of one is."""
+    print("\n  water — Home Assistant not answering")
+    st = {}
+    now = T0
+    down = _fresh(now, ha="URLError")
+    check("at once: held", _run_watch([], down, now, st), [])
+    now += dt.timedelta(minutes=61)
+    check("an hour on: said", _run_watch([], _fresh(now, ha="URLError"), now, st),
+          ["The Pi cannot read Home Assistant"])
+    now += dt.timedelta(minutes=5)
+    check("and its end, once", _run_watch([], _fresh(now), now, st),
+          ["The Pi is reading Home Assistant again"])
+    st = {}
+    now = T0
+    _run_watch([], _fresh(now, ha="URLError"), now, st)
+    now += dt.timedelta(minutes=10)
+    check("a blip that ended before it was said ends silently",
+          _run_watch([], _fresh(now), now, st), [])
+
+
+def t_a_low_valve_battery_is_critical_and_a_meters_is_not():
+    """A valve that dies open drains the pool; a meter that dies loses a count."""
+    from .. import water
+    print("\n  water — batteries")
+    now = T0
+    st = _fresh(now, roles={"valve": {"raw": "closed", "battery": "12"},
+                            "drain": {"raw": "0", "battery": "15"},
+                            "fill": {"raw": "0", "battery": "100"}})
+    got = water.problems([], st, now)
+    check("both low batteries said, the full one not",
+          sorted(got), ["battery_drain", "battery_valve"])
+    check("the valve's is critical, the meter's is not",
+          (got["battery_valve"]["severity"], got["battery_drain"]["severity"]),
+          ("critical", "info"))
+    unseen = _fresh(now, roles={"drain": {"raw": "unavailable", "battery": ""}})
+    check("a meter Home Assistant cannot see is said",
+          sorted(water.problems([], unseen, now)), ["unseen_drain"])
+
+
+def t_the_meters_card_judges_the_reader_not_the_water():
+    """No meters, no card; an idle pool is working; a silent reader is late."""
+    from .. import collection
+    print("\n  water — the Collection card")
+    now = T0
+    check("an install with no meters shows no card",
+          collection._meters_card(st={}, rows=[], now=now), None)
+    st = _fresh(now - dt.timedelta(minutes=20),
+                roles={"drain": {"raw": "0", "battery": "100"}})
+    check("a reader twenty minutes ago and no water for days: working",
+          collection._meters_card(st=st, rows=[], now=now)["state"], "ok")
+    st = _fresh(now - dt.timedelta(hours=5))
+    check("no push for five hours: late",
+          collection._meters_card(st=st, rows=[], now=now)["state"], "late")
+    st = _fresh(now, ha="URLError")
+    check("Home Assistant not answering: failed",
+          collection._meters_card(st=st, rows=[], now=now)["state"], "failed")
+
+
+# ------------------------------------------------------------------ draining
+def t_a_drain_command_is_whole_minutes_and_bounded():
+    """`drain` is minutes, 1 to DRAIN_MAX_MIN, or 0 to close, on the valve only.
+
+    Bounded under the two-hour alert on purpose: a run the product offers
+    must not be long enough to raise the product's own drain-open alarm.
+    """
+    from .. import commands as C, water
+    print("\n  water — the drain command")
+    def v(value, device=C.DRAIN_DEVICE):
+        try:
+            return C.validate(dict(C.new_command("drain", device, value)))["value"]
+        except C.Refused:
+            return "refused"
+    check("ten minutes", v(10), 10)
+    check("0 closes it", v(0), 0)
+    check("the longest run", v(C.DRAIN_MAX_MIN), C.DRAIN_MAX_MIN)
+    check("one minute more is refused", v(C.DRAIN_MAX_MIN + 1), "refused")
+    check("a fraction is refused", v(1.5), "refused")
+    check("a negative is refused", v(-5), "refused")
+    check("True is not a minute", v(True), "refused")
+    check("only the drain valve", v(10, device="Filter_Pump"), "refused")
+    check("the longest run is under the open-too-long alert",
+          C.DRAIN_MAX_MIN + 5 < water.DRAIN_OPEN_H * 60, True)
+    check("a close is an OFF, so no cooldown holds it",
+          (C.is_off({"action": "drain", "value": 0}),
+           C.is_off({"action": "drain", "value": 10})), (True, False))
+    check("said as a person would read it",
+          (C.describe({"action": "drain", "value": 30}),
+           C.describe({"action": "drain", "value": 0})),
+          ("Pool drain open for 30 min", "Pool drain closed"))
+    from .. import scenes
+    check("not a step a scene can hold", "drain" in scenes.ACTIONS, False)
+
+
+class _HA:
+    """A Home Assistant that answers the valve's services and reads."""
+
+    def __init__(self, timer_takes=True, valve_moves=True, stores=lambda v: v - 1):
+        self.timer, self.valve = "599", "off"
+        self.timer_takes, self.valve_moves = timer_takes, valve_moves
+        # As Valve Controller 3 does: a run of N seconds is stored as N - 1.
+        self.stores = stores
+        self.posts = []
+
+    def __call__(self, req):
+        url = req.full_url
+        if req.get_method() == "POST":
+            body = json.loads(req.data)
+            self.posts.append((url.split("/api/services/")[1], body["entity_id"]))
+            if url.endswith("number/set_value") and self.timer_takes:
+                self.timer = str(float(self.stores(body["value"])))
+            if url.endswith("switch/turn_on") and self.valve_moves:
+                self.valve = "on"
+            if url.endswith("switch/turn_off"):
+                self.valve = "off"
+            return _Resp([])
+        ent = url.rsplit("/", 1)[1]
+        return _Resp({"state": self.timer if ent.startswith("number.") else self.valve,
+                      "last_updated": "2026-12-22T19:26:02+00:00"})
+
+
+def _ctl():
+    from .. import havalve
+    return havalve.ValveControl("http://127.0.0.1:8123", TOKEN, "switch.drain_valve",
+                                "number.drain_valve_watering_duration",
+                                sleep=lambda s: None,
+                                clock=iter(range(0, 10_000, 5)).__next__)
+
+
+def t_the_drain_is_opened_only_after_its_timer_reads_back():
+    """Set the valve's own timer, read it back, and only then open.
+
+    The timer lives on the valve, so it shuts on time with the Pi and the
+    server gone. An open whose timer was not confirmed is never sent. And
+    only the valve's own state says it moved: on 2026-12-22 Home Assistant
+    took an open with a 200 and the valve, its gateway offline, did nothing.
+    """
+    print("\n  water — opening the drain")
+    ha = _HA()
+    with _opener(ha):
+        ok, detail = _ctl().open_for(30)
+    check("opened", ok, True)
+    check("timer first, then the valve",
+          ha.posts, [("number/set_value", "number.drain_valve_watering_duration"),
+                     ("switch/turn_on", "switch.drain_valve")])
+    check("to thirty minutes, which the valve stores as 1799 s", ha.timer, "1799.0")
+    ha = _HA(stores=lambda v: v - 120)
+    with _opener(ha):
+        ok, detail = _ctl().open_for(30)
+    check("two minutes short is a timer that did not take: not opened",
+          (ok, [p for p in ha.posts if p[0] == "switch/turn_on"]), (False, []))
+    ha = _HA(timer_takes=False)
+    with _opener(ha):
+        ok, detail = _ctl().open_for(30)
+    check("a timer that did not take: not opened", ok, False)
+    check("and the valve never asked to open",
+          [p for p in ha.posts if p[0] == "switch/turn_on"], [])
+    ha = _HA(valve_moves=False)
+    with _opener(ha):
+        ok, detail = _ctl().open_for(30)
+    check("a 200 with the valve still shut is not an open", ok, False)
+    check("and a close is sent to make sure", ha.posts[-1][0], "switch/turn_off")
+    ha = _HA()
+    ha.valve = "on"
+    with _opener(ha):
+        ok, _d = _ctl().close()
+    check("closed", (ok, ha.valve), (True, "off"))
+
+
+def t_the_valve_closing_itself_is_reported_when_its_timer_ends():
+    """The open is reported at once; the close is the valve's own timer, so
+    the Pi watches for it from just before that runs out and reads the meters
+    the moment the valve reads shut. 2026-12-23: without it the card said
+    "Open" for four minutes after the valve had shut; 2026-12-24, with a read
+    at a fixed delay after the minute, 18 s, because the valve shuts early."""
+    from .. import havalve, hameters
+    print("\n  water — the valve's own close is reported")
+
+    class Guard:
+        def record(self, cmd):
+            pass
+
+    class Ctl:
+        def __init__(self, ok):
+            self.ok = ok
+
+        def open_for(self, m):
+            return self.ok, "open"
+
+        def close(self):
+            return True, "closed"
+
+    def run(cmd, ok=True):
+        asked = []
+        havalve.execute(cmd, Guard(), control=Ctl(ok),
+                        later=lambda d, fn: asked.append((d, fn)))
+        hameters._WAKE.clear()
+        hameters._AT_ONCE.clear()
+        return asked
+
+    got = run({"action": "drain", "value": 1})
+    check("a one-minute open starts watching just BEFORE its timer runs out",
+          [d for d, fn in got], [60 - havalve.CLOSE_WATCH_EARLY_S])
+    check("early enough for a valve set a second short",
+          0 < havalve.CLOSE_WATCH_EARLY_S < 60, True)
+    check("a close needs no second read", run({"action": "drain", "value": 0}), [])
+    check("nor an open the valve did not take",
+          run({"action": "drain", "value": 5}, ok=False), [])
+
+    class Watched:
+        def __init__(self, state):
+            self.state, self.within = state, None
+
+        def wait_shut(self, within):
+            self.within = within
+            if isinstance(self.state, Exception):
+                raise self.state
+            return self.state
+
+    def close_seen(state):
+        hameters._WAKE.clear()
+        hameters._AT_ONCE.clear()
+        lines, ctl = [], Watched(state)
+        havalve.report_close(ctl, log=lines.append, tick=iter([0.0, 7.5]).__next__)
+        got = (hameters._WAKE.is_set(), hameters._AT_ONCE.is_set(), lines, ctl.within)
+        hameters._WAKE.clear()
+        hameters._AT_ONCE.clear()
+        return got
+
+    woke, at_once, lines, within = close_seen("off")
+    check("the valve reading shut has the meters read", woke, True)
+    check("at once: Home Assistant already has it", at_once, True)
+    check("and it watched past the timer, not only up to it",
+          within, havalve.CLOSE_WATCH_EARLY_S + havalve.CLOSE_WATCH_S)
+    check("the journal says how long it watched",
+          lines, ["drain timing: watched 7.5s for the valve's own close; "
+                  "it reads shut, reported at once"])
+    woke, at_once, lines, _ = close_seen("on")
+    check("a valve still open after the watch: an ordinary read, not 'at once'",
+          (woke, at_once), (True, False))
+    check("and it says so", lines[0].endswith("it still reads on, left to the next read"), True)
+    woke, at_once, lines, _ = close_seen(OSError("down"))
+    check("Home Assistant failing mid-watch raises nothing, and still reads",
+          (woke, at_once, "unreadable (OSError)" in lines[0]), (True, False, True))
+
+
+def t_each_drain_step_is_timed_in_the_journal():
+    """2026-12-23 one open took 2 s from the press and the next 23 s, and
+    the journal said only "ok". Each step is timed, and so is the delivery,
+    so the slow one can be named rather than guessed at."""
+    import datetime as dt
+    from .. import havalve
+    print("\n  water — each drain step is timed")
+    ticks = iter([0.0, 0.3, 0.3, 18.5, 18.5, 18.9, 18.9, 21.0])
+    ctl = havalve.ValveControl("http://127.0.0.1:8123", TOKEN, "switch.drain_valve",
+                               "number.drain_valve_watering_duration",
+                               sleep=lambda s: None,
+                               clock=iter(range(0, 10_000, 5)).__next__,
+                               tick=ticks.__next__)
+
+    class Guard:
+        def record(self, cmd):
+            pass
+
+    lines = []
+    issued = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=2)).isoformat()
+    with _opener(_HA()):
+        havalve.execute({"action": "drain", "value": 1, "issued": issued}, Guard(),
+                        control=ctl, later=lambda d, fn: None, log=lines.append)
+    check("one journal line", len(lines), 1)
+    line = lines[0] if lines else ""
+    check("each step, with how long it took",
+          line.split("; ", 1)[-1],
+          "set timer 0.3s, timer read back 18.2s, open 0.4s, valve reports on 2.1s")
+    check("and how long it took to arrive", line.startswith("drain timing: arrived 2."), True)
+    check("an issue time it cannot read is said, not guessed",
+          (havalve._delivery({"issued": "soon"}), havalve._delivery({})), (None, None))
+
+
+def t_the_drain_client_can_call_three_things_and_no_others():
+    """Three services on the two configured entities. A command cannot name
+    an entity: they come from the Pi's settings."""
+    from .. import havalve, hameters
+    print("\n  water — what the drain client can call")
+    ctl = _ctl()
+    with _opener(_HA()) as seen:
+        for call in (("switch", "turn_on", "switch.pool_heater"),
+                     ("light", "turn_on", "switch.drain_valve"),
+                     ("number", "set_value", "switch.drain_valve")):
+            try:
+                ctl._call(*call)
+                got = "sent"
+            except ValueError:
+                got = "refused"
+            check(f"{call[0]}.{call[1]} on {call[2]} is refused", got, "refused")
+    check("and nothing reached Home Assistant", len(seen), 0)
+    check("the meter reader still has one method, a read",
+          sorted(k for k, v in vars(hameters.HomeAssistant).items()
+                 if callable(v) and not k.startswith("_")), ["state"])
+    try:
+        havalve.ValveControl("http://127.0.0.1:8123", TOKEN, "switch.a/../b", "number.t")
+        bad = "built"
+    except ValueError:
+        bad = "refused"
+    check("an entity bent into a path is refused", bad, "refused")
+
+
+def t_only_an_admin_may_open_the_drain():
+    """The household's decision, 2026-12-22: the drain is admin only, while
+    every other press on /api/control stays at operate."""
+    from .. import access
+    print("\n  water — who may open the drain")
+    pol = {"access": {"admins": ["owner@x.y"], "operators": ["p@x.y"], "viewers": ["g@x.y"]}}
+    check("an admin may", access.may_action("owner@x.y", "drain", pol)[0], True)
+    check("an operator may not",
+          access.may_action("p@x.y", "drain", pol)[:2], (False, "admin"))
+    check("an operator still may switch a circuit",
+          access.may_action("p@x.y", "set", pol)[0], True)
+    check("a viewer may do neither",
+          (access.may_action("g@x.y", "drain", pol)[0],
+           access.may_action("g@x.y", "set", pol)[0]), (False, False))
+
+
+def t_opening_the_drain_is_opt_in():
+    """No timer setting, no control: the Pi that only watches stays watching."""
+    from .. import commands as C, havalve
+    print("\n  water — opening the drain is opt-in")
+    base = {"POOLHOUND_HA": "http://127.0.0.1:8123",
+            "POOLHOUND_VALVE_DRAIN": "switch.drain_valve,sensor.drain_valve_battery"}
+    check("watching only", havalve.enabled(base), False)
+    check("with the timer", havalve.enabled(dict(base, POOLHOUND_VALVE_DRAIN_TIMER=
+                                                 "number.drain_valve_watering_duration")), True)
+    check("a timer that is not a number entity",
+          havalve.enabled(dict(base, POOLHOUND_VALVE_DRAIN_TIMER="switch.x")), False)
+    try:
+        havalve.client(env=base)
+        got = "built"
+    except C.Refused as e:
+        got = "refused"
+    check("a command on a watching Pi is refused, not ignored", got, "refused")
+
+
+def _w_row(day, rain, et0):
+    return {"date": day, "rain_in": str(rain), "precip_in": str(rain), "et0_in": str(et0)}
+
+
+def t_the_drain_rate_is_measured_from_the_drains():
+    """Gallons the meter counted over the minutes the valve was open.
+
+    The 2026-12-22 test: 121.3 L (32.04 gal) in 606 s is 3.17 gal/min. The
+    figure held from an earlier run and re-reported is not this run's water.
+    """
+    from .. import water
+    print("\n  water — the drain's rate")
+    o = T0
+    rows = [_drain(o - dt.timedelta(hours=3), 50.0),          # held from before
+            _valve(o, "open"), _drain(o + dt.timedelta(seconds=10), 50.0),
+            _drain(o + dt.timedelta(minutes=5), 16.0),
+            _drain(o + dt.timedelta(minutes=10), 32.04),
+            _valve(o + dt.timedelta(seconds=606), "closed")]
+    gpm, why = water.drain_rate(rows)
+    check("3.17 gal a minute", round(gpm, 2), 3.17)
+    check("and says it was measured", why, "measured over 1 drain")
+    check("a setting stands in until one is measured",
+          water.drain_rate([], {"meters": {"drain_gpm": 3.0}})[0], 3.0)
+    check("and nothing is invented without either", water.drain_rate([])[0], None)
+    short = [_valve(o, "open"), _drain(o + dt.timedelta(seconds=30), 1.0),
+             _valve(o + dt.timedelta(minutes=1), "closed")]
+    check("a one-minute test is not a rate", water.drain_rate(short)[0], None)
+
+
+def t_rain_since_the_last_drain_becomes_minutes():
+    """Net rain since the last drain, over the surface, at the drain's rate.
+
+    Ended days only, after the last drain closed, and evaporation taken off.
+    More than one run's worth is said as runs, because one run is capped.
+    """
+    from .. import commands as C, water
+    print("\n  water — how long to drain for the rain")
+    now = dt.datetime(2026, 12, 22, 15, 0)
+    cfg = {"meters": {"surface_sqft": 600, "drain_gpm": 3.17}}
+    weather = [_w_row("2026-12-18", 2.0, 0.05),     # before the last drain
+               _w_row("2026-12-20", 0.6, 0.05),
+               _w_row("2026-12-21", 0.5, 0.05),
+               _w_row("2026-12-22", 3.0, 0.0)]       # today: not a day yet
+    drained = [_valve(dt.datetime(2026, 12, 19, 10), "open"),
+               _valve(dt.datetime(2026, 12, 19, 11), "closed")]
+    sg = water.suggestion(weather, drained, cfg, None, now)
+    check("only the days after the last drain, and not today",
+          (sg["rain_in"], sg["evap_in"], sg["net_in"]), (1.1, 0.1, 1.0))
+    check("an inch over 600 sq ft", sg["gallons"], 374)
+    check("at 3.17 gal/min, to the next five minutes", sg["minutes"], 120)
+    check("which is two runs, because a run is capped",
+          (sg["runs"], C.DRAIN_MAX_MIN < 120), (2, True))
+    check("and heavy enough to say by email", sg["heavy"], True)
+    check("said in words",
+          water.drain_words(sg).endswith("as 2 runs of up to 110 min."), True)
+    dry = water.suggestion([_w_row("2026-12-21", 0.1, 0.05)], [], cfg, None, now)
+    check("a damp day is not worth a drain", (dry["worth_it"], dry["minutes"]), (False, None))
+    noarea = water.suggestion(weather, drained, {}, None, now)
+    check("no surface area, no gallons invented",
+          (noarea["gallons"], noarea["minutes"]), (None, None))
+
+
+def t_heavy_rain_is_said_once():
+    """Once per rain, and only where the drain meter is set up."""
+    from .. import watch
+    print("\n  water — heavy rain, said once")
+    now = dt.datetime(2026, 12, 22, 15, 0)
+    cfg = {"meters": {"surface_sqft": 600, "drain_gpm": 3.17}}
+    weather = [_w_row("2026-12-21", 1.6, 0.05)]
+    st, told = {}, []
+    def run(status):
+        watch._suggest_drain(cfg, now, st, True,
+                             lambda **k: told.append(k["title"]) or True,
+                             [], status, weather, {})
+    run(None)
+    check("not on an install without meters", told, [])
+    run(_fresh(now))
+    run(_fresh(now))
+    check("once, however many runs see it", told, ["1.55 in of rain since the last drain"])
+
+
+# ------------------------------------------------------------------ breakers
+def _w(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/water.py", "poolhound.water",
+                                    needle, replacement)
+
+
+def _h(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/hameters.py", "poolhound.hameters",
+                                    needle, replacement)
+
+
+def _wa(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/watch.py", "poolhound.watch",
+                                    needle, replacement)
+
+
+def _c(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/collection.py", "poolhound.collection",
+                                    needle, replacement)
+
+
+def _cm(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/commands.py", "poolhound.commands",
+                                    needle, replacement)
+
+
+def _hv(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/havalve.py", "poolhound.havalve",
+                                    needle, replacement)
+
+
+def _ac(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/access.py", "poolhound.access",
+                                    needle, replacement)
+
+
+def _register():
+    from .structure import PROVES
+    PROVES.extend([
+        (t_a_drain_command_is_whole_minutes_and_bounded,
+         _cm("        if m != int(m) or not 0 <= m <= DRAIN_MAX_MIN:", "        if False:"),
+         "a drain longer than its cap, or a fraction of a minute, accepted"),
+        (t_each_drain_step_is_timed_in_the_journal,
+         _hv('        state = self._timed("valve reports on", self._wait, self.valve, lambda s: s == "on")',
+             '        state = self._wait(self.valve, lambda s: s == "on")'),
+         "the valve's own answer to an open left out of the step timings"),
+        (t_the_valve_closing_itself_is_reported_when_its_timer_ends,
+         _hv("        later(m * 60 - CLOSE_WATCH_EARLY_S, lambda: report_close(ctl, log))", "        pass"),
+         "the valve's own close left to the next five-minute read"),
+        (t_the_valve_closing_itself_is_reported_when_its_timer_ends,
+         _hv("    hameters.wake(at_once=shut)", "    hameters.wake()"),
+         "a close already seen in Home Assistant read only after the usual wait"),
+        (t_the_drain_is_opened_only_after_its_timer_reads_back,
+         _hv("        if not took(got):", "        if False:"),
+         "the drain opened with its own timer unconfirmed"),
+        (t_the_drain_is_opened_only_after_its_timer_reads_back,
+         _hv("TIMER_SLACK_S = 1", "TIMER_SLACK_S = 0"),
+         "the valve's own one-second rounding read as a timer that did not take"),
+        (t_the_drain_is_opened_only_after_its_timer_reads_back,
+         _hv("TIMER_SLACK_S = 1", "TIMER_SLACK_S = 600"),
+         "a timer minutes short of the run taken as set"),
+        (t_the_drain_is_opened_only_after_its_timer_reads_back,
+         _hv('        if state != "on":', "        if False:"),
+         "a 200 from Home Assistant taken as the valve opening"),
+        (t_the_drain_client_can_call_three_things_and_no_others,
+         _hv("        if allowed.get((domain, service)) != entity:",
+             "        if (domain, service) not in allowed:"),
+         "a valve service called on another entity"),
+        (t_only_an_admin_may_open_the_drain,
+         _ac('ACTION_NEEDS = {"drain": "admin"}', 'ACTION_NEEDS = {}'),
+         "an operator able to drain the pool"),
+        (t_opening_the_drain_is_opt_in,
+         _hv('    timer = (env.get(ENV_TIMER) or "").strip()',
+             '    timer = (env.get(ENV_TIMER) or "number.drain_valve_watering_duration").strip()'),
+         "a Pi that only watches the valve made able to open it"),
+        (t_the_drain_rate_is_measured_from_the_drains,
+         _w("        while run and held is not None and run[0] == held:", "        while False:"),
+         "the last run's held figure counted as this run's water"),
+        (t_rain_since_the_last_drain_becomes_minutes,
+         _w("        if start <= d < today:", "        if start <= d <= today:"),
+         "the day still in progress counted as a day of rain"),
+        (t_heavy_rain_is_said_once,
+         _wa('    if not sg["heavy"] or seen.get("rain_told") == sg["to"]:',
+             '    if not sg["heavy"]:'),
+         "the same rain emailed every half hour"),
+        (t_a_meter_figure_is_converted_from_the_configured_unit,
+         _w('UNITS = {"L": 0.264172052, "gal": 1.0}',
+            'UNITS = {"L": 0.264172052, "gal": 1.0, "0.1L": 0.0264172052}'),
+         "Home Assistant's label believed as the unit"),
+        (t_a_reading_that_cannot_be_true_is_refused,
+         _w("    if not math.isfinite(v) or v < 0:", "    if False:"),
+         "a non-finite or negative meter figure stored"),
+        (t_a_push_stores_each_reading_once_and_one_bad_one_stops_nothing,
+         _w("            if key in seen:\n                continue",
+            "            if False:\n                continue"),
+         "an hourly re-send appended as new readings"),
+        (t_a_push_stores_each_reading_once_and_one_bad_one_stops_nothing,
+         _w("            if last and t < last - REPLAY:", "            if False:"),
+         "a replayed reading stored"),
+        (t_a_push_with_no_readings_still_says_the_agent_was_here,
+         _w("    if not _HA_WORD.fullmatch(ha):", "    if False:"),
+         "arbitrary text from the Pi kept in the status"),
+        (t_a_held_counter_is_not_water_flowing,
+         _w("and g != (0.0 if prev is None else prev) and g > 0:", "and g > 0:"),
+         "a held counter re-reported read as a drain in progress"),
+        (t_the_valve_opening_is_dated_by_its_first_open_row,
+         _w("            since = since or t", "            since = t"),
+         "a valve opening dated by its latest open row"),
+        (t_the_home_assistant_client_can_only_read,
+         _h('        if not ENTITY.fullmatch(entity or ""):', "        if False:"),
+         "an entity name bent into another path"),
+        (t_the_token_never_reaches_the_log,
+         _h('            self.log(f"meters: could not read Home Assistant ({ha})")',
+            '            self.log(f"meters: could not read Home Assistant ({ha}) {self.ha.__dict__}")'),
+         "the client, token and all, written into the journal"),
+        (t_a_meter_read_is_pushed_on_a_change_and_hourly,
+         _h("        due = fp != self.last or self.clock() - self.pushed_at >= RESEND_EVERY",
+            "        due = fp != self.last"),
+         "the hourly push that says the reader is alive, dropped"),
+        (t_a_drain_left_open_is_said_at_once_and_again_hourly,
+         _w("        if open_for >= dt.timedelta(hours=open_h):",
+            "        if open_for >= dt.timedelta(hours=open_h * 8):"),
+         "a drain open for hours not said"),
+        (t_a_drain_left_open_is_said_at_once_and_again_hourly,
+         _wa("        if told and now - told < p[\"remind\"] and not force:",
+             "        if told and not force:"),
+         "a drain still open never said again"),
+        (t_an_open_valve_with_nothing_counted_is_said,
+         _w("                not counted_since(rows, \"drain\", since):",
+            "                False:"),
+         "an open valve with nothing counted taken as a drain"),
+        (t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is,
+         _w("    if agent_ok and got and now - got >= dt.timedelta(hours=READER_STALE_H):",
+            "    if agent_ok and got and now - got >= dt.timedelta(0):"),
+         "an idle meter called a stopped reader"),
+        (t_home_assistant_down_is_said_after_an_hour_not_at_once,
+         _wa("        if now - began < p[\"after\"] and not force:", "        if False:"),
+         "a Home Assistant restart said as an outage"),
+        (t_home_assistant_down_is_said_after_an_hour_not_at_once,
+         _wa("        if not rec.get(\"told\"):\n            continue", "        if False:\n            continue"),
+         "an end said of a problem nobody was told of"),
+        (t_a_low_valve_battery_is_critical_and_a_meters_is_not,
+         _w('"severity": "critical" if role == "valve" else "info",',
+            '"severity": "info",'),
+         "the valve's flat battery said as a notice"),
+        (t_the_meters_card_judges_the_reader_not_the_water,
+         _c('    if "meter_reader" in found:', '    if False:'),
+         "a reader that stopped pushing shown as working"),
+        (t_meter_settings_say_what_is_wrong_and_nothing_set_is_fine,
+         _h("        why = endpoint_problem(base)", "        why = None"),
+         "a Bearer token sent in clear text to the internet"),
+    ])
+
+
+_register()

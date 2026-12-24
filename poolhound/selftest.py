@@ -353,6 +353,9 @@ def t_access():
             # What the panel and AqualinkD run by themselves: a read, for the
             # same readers as the scheduler's own list.
             "/api/panel-schedules": "view",
+            # Whether the drain valve is open: what the drain card shows, to
+            # everybody who can see the card. Opening it is /api/control.
+            "/api/drain": "view",
             "/api/settings": "admin", "/api/credential": "admin",
             "/api/credential/import": "admin", "/api/notify-test": "admin",
             # Pausing email silences every household member's alerts, so it

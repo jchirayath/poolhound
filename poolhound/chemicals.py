@@ -206,6 +206,28 @@ CHEMICALS = {
                   "the water, which only the next lab result can say. The dose "
                   "is logged so the drop can be attributed to it.",
         effects=lambda floz, pct, V, ta=90.0: {}),
+    "sequestrant": dict(
+        label="Metal sequestrant",
+        phase="liquid", default_pct=100.0, pct_choices=[100.0],
+        pct_label="as sold",
+        blurb="Binds dissolved copper and iron so they stay in solution instead "
+              "of plating out as blue-green or brown stains. It does not remove "
+              "the metal, and chlorine and the salt cell break it down, so it "
+              "is a course of doses rather than one: the starting dose, then "
+              "the label's maintenance dose until a lab reads the metal low.",
+        # NO PREDICTED EFFECT, for nophos's reason and one more: a sequestrant
+        # does not lower the copper a test reads at all. It holds the metal
+        # out of the stain, and the reading stays where it was. A coefficient
+        # here would predict a drop that will not show up in any lab result.
+        no_effect="a sequestrant does not lower the copper or iron a test "
+                  "reads; it keeps them from staining. Only draining or a "
+                  "metal-absorbing pad takes them out.",
+        # THE STARTING DOSE, per 10,000 gallons, in fluid ounces: one quart is
+        # what the common products print for a first treatment (some stretch a
+        # quart to 20,000 gallons). Brands differ, so every place that shows it
+        # also says to follow the bottle.
+        label_rate=32.0,
+        effects=lambda floz, pct, V, ta=90.0: {}),
     "salt": dict(
         label="Pool salt", phase="solid", default_pct=100.0,
         pct_choices=[100.0], pct_label="purity",
@@ -360,6 +382,7 @@ SOLD_AS = {
     "cya":        ("Stabiliser", "Stabilizer", "Conditioner", "cyanuric acid"),
     "cya_liquid": ("Instant Conditioner", "liquid stabiliser", "liquid conditioner"),
     "nophos":     ("NoPHOS", "phosphate remover"),
+    "sequestrant": ("metal sequestrant", "stain and scale", "metal and stain control"),
     "salt":       ("pool salt", "sodium chloride"),
 }
 
@@ -395,6 +418,10 @@ REFERENCE_PRICES = {
                    "source": "Leslie's, 1 gallon for $39.99"},
     "nophos":     {"price": 50.46, "unit": "gal",
                    "source": "Leslie's, 3 L for $39.99"},
+    # Read in December 2026, after the rest: 1 L is 0.2642 gal.
+    "sequestrant": {"price": 121.08, "unit": "gal",
+                    "source": "Leslie's NoMetal Metal Stain Remover, 1 L for $31.99 "
+                              "(December 2026)"},
     "salt":       {"price": 0.20, "unit": "lb",
                    "source": "Home Depot and Lowe's, 40 lb for $7.98"},
 }
@@ -406,7 +433,7 @@ SHORT_NAMES = {
     "acid": "Muriatic acid", "chlorine": "Liquid chlorine", "shock": "Shock",
     "bicarb": "Baking Soda/Alkalinity Up", "soda_ash": "Soda ash",
     "calcium": "Calcium", "cya": "Stabiliser", "cya_liquid": "Liquid stabiliser",
-    "nophos": "NoPHOS", "salt": "Pool salt",
+    "nophos": "NoPHOS", "sequestrant": "Sequestrant", "salt": "Pool salt",
 }
 
 
@@ -466,6 +493,16 @@ def amount_for(chem, measure, delta, gallons, pct=None, ta=90.0):
     if not one:
         return None
     return delta / one
+
+def label_dose(chem, gallons):
+    """The dose the bottle prints for this pool, in the chemical's base unit,
+    for a product whose effect cannot be predicted but whose label still says
+    how much to pour (`label_rate`, per 10,000 gallons). None where the entry
+    declares no rate, or the volume is unknown."""
+    rate = CHEMICALS[chem].get("label_rate")
+    if rate is None or not gallons:
+        return None
+    return rate * gallons / 10000.0
 
 def _assert_linear():
     """Doubling a dose doubles its effect — the property amount_for() inverts."""

@@ -23,6 +23,8 @@ documents are:
   chapter by chapter, each verdict marked *gated* / *driven* / *read* by the
   evidence behind it, with six gaps ranked. **[SECURITY.md](SECURITY.md)** is
   the reporting policy and the fix-time commitments.
+- **[TODO.md](TODO.md)** — work agreed and not yet started, each item with
+  what is known and what must be answered before building.
 - **[docs/AGENT-PROTOCOL.md](docs/AGENT-PROTOCOL.md)** — why the Pi connects
   outward, the two channels, delivery semantics, and how the agent is kept
   alive.
@@ -331,6 +333,20 @@ drops and field overrides applied by the loaders in `render.build()`, once, at
 the point everything else reads from. A logged DOSE is different and is edited in
 place: that row is our record of something we did, and nothing will put a wrong
 amount back.
+
+**A mailed WaterGuru result is dated by its REPORT, not its sample.** The
+API gives `labResultsTime`, the day the lab answered, and no sample date; the
+water was posted days earlier. Stored as the report day, a result sampled on
+18 Dec outranked the 23 Dec pod in `best_lab()` and showed TA 91 as current
+when the pool was nearer 78. `corrections.apply()` places every mailed row
+(one carrying salt, phosphates, copper or iron) on its sample day: the one the
+owner recorded as a `sampled` correction from the Collection tab, the day
+they pressed **Posted a sample** (a `posted` entry with no `measured`; each
+result claims the earliest unclaimed posting at or before it), or an
+estimate `MAIL_LAG_DAYS` earlier, marked `sample_dated=estimated`. The
+report stamp is kept in `result_at` and stays the key corrections and the
+collector's dedup use. The pod's cassette rows are dated by their own
+`measureTime` and are never moved.
 
 **Never truncate without saying so.** The data tables showed the last 40 rows of
 394 with no way to reach the rest and nothing admitting it. A reader cannot ask

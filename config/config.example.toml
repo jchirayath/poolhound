@@ -201,6 +201,7 @@ site = "site"             # generated dashboard; never committed
 # cya_per_lb         = 5.00
 # cya_liquid_per_gal = 39.99
 # nophos_per_gal     = 50.46
+# sequestrant_per_gal = 121.08
 # salt_per_lb        = 0.20
 
 # ---------------------------------------------------------------------- stock
@@ -429,3 +430,13 @@ site = "site"             # generated dashboard; never committed
 #                              # freeze alarm reads it. 0: Home only
 # [anomaly.sensor_range]       # info: a physically impossible reading
 # enabled = true
+
+# The water meters and the drain valve (docs/WATER-METERS.md). The meters
+# themselves are set on the Pi by install-pi.sh; these are the server's
+# judgements about them, all optional.
+# [meters]
+# drain_open_h = 2             # alert when the drain valve stays open longer
+# surface_sqft = 600           # the water's surface, for rain into gallons;
+#                              # unset: the outline saved on the Volume tab
+# drain_gpm = 3.17             # used only until a drain has been measured
+# heavy_rain_in = 1.0          # net rain since the last drain that is emailed

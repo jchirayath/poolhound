@@ -339,10 +339,15 @@ def weather_rows():
     for back in range(DAYS, 0, -1):
         d = today - dt.timedelta(days=back)
         n = DAYS - back
-        wet = n in (9, 10, 31)
+        # A third wet spell in the last week, so the Pool drain card has rain
+        # to size a drain for: the suggestion counts only the ended days since
+        # the last drain, and no further back than a week.
+        wet = n in (9, 10, 31, 41, 42)
         cloud = R.uniform(70, 100) if wet else max(0.0, R.gauss(18, 16))
         sun = max(2.0, (23.5 - 0.08 * n) * (1 - 0.0072 * cloud) + R.gauss(0, 0.6))
         rain = round(R.uniform(0.08, 0.6), 2) if wet else 0.0
+        if n in (41, 42):              # a storm: worth a drain, net of evaporation
+            rain = 1.15 if n == 41 else 0.7
         hi = 84 - 0.25 * n + R.gauss(0, 3) - (6 if wet else 0)
         lo = hi - R.uniform(14, 20)
         provisional = back <= 5
@@ -367,6 +372,34 @@ def weather_rows():
 # Synthetic, and stated as such: a location already at the precision weather.py
 # sends, so the Collection card's "Sends" line shows exactly this pair.
 DEMO_LAT, DEMO_LON = 36.0, -120.0
+
+
+def meter_rows():
+    """Two finished drains through the valve and the drain meter.
+
+    Each reading is put through water.validate(), the function the server's
+    meter route stores with, so the rows are the shape a live install holds:
+    the valve's open and close, and the meter's run counter climbing every
+    few minutes in litres and holding its last figure afterwards. The two
+    runs give the card a MEASURED rate, about the 12 L/min this pool's own
+    drain was calibrated at, rather than a setting.
+    """
+    from poolhound import water as W
+    out = []
+
+    def rd(t, role, raw, unit="", battery=""):
+        stamp = t.astimezone().isoformat(timespec="seconds")
+        out.append({**W.validate({"role": role, "ts": stamp, "raw": raw,
+                                  "unit": unit, "battery": battery}, NOW),
+                    "read_at": stamp})
+
+    for back, minutes, lpm in ((26, 60, 12.1), (18, 45, 11.9)):
+        o = (NOW - dt.timedelta(days=back)).replace(hour=10, minute=5, second=0)
+        rd(o, "valve", "on", battery=88)
+        for m in range(5, minutes + 1, 5):
+            rd(o + dt.timedelta(minutes=m), "drain", f"{lpm * m:.1f}", "L", 96)
+        rd(o + dt.timedelta(minutes=minutes, seconds=4), "valve", "off", battery=88)
+    return out
 
 
 def run_rows():
@@ -539,6 +572,8 @@ def main():
     from poolhound import runlog as RL
     w(os.path.join(data, RL.FILE), RL.COLS, run_rows())
     w(os.path.join(data, WX.FILE), WX.COLS, wx)
+    from poolhound import water as WM
+    w(os.path.join(data, WM.FILE), WM.COLS, meter_rows())
 
     cfg = os.path.join(root, "config.toml")
     with open(cfg, "w") as f:
@@ -550,7 +585,8 @@ def main():
                 '[power]\nkwh_cost = 0.31\n\n'
                 f'[weather]\nlatitude = {DEMO_LAT}\nlongitude = {DEMO_LON}\n\n'
                 '[circuits]\nAux_1 = "Pool light"\nAux_2 = "Sheer descent"\n'
-                'Aux_3 = "Spa light"\n')
+                'Aux_3 = "Spa light"\n\n'
+                '[meters]\nsurface_sqft = 640\n')
     print(f"  {os.path.basename(cfg):18} written")
     print()
     print("  render it with:")

@@ -298,7 +298,8 @@ PRICE_SETTINGS = {"acid": "acid_per_gal", "chlorine": "chlorine_per_gal",
                   "shock": "shock_per_lb", "bicarb": "bicarb_per_lb",
                   "soda_ash": "soda_ash_per_lb", "calcium": "calcium_per_lb",
                   "cya": "cya_per_lb", "cya_liquid": "cya_liquid_per_gal",
-                  "nophos": "nophos_per_gal", "salt": "salt_per_lb"}
+                  "nophos": "nophos_per_gal", "sequestrant": "sequestrant_per_gal",
+                  "salt": "salt_per_lb"}
 
 
 def chemical_price(chem, cfg=None):
@@ -435,6 +436,10 @@ DURABLE_FILES = HISTORY_FILES + (
     # judged by this record when it fires; restored without it, those
     # schedules would be withdrawn before their authors next visited.
     "access-roles.json",
+    # The water meters and the drain valve, as the agent read them off Home
+    # Assistant (water.py). Nothing re-measures a drain, and Home Assistant's
+    # own history goes back only to when its integration was added.
+    "meters.csv",
 )
 
 # EVERY OTHER FILE A WRITER NAMES, AND WHY A BACKUP LEAVES IT OUT. Decided one
@@ -444,6 +449,8 @@ NOT_BACKED_UP = {
     "panel_schedules.json": "a snapshot of the panel's own programs; the Pi "
                             "sends it again on every change and reconnect",
     "ask-budget.json": "an hour's spending window; unreadable state fails open",
+    "meters-status.json": "the agent's last meter push; it is rewritten on "
+                          "every push, hourly at the least",
     "sync_state.json": "a runtime fingerprint the next sync recomputes",
     ".watch-state.json": "what has been alerted; a restored copy would replay "
                          "or suppress alerts, and losing it re-alerts once",

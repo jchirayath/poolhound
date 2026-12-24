@@ -218,6 +218,18 @@
   <div class="card">@@calcium@@</div>
 </section>
 
+<section id="volume-from-doses">
+  <h2>How much water the doses say is in the pool</h2>
+  <p class="sub">Every logged dose is a test of the volume in Settings: the same
+  amount moves a small pool further than a large one. Each row is the change
+  between two results from the <b>same</b> instrument with a dose in between,
+  set against what that dose should have done at the configured volume. A fit
+  across all of them, with each measure's own drift and rain taken out, says
+  how much water the doses actually landed in, and how sure it is. Nothing
+  here changes the volume; if you believe it, enter it in Settings.</p>
+  <div class="card">@@volume_fit@@</div>
+</section>
+
 <section id="two-instruments">
   <h2>What changed between the last two lab results</h2>
   <p class="sub">The two most recent lab results, side by side. A difference here
@@ -2579,6 +2591,49 @@ document.addEventListener('click', function (e) {
   });
 })();
 
+/* ------------------------------------------- when a mailed sample was taken ---
+   A sample date is a correction of its own kind, through the same route, so
+   it is append-only, carries who recorded it, and is applied on every read. */
+(function () {
+  var msg = document.getElementById('samp-msg');
+  if (!msg) return;
+  function send(body) {
+    if (!API) { msg.textContent = 'Needs the write API.'; msg.className = 'fmsg bad'; return; }
+    msg.textContent = 'recording…'; msg.className = 'fmsg';
+    fetch('/api/lab-correction', {method: 'POST', headers: postHeaders(),
+                                  body: JSON.stringify(body)})
+      .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
+      .then(function (res) {
+        if (!res.ok) throw new Error(res.j.error || 'refused');
+        if (wroteOk(msg, res.j, 'recorded')) {
+          setTimeout(function () { location.reload(); }, 900);
+        }
+      })
+      .catch(function (e) { msg.textContent = String(e.message || e); msg.className = 'fmsg bad'; });
+  }
+  /* TODAY IS THE BROWSER'S, not the render's: cron renders every six hours,
+     so a default written into the page could be yesterday. */
+  var day = document.getElementById('samp-posted-day');
+  if (day) {
+    var n = new Date(), p = function (x) { return (x < 10 ? '0' : '') + x; };
+    day.value = day.max = n.getFullYear() + '-' + p(n.getMonth() + 1) + '-' + p(n.getDate());
+    document.getElementById('samp-posted').addEventListener('click', function () {
+      if (!day.value) { msg.textContent = 'Which day did it go in the post?'; msg.className = 'fmsg bad'; return; }
+      send({source: 'lab', measured: '', action: 'posted', value: day.value,
+            note: 'posted a WaterGuru sample'});
+    });
+  }
+  document.querySelectorAll('[data-samp-save]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var tr = b.closest('[data-result]');
+      var d = tr.querySelector('[data-samp-date]').value;
+      if (!d) { msg.textContent = 'Which day was the sample taken?'; msg.className = 'fmsg bad'; return; }
+      send({source: 'lab', measured: tr.dataset.result, action: 'sampled', value: d,
+            note: 'sample date for a mailed result'});
+    });
+  });
+})();
+
 /* --------------------------------------------------------- editing a dose ---
    Unlike a lab result this row is OUR record of something we did, so it is
    edited in place: nothing will put a wrong amount back. Clicking Edit loads
@@ -4639,6 +4694,156 @@ var Detect = (function () {
     if (!confirm(off.dataset.confirm)) return;
     send({action: 'all_off'}, msgEl, 'all off');
   });
+
+  /* ---- the pool drain -----------------------------------------------------
+     Not a panel circuit: the drain valve, through the Pi and Home Assistant
+     (havalve.py). Whether it is open is fetched, never rendered, for the
+     reason the agent banner is. The buttons are live only where the Pi has
+     said it can open the valve; the role latch keeps them off for a `view`
+     reader whatever this says, and the agent refuses regardless. */
+  (function () {
+    var card = document.getElementById('drain-card');
+    if (!card) return;
+    var st = document.getElementById('drain-state');
+    var dmsg = document.getElementById('drain-msg');
+    var input = document.getElementById('drain-min');
+    var openB = document.getElementById('drain-open');
+    var closeB = document.getElementById('drain-close');
+    var max = Number(card.dataset.max);
+    var gpm = Number(card.dataset.gpm) || 0;
+    var last = null;
+    /* A press the Pi has not answered yet: what was sent, and the state the
+       valve must report before the line under the buttons may say so. The
+       press's own answer is "sent" and nothing reads the command again, so
+       it is the valve's state -- the only evidence that anything moved --
+       that replaces it. 2026-12-23: the line said "waiting for the Pi" for
+       good, while the valve opened, ran and shut beside it. */
+    var awaiting = null;
+    /* The open this page reported, so the line under the buttons can follow
+       it to the valve shutting -- 2026-12-23 it still said "reports it open"
+       beside "Closed." -- and the run's length can be said with the
+       minutes gone. Only a run started HERE has a known length: one opened
+       from the valve's own app has none, and gets none invented. */
+    var running = null;
+
+    function show(j) {
+      last = j;
+      /* The state must be NEW, not merely the one asked for: a second open
+         of a valve already open would otherwise be "reported" before the Pi
+         had touched it. */
+      if (awaiting && j.state === awaiting.state &&
+          j.state + '|' + j.since !== awaiting.from) {
+        say(dmsg, awaiting.what + ' — the valve reports it ' + j.state, 'ok');
+        running = j.state === 'open'
+          ? {what: awaiting.what, min: awaiting.min, since: j.since} : null;
+        awaiting = null;
+      } else if (running && j.state === 'closed') {
+        say(dmsg, running.what + ' — done, the valve has shut', 'ok');
+        running = null;
+      }
+      var ofMin = running && running.since === j.since ? running.min : null;
+      /* ADMIN ONLY: access.ACTION_NEEDS. The server refuses anybody else;
+         this only stops the buttons looking live for them. */
+      var admin = ROLE === card.dataset.need;
+      var can = j.control === true && admin, t;
+      if (!j.configured) {
+        t = 'The drain valve is not connected to poolhound yet, so it cannot ' +
+            'be opened from here.';
+      } else if (j.state === 'open') {
+        /* open_min is how long it has BEEN open, not the run asked for:
+           "Open for 0 min" read as a run of nothing. */
+        t = (j.open_min
+              ? 'Open ' + j.open_min + ' min' + (ofMin ? ' of ' + ofMin : '')
+              : 'Opened under a minute ago' + (ofMin ? ', for ' + ofMin + ' min' : '')) +
+            (j.run_gal !== null && j.run_gal !== undefined
+              ? ', ' + j.run_gal + ' gal so far' : '') + '.';
+      } else if (j.state === 'closed') {
+        t = 'Closed.';
+      } else {
+        t = 'Home Assistant has not reported the valve yet.';
+      }
+      if (j.configured && j.control !== true) {
+        t += ' The Pi is not set up to open the valve, so these buttons are off.';
+      } else if (j.configured && !admin) {
+        t += ' Opening the drain needs ' + card.dataset.need + ' access.';
+      }
+      st.textContent = t;
+      openB.disabled = !can;
+      closeB.disabled = !can;
+    }
+
+    /* HOW OFTEN TO ASK. Every 20 s while nothing is happening; every
+       FAST_MS while a press is waiting on the Pi or the valve is open, so the
+       card follows a run to within a few seconds -- 2026-12-23 it showed the
+       open 14 s and the close 19 s after the server already knew. One timer,
+       rescheduled after each answer, so a press never stacks a second loop. */
+    var IDLE_MS = 20000, FAST_MS = 3000, timer = null;
+    function next(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(poll, ms);
+    }
+    function busy() {
+      return !!awaiting || !!(last && last.state === 'open');
+    }
+
+    function poll() {
+      fetch('/api/drain', {cache: 'no-store'})
+        .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
+        .then(show)
+        .catch(function () {
+          /* Said, not left at "asking": a page that never finishes asking
+             reads as a valve nobody knows the state of, which is true. */
+          st.textContent = 'Could not ask whether the valve is open; trying again.';
+        })
+        .then(function () { next(busy() ? FAST_MS : IDLE_MS); });
+    }
+
+    function go(minutes) {
+      if (!API) { say(dmsg, 'Needs the write API.', 'bad'); return; }
+      say(dmsg, minutes ? 'opening…' : 'closing…');
+      fetch('/api/control', {method: 'POST', headers: postHeaders(),
+            body: JSON.stringify({action: 'drain', device: card.dataset.drainDevice,
+                                  value: minutes})})
+        .then(function (r) { return r.json().then(function (j) { return {ok: r.ok, j: j}; }); })
+        .then(function (res) {
+          if (!res.ok) throw new Error(res.j.error || 'refused');
+          var j = res.j, r2 = j.result || {};
+          /* Sent is not done: only the valve's own state, read back by the
+             Pi, says it moved. */
+          awaiting = null;
+          running = null;
+          if (j.pending) {
+            say(dmsg, j.what + ' — sent, waiting for the Pi', '');
+            awaiting = {what: j.what, state: minutes ? 'open' : 'closed', min: minutes,
+                        from: last ? last.state + '|' + last.since : ''};
+          }
+          else if (r2.ok) say(dmsg, j.what + ' — ' + (r2.detail || 'done'), 'ok');
+          else say(dmsg, r2.refused || r2.error || 'the Pi did not do it', 'bad');
+          next(1000);
+          if (window.reloadHistory) window.reloadHistory();
+        })
+        .catch(function (e) { say(dmsg, String(e.message || e), 'bad'); });
+    }
+
+    openB.addEventListener('click', function () {
+      var v = input.value.trim(), m = Number(v);
+      if (v === '' || !(m >= 1 && m <= max) || Math.floor(m) !== m) {
+        say(dmsg, 'Give a whole number of minutes, 1 to ' + max + '.', 'bad');
+        input.focus();
+        return;
+      }
+      var gal = gpm ? ', about ' + Math.round(m * gpm) + ' gal' : '';
+      if (!confirm('Open the pool drain for ' + m + ' min' + gal + '?\n\n' +
+                   'The valve\'s own timer closes it after that.')) return;
+      go(m);
+    });
+    closeB.addEventListener('click', function () { go(0); });
+
+    /* Who this is arrives with /api/health, which may answer after the
+       first poll; redraw on it rather than wait twenty seconds. */
+    onHealth(function () { if (last) show(last); });
+    poll();
+  })();
 
 
   /* ---- live agent presence ----------------------------------------------

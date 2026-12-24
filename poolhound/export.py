@@ -44,6 +44,9 @@ FILE_NEEDS = {
     "chemicals.csv":   "operate",  # what was added, and who added it
     "maintenance.csv": "operate",  # what was cleaned, and who said so
     "pool_shape.json": "operate",
+    # The household's water: drains and fills, as the meters counted them.
+    # Private like Home, which is where it will be shown.
+    "meters.csv":      "view",
     "audit.csv":       "admin",    # who changed what, including credentials
 }
 
@@ -61,6 +64,7 @@ EXPORTABLE = {
     "maintenance.csv": "Filter and cell cleanings, plumbing changes and pod batteries marked",
     "wg_targets.csv":  "WaterGuru's own target ranges",
     "weather.csv":     "Daily weather at the pool, from Open-Meteo",
+    "meters.csv":      "Water meters and the drain valve, as Home Assistant reported them",
     # NOT a CSV, and the only artefact in here the owner made by hand rather
     # than collected. Twenty minutes of tracing an outline over a photograph,
     # with its scale point, depth model, ledge and bench -- on the tab whose

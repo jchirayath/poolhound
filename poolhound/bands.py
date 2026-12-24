@@ -54,6 +54,13 @@ def targets(lab, sanitiser=None, sanitiser_note=""):
         "ta":      ta,
         "cya":     (30, 50, 80),
         "ch":      ch,
+        # Copper has no floor and no aim: a pool wants none. The ceiling is
+        # where staining starts -- about 0.3 ppm on plaster, and lower where
+        # the pH runs high, because copper comes out of solution as pH rises.
+        # A salt pool has no copper of its own, so a reading over it is
+        # something dissolving (a heater's exchanger) or something added (a
+        # copper algaecide), and the band exists to say so before the stain.
+        "copper":  (0.0, 0.0, 0.3),
     }
 
 

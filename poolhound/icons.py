@@ -51,6 +51,8 @@ _PATHS = {
     "download":  "M12 4v10M8 11l4 4 4-4M4 19h16",
     "shield":    "M12 3l8 3v6c0 4.5-3.3 7.8-8 9-4.7-1.2-8-4.5-8-9V6z",
     "wrench":    "M15 3a5 5 0 00-4.6 7L3 17.4V21h3.6l7.4-7.4A5 5 0 1015 3z",
+    # A meter dial: the water meters and the drain valve on the landing page.
+    "meter":     "M12 21a8.5 8.5 0 100-17 8.5 8.5 0 000 17zM12 12.5l4-3.5M7.5 16h9M12 2v2",
 }
 
 def icon(name, size=16, cls=""):
@@ -70,6 +72,7 @@ SECTION_ICONS = [
     ("trend",                 "chart"),
     ("lab history",           "beaker"),
     ("calcium and rain",      "drop"),
+    ("how much water",        "beaker"),
     ("what changed",          "scale"),
     ("two instruments",       "scale"),
     ("what the pool did",     "clock"),
@@ -118,6 +121,7 @@ SECTION_ICONS = [
     ("circuits",              "plug"),
     ("setpoints",             "sliders"),
     ("everything off",        "alert"),
+    ("pool drain",            "drop"),
     ("what has been switched", "clock"),
     ("scheduled, and switched", "clock"),
     ("programmed on the panel", "clock"),
@@ -152,6 +156,7 @@ SECTION_ICONS = [
     ("three pieces",            "shapes"),
     ("what poolhound is",       "drop"),
     ("what you can do with it", "sliders"),
+    ("water in, water out",     "meter"),
     ("what it reads",           "gauge"),
     ("what it looks like",      "camera"),
     ("what you can use here",   "spark"),

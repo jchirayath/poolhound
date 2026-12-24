@@ -341,6 +341,7 @@ is kept rather than joined by a second mount.
 | `Dockerfile` | python:3.12-slim; slim not alpine because `cryptography` has no musl wheel |
 | `requirements.in` | what the image installs on purpose, and why; the source the lock is generated from |
 | `requirements.txt` | the LOCK: every package, transitives included, each with its sha256; the Dockerfile installs it with `--require-hashes`. Generated from `requirements.in` by the command at its top, never edited by hand |
+| `osv-scanner.toml` | the advisories the dependency scan accepts, each with its reason and an `ignoreUntil` date; read from beside `requirements.txt` by the deploy gate and the scheduled scan alike. An entry with no end date is a scan switched off |
 | `Dockerfile.gate` | the browser gate's image: the server image's base and first layer, the Playwright client and Chromium's headless shell. The deploy builds it on the server and runs `bin/render` and `bin/drive` in it before the new container replaces the old one |
 | `requirements-gate.in` | the gate image's installs: `requirements.in` at the lock's versions, plus the Playwright client |
 | `requirements-gate.txt` | the gate's LOCK, generated from `requirements-gate.in` the same way |

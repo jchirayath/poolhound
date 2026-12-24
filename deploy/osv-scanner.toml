@@ -1,0 +1,18 @@
+# Advisories the dependency gate accepts, each with why and until when.
+#
+# osv-scanner reads this file from beside deploy/requirements.txt, so the
+# deploy gate (bootstrap-server.sh) and the scheduled scan
+# (.github/workflows/supply-chain.yml) both honour it. Every entry EXPIRES:
+# an exception with no end date is a scan switched off for that package. When
+# a fixed release exists, upgrade and delete the entry; when the date passes,
+# the gate blocks again and the question is asked afresh.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-22T00:00:00Z
+reason = """Pillow <= 13.0.0: ImageMath integer divide and modulo (DIV_I, MOD_I
+in _imagingmath.c) raise SIGFPE on INT32_MIN / -1, reachable only by running
+ImageMath on a mode "I" image's pixels. poolhound never calls ImageMath: the
+photo route (pool_shape.py) opens, transposes, converts and resizes only. No
+fixed release existed when this was published (2026-12-21); accepted for a
+month, then upgrade or decide again."""

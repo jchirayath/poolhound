@@ -112,7 +112,17 @@ It asks for:
 - the server's address;
 - the agent token. On the server, `sudo cat deploy/agent.token` prints it;
   paste it in, and nothing is shown as you type;
-- the pool's time zone.
+- the pool's time zone;
+- **water meters, optional**: if you read a fill meter, a drain meter or a
+  drain valve through Home Assistant, its address, each one's entity id, the
+  unit they count in (`L` for a RESTMO, whatever Home Assistant's label says),
+  and a long-lived token. Make a Home Assistant user for poolhound that is not
+  an administrator, sign in as it and create the token under its profile.
+  That user can still switch devices, the drain valve included; poolhound only
+  reads with it, unless you also give the valve's run timer (a `number.`
+  entity, `..._watering_duration` on a Diivoo valve), which lets the Control
+  tab open the drain for a set number of minutes. Press Enter at the first
+  question to skip all of this.
 
 It checks that AqualinkD answers, creates a `poolhound` system user, writes
 `/etc/poolhound/` and installs and starts the agent. Within a minute or two
@@ -209,6 +219,7 @@ knowing. The same questions by hand:
 | The browser warns about the certificate, or the installer says "did not answer on https" | DNS does not point at this server yet, or port 80 is closed. Caddy keeps retrying, so fix it and wait a minute. |
 | "something else is listening on port 80" | Another web server is on the host. poolhound's own Caddy needs both ports, so stop that server. (Merging poolhound into a stack you already run is what the Azure deployment does; see [deploy/README.md](deploy/README.md#the-azure-deployment).) |
 | The Pi says the server "did not answer /api/health" | A typo in the address, or the server is not up yet. Check it in a browser from the Pi's network. |
+| The Collection tab says the water meters are `late` or `failed` | `journalctl -u poolhound-agent \| grep meters` says why: a setting it refused, a token Home Assistant no longer accepts, or a meter Home Assistant cannot see. Run `sudo ./deploy/install-pi.sh --reconfigure` to change the settings. |
 | The agent log says `401` | The token on the Pi does not match the server's. Run `sudo ./deploy/install-pi.sh --reconfigure` and paste it again. |
 | The agent log says it cannot reach AqualinkD | AqualinkD is not running or not on port 8000. Check `curl http://127.0.0.1:8000/api/devices` on the Pi. |
 | The pages load but nothing new arrives | The cron schedule is missing. Run `sudo ./deploy/install-cron.sh`. |

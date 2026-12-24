@@ -112,7 +112,9 @@ PURPOSE = [
      "Every dose figure multiplies through the volume, so a guess there is a "
      "wrong answer everywhere else. Trace a photograph of the pool or pick a "
      "stock shape, and get an uncertainty band instead of one confident "
-     "number. Pool and spa are measured separately."),
+     "number. Then every dose you log measures it again: what went in, set "
+     "against what the labs saw happen, says how much water it landed in. "
+     "Pool and spa are measured separately."),
 ]
 
 # The credit the first card's asterisk points at. Under the cards rather than
@@ -210,6 +212,18 @@ FIGURES = [
      "One tap sets a one-off schedule counted from now, on the pool's own clock: "
      "the filter pump off in two hours, a heater off in one, or everything off. "
      "It joins the schedule list, where it can be cancelled."),
+    # Also filled from the API (whether the valve is open is fetched), and
+    # taken by bin/screenshots against water.drain_state() over the demo
+    # pool's own metered drains.
+    ("drain-light.webp", "Pool drain", "control",
+     "The Pool drain card: a sentence giving the rain since the last drain, "
+     "less evaporation, in inches and gallons, and how many minutes to drain "
+     "for, split into two runs; the drain's measured rate; the valve reported "
+     "closed; and a minutes box with Open the drain and Close it now buttons.",
+     "After heavy rain, how long to open the drain: the rain since the last "
+     "drain, less what the air took back, over the pool's surface, at the "
+     "rate the drain meter measured. The valve's own timer is set and read "
+     "back first, so it shuts on time even if everything else goes away."),
     ("alerts-light.webp", "Alerts", "settings",
      "The Notifications list on Settings: a source stops reporting, chemistry "
      "that will not wait, daily status emails and equipment problems, each "
@@ -275,10 +289,47 @@ SOURCES = [
     ("beaker", "A counter test",
      "Results from carrying a sample in to a pool store, which measures things "
      "no daily sensor covers — alkalinity, cyanuric acid, calcium, salt."),
+    ("sun", "The weather",
+     "Rain, sun, evaporation and air temperature for the pool's location, one "
+     "row per ended day. Rain is how this pool loses calcium and gains water; "
+     "sun is what burns the chlorine."),
+    ("meter", "Water meters, optional",
+     "A meter on the fill line, one on the drain, and the drain valve, read "
+     "off Home Assistant by the same Pi. Each drain is counted in gallons "
+     "rather than guessed in inches, and its rate is measured."),
     ("drop", "What was actually poured in",
      "Every dose, logged with its strength and its amount. This is the half "
      "that makes the rest fittable: without knowing what went in, a change in "
      "the water is an observation rather than a measurement."),
+]
+
+
+# HOW LONG TO DRAIN, AS THE ARITHMETIC IT IS. The Pool drain card answers
+# one question -- the rain since the last drain needs how many minutes of an
+# open valve -- and the answer is four measured terms and one operation
+# each. Drawn as that chain rather than described, because a reader who can
+# see the terms can see which one is an estimate. The figures are not here:
+# water.suggestion() owns the window, the threshold and the rounding, and a
+# number typed into this sentence is a second copy of one of them.
+#
+# Each label carries its own operator in WORDS ("less", "over", "at"), so the
+# glyph between the tiles is decoration and is hidden from a screen reader.
+#
+# (icon, glyph before it, label, where the figure comes from)
+WATER_TERMS = [
+    ("drop", "", "Rain since the last drain",
+     "The weather model's, for the pool's location, over ended days only."),
+    ("sun", "\u2212", "less what the air took back",
+     "Evaporation from the same model. A drain that only replaces "
+     "what the sun was about to take is not worth opening."),
+    ("shapes", "\u00d7", "over the pool's surface",
+     "The outline saved on the Volume tab, or a setting. Inches of rain "
+     "become gallons."),
+    ("meter", "\u00f7", "at the drain's measured rate",
+     "The median of the drains the meter has counted, in gallons a minute. "
+     "Measured, because it is this pool's pipe."),
+    ("clock", "=", "minutes to open the drain",
+     "Rounded up, and split into runs when one would be too long."),
 ]
 
 
@@ -316,6 +367,20 @@ CAN_DO = [
      "circuits, scenes, schedules and salt cell output, pressed with the "
      "app's cooldowns and automatic offs, working with the server "
      "unreachable, and a list of every change and where it came from."),
+    ("drop", "Drain after heavy rain",
+     "Poolhound says how long the rain since the last drain needs, net "
+     "of evaporation, at the rate the drain meter measured, and opens the "
+     "valve for that long. Admins only, and the valve's own timer shuts it "
+     "whatever happens to the Pi or the server."),
+    ("meter", "Water in, water out, metered",
+     "The fill and drain meters and the drain valve, read every few minutes "
+     "and pushed out with the samples. A valve left open, a drain that counts "
+     "no water, a reader that stopped or a battery running low is an alert."),
+    ("shapes", "A volume your doses measure",
+     "Every logged dose is an experiment on the volume: the change it "
+     "predicted against the change the labs saw, with drift and rain taken "
+     "out. Fitted across all of them, it says how much water the chemistry "
+     "actually landed in, and how sure that is."),
     ("bell", "Alerts that reach a person",
      "A reading leaving safe limits, a source that has gone quiet, anything "
      "left running past the hours you set, an off that did not take, a stuck "
@@ -404,6 +469,17 @@ def panel(public=False):
     diagram = _arch_simple(idp="info-")
     glance = _arch_glance()
 
+    water = "".join(
+        f'''<li class="eq-term">{f'<span class="eq-op" aria-hidden="true">{op}</span>' if op else ''}
+      <span class="eq-ic">{icon(ic, 20)}</span>
+      <b>{html.escape(name)}</b>
+      <span class="eq-from">{html.escape(src)}</span>
+    </li>''' for ic, op, name, src in WATER_TERMS)
+
+    from .help import _tablink, _count
+    control = _tablink("control", "Control", public=public)
+    collection = _tablink("collection", "Collection", public=public)
+
     purposes = "".join(
         f'''<div class="card">
       <h3>{icon(ic, 17)}<span>{html.escape(head)}</span></h3>
@@ -428,6 +504,31 @@ def panel(public=False):
   for it.</p>
 </section>
 
+<section id="info-water">
+  <h2>Water in, water out</h2>
+  <p class="lede">Rain fills a pool and dilutes it: a heavy storm can add
+  hundreds of gallons of water with no calcium, alkalinity or salt in it. With
+  a meter on the drain and a valve poolhound can open, the answer to
+  &ldquo;how long should I drain for?&rdquo; is arithmetic on things that were
+  measured, and the drain is one press away: the Pool drain card on
+  {control}.</p>
+  <div class="showpiece eq-wrap">
+    <ol class="eq" aria-label="How long to drain, worked out">{water}</ol>
+    <p class="eq-note">The answer is the least the rain added: water running
+    off the deck is not in it, and the rain is a weather model&rsquo;s rather
+    than a gauge at the pool, so the card says both. Opening the drain is for
+    admins only. The valve&rsquo;s own timer is set to the minutes asked and
+    read back before it opens, so it shuts on time even if the Pi, Home
+    Assistant or the server goes away, and a valve left open too long is an
+    alert.</p>
+  </div>
+  <p class="sub">Each drain the meter counts is recorded in gallons rather
+  than guessed in inches, with the valve&rsquo;s own open and close around it,
+  and those runs are what the drain&rsquo;s rate is measured from. A drain
+  that counts no water while the valve is open, or a reader that has stopped,
+  is said by email, and on the water meters card on {collection}.</p>
+</section>
+
 <section id="info-control">
   <h2>What you can do with it</h2>
   <p class="sub">Once signed in, the panel's handheld remote becomes a page on
@@ -438,10 +539,10 @@ def panel(public=False):
 
 <section id="info-sources">
   <h2>What it reads</h2>
-  <p class="sub">Four sources, none of which agrees with the others all the
-  time. Where two instruments disagree that is recorded as a disagreement — it
-  is usually the pool having moved between the two dates — and neither is
-  quietly averaged away or called wrong.</p>
+  <p class="sub">{_count(len(SOURCES)).capitalize()} sources, and the water
+  ones do not always agree. Where two instruments disagree that is recorded as
+  a disagreement — it is usually the pool having moved between the two dates —
+  and neither is quietly averaged away or called wrong.</p>
   <div class="srcgrid">{sources}</div>
 </section>
 
@@ -486,8 +587,9 @@ def panel(public=False):
     <li><b>Somewhere to serve it:</b> any Linux machine with Docker, at home or
       rented. One command installs the site, asks four questions, and keeps the
       answers.</li>
-    <li><b>Optional:</b> a WaterGuru pod, Leslie's test results, and an AI
-      provider for questions. Each is a login added later; none is needed.</li>
+    <li><b>Optional:</b> a WaterGuru pod, Leslie's test results, an AI
+      provider for questions, and water meters with a drain valve that Home
+      Assistant can already see. Each is added later; none is needed.</li>
   </ul>
   <p class="sub">It is free and open source. <code>DEPLOY.md</code> in the
   <a class="ext" href="{REPO}" target="_blank" rel="noopener noreferrer">source

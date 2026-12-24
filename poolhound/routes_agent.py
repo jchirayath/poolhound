@@ -50,6 +50,14 @@ def schedules(h, body):
     return _prog.ingest(body, config.load())
 
 
+def meter(h, body):
+    """POST /api/agent/meter: the water meters and the drain valve, as read."""
+    # Off Home Assistant on the Pi (docs/WATER-METERS.md). Nothing here
+    # renders: Phase 1 stores, and nothing on either page reads meters.csv yet.
+    from . import water
+    return water.ingest(body, config.load())
+
+
 def ack(h, body):
     """POST /api/agent/ack: what the agent did with one command."""
     # AN ACK NAMES A COMMAND, OR IT IS NOT AN ACK.
@@ -97,4 +105,5 @@ ROUTES = {
     "/api/agent/sync": sync,
     "/api/agent/schedules": schedules,
     "/api/agent/ack": ack,
+    "/api/agent/meter": meter,
 }

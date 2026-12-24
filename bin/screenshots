@@ -401,6 +401,60 @@ def _alerts_shot(browser, page_path, out):
     return ALERTS_STEM, _shrink(dest), _card(dest, os.path.join(CARDS, ALERTS_STEM + CARD_EXT))
 
 
+# THE POOL DRAIN CARD, from the Control tab. The suggestion is rendered from
+# the demo pool's weather and its two metered drains; whether the valve is
+# open is fetched from /api/drain, so that answer comes from water.drain_state()
+# over the same rows -- the function the route calls -- with a status saying
+# the Pi can open the valve, which is the ordinary state of an install that
+# has one. Clipped from the section's heading to the bottom of its card.
+DRAIN_STEM = "drain-light"
+
+
+def _drain_shot(browser, site, data, out):
+    import csv
+    import json
+    from urllib.parse import urlsplit
+    from poolhound import water as W
+    with open(os.path.join(data, W.FILE), newline="") as f:
+        rows = list(csv.DictReader(f))
+    st = {"control": True, "received_at": rows[-1]["read_at"] if rows else None}
+    api = {"/api/health": {"token": "screenshot-not-a-token", "role": "admin"},
+           "/api/drain": W.drain_state(rows, st)}
+
+    def answer(route):
+        u = urlsplit(route.request.url)
+        if f"{u.scheme}://{u.netloc}" != SCENES_ORIGIN or route.request.method != "GET":
+            return route.abort()
+        if u.path in api:
+            return route.fulfill(status=200, content_type="application/json",
+                                 body=json.dumps(api[u.path]))
+        f = os.path.realpath(os.path.join(site, u.path.lstrip("/")))
+        if f.startswith(os.path.realpath(site) + os.sep) and os.path.isfile(f):
+            return route.fulfill(status=200, path=f)
+        return route.abort()
+
+    pg = browser.new_page(viewport={"width": WIDTH, "height": 1400},
+                          color_scheme="light", device_scale_factor=SCALE)
+    pg.add_init_script("window.WebSocket = function () {"
+                       " throw new Error('no live feed in a screenshot'); };")
+    pg.route("**/*", answer)
+    pg.goto(SCENES_ORIGIN + "/admin.html#ctl-drain", wait_until="networkidle")
+    pg.wait_for_function("() => !/Asking/.test("
+                         "document.getElementById('drain-state').textContent)")
+    pg.wait_for_timeout(350)
+    box = pg.evaluate("""() => {
+        const s = document.getElementById('ctl-drain');
+        const a = s.querySelector('h2').getBoundingClientRect();
+        const b = document.getElementById('drain-card').getBoundingClientRect();
+        return {x: b.left - 14, y: a.top + scrollY - 14,
+                width: b.width + 28, height: b.bottom - a.top + 28};
+    }""")
+    dest = os.path.join(out, f"{DRAIN_STEM}.png")
+    pg.screenshot(path=dest, full_page=True, clip=box)
+    pg.close()
+    return DRAIN_STEM, _shrink(dest), _card(dest, os.path.join(CARDS, DRAIN_STEM + CARD_EXT))
+
+
 GLANCE_STEM = "glance"
 
 
@@ -520,6 +574,7 @@ def main():
             taken.append((stem, size, card))
             taken.extend(_scenes_shot(browser, site, data, out))
             taken.append(_alerts_shot(browser, page_path, out))
+            taken.append(_drain_shot(browser, site, data, out))
             taken.append(_glance(browser, page_path, out))
             browser.close()
         for stem, size, card in taken:

@@ -234,6 +234,8 @@
 			path /api/schedule /api/schedule/delete /api/schedules
 			# What the panel and AqualinkD will run, and when: the house's routine.
 			path /api/panel-schedules
+			# Whether the drain valve is open, and how much has drained.
+			path /api/drain
 			# Scenes: one tap that presses several controls, and the list of them.
 			path /api/scene /api/scene/delete /api/scenes
 			# The whole pool history, as files. Read-only, but it is the most

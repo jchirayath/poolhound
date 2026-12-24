@@ -182,10 +182,11 @@ def save_correction(data, cfg, who):
     action = _s(data.get("action")).strip()
     if src not in CORR.SOURCES:
         return None, f"unknown source {src!r}"
-    if not measured:
+    if action not in CORR.ACTIONS:
+        return None, "action must be one of " + ", ".join(CORR.ACTIONS)
+    # A posting names no reading: the result it belongs to has not arrived.
+    if not measured and action != "posted":
         return None, "which reading? a measured timestamp is needed"
-    if action not in ("drop", "set", "keep"):
-        return None, "action must be drop, set or keep"
 
     field = _s(data.get("field")).strip()
     value = data.get("value", "")

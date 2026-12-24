@@ -390,6 +390,107 @@ def calcium_section(rows, f, heat, have_weather, drain_note=""):
             + "".join(body) + "</tbody></table></div>")
 
 
+def volume_fit_section(rows, f, bounds, gallons, have_weather):
+    """Home's "how much water the doses say" card: the graded finding, each
+    measure on its own, the chlorine bound, then every dosed interval.
+
+    EVERY DOSED INTERVAL IS LISTED, the ones left out too with their reason,
+    and the readings set aside are counted -- calcium_section()'s rule, for
+    the same reason: an answer resting on four intervals should show the
+    others rather than let a reader assume there were only four.
+    """
+    from . import volume_fit as _vf, chemicals as CH
+    if not gallons:
+        return ('<p class="empty">No pool volume is set, so there is no figure for '
+                'the doses to test. Enter one on the <a href="#settings" '
+                'data-tab-link="settings">Settings</a> tab, even a rough one.</p>')
+
+    def gal(x):
+        return f"{round(x / 100) * 100:,.0f}" if x else "—"
+
+    parts = [f'<p class="ca-find">{html.escape(_vf.sentence(f, gallons))}</p>']
+    each = []
+    for m, b in f.get("by_measure", {}).items():
+        rng = (f" ({gal(b['lo'])}–{gal(b['hi'])})" if b.get("lo") and b.get("hi")
+               else "")
+        each.append(f"{_vf.LABEL[m]} alone, about {gal(b['gallons'])}{rng} from "
+                    f"{b['dosed']} dose{'s' if b['dosed'] != 1 else ''}"
+                    + ("" if rng else ", too few to put a range on"))
+    if each:
+        parts.append(f'<p class="sub">Measure by measure: {html.escape("; ".join(each))}. '
+                     'They dilute in the same water, so they should agree; where they '
+                     'do not, one lab or one product label is the likelier suspect.</p>')
+    cl = [b for b in bounds if b.get("bound")]
+    if cl:
+        b = cl[-1]
+        parts.append(
+            '<p class="sub">' + html.escape(
+                f"Free chlorine, as a ceiling rather than an estimate: the "
+                f"{b['at'].strftime('%-d %b')} {b['chem']} dose should have added "
+                f"{b['predicted']:.1f} ppm in {gal(gallons)} gallons, and the pod saw "
+                f"{b['v0']:.1f} → {b['v1']:.1f}"
+                + (f" against a trend of {b['trend']:+.1f} a day" if b.get("trend") else "")
+                + f". Chlorine is used up between readings, never made by a dose, so "
+                f"the pool holds at most about {gal(b['bound'])} gallons by this "
+                f"measure — less if the sun took a share, which it does.") + '</p>')
+    parts.append('<p class="sub">pH is not used: the step from alkalinity to pH is a '
+                 'rule of thumb, so a pH response measures the rule as much as the '
+                 'water. Acid is counted by what it does to alkalinity.' +
+                 ('' if have_weather else ' No weather is collected, so rain is not '
+                  'separated from drift.') + '</p>')
+    dosed = [r for r in rows if not r.get("reading") and r.get("predicted")]
+    undosed = sum(1 for r in rows if not r.get("reading") and r["use"]
+                  and not r.get("predicted"))
+    aside = [r for r in rows if r.get("reading")]
+    if not dosed:
+        parts.append('<p class="empty">No logged dose falls between two results from '
+                     'the same lab yet.</p>')
+        return "".join(parts)
+    body = []
+    for r in dosed:
+        if not r["use"]:
+            state = r["why"]
+        elif r.get("pivotal"):
+            state = "used — the answer rests on it"
+        elif r.get("informative"):
+            state = "used"
+        else:
+            state = "used, too small to read alone"
+        body.append(
+            "<tr" + ("" if r["use"] else ' class="ca-out"') + ">"
+            f"<td>{html.escape(r['start'].strftime('%-d %b'))} → "
+            f"{html.escape(r['end'].strftime('%-d %b'))}</td>"
+            f"<td>{html.escape(_vf.LABEL[r['measure']])}</td>"
+            f"<td>{html.escape(r['src'])}</td>"
+            f"<td>{html.escape(', '.join(dict.fromkeys(CH.SHORT_NAMES.get(c, c) for c in r['chems'])))}</td>"
+            f"<td class=\"num\">{r['v0']:.0f} → {r['v1']:.0f}</td>"
+            f"<td class=\"num\">{r['predicted']:+.0f}</td>"
+            f"<td class=\"num\">{(format(r['net'], '+.0f')) if 'net' in r else '—'}</td>"
+            f"<td class=\"num\">{gal(r.get('implied'))}</td>"
+            f"<td>{html.escape(state)}</td></tr>")
+    tail = []
+    if undosed:
+        tail.append(f"{undosed} interval{'s' if undosed != 1 else ''} with no dose "
+                    f"measured each measure's own drift"
+                    + (" and rain" if have_weather else ""))
+    if aside:
+        tail.append(f"{len(aside)} result{'s' if len(aside) != 1 else ''} set aside: "
+                    + "; ".join(f"{_vf.LABEL[a['measure']]} {a['src']} "
+                                f"{a['at'].strftime('%-d %b')}, {a['why']}" for a in aside))
+    return ("".join(parts) +
+            '<div class="scroll"><table><caption class="sr">'
+            'Doses between consecutive results from the same instrument</caption>'
+            '<thead><tr><th scope="col">Between</th><th scope="col">Measure</th>'
+            '<th scope="col">Instrument</th><th scope="col">Dosed</th>'
+            '<th scope="col" class="num">Reading</th>'
+            f'<th scope="col" class="num">Expected at {gal(gallons)} gal</th>'
+            '<th scope="col" class="num">Seen, less drift</th>'
+            '<th scope="col" class="num">Gallons it implies</th>'
+            '<th scope="col">In the fit</th></tr></thead><tbody>'
+            + "".join(body) + "</tbody></table></div>"
+            + (f'<p class="sub">{html.escape(". ".join(tail))}.</p>' if tail else ""))
+
+
 # Fixed order and fixed style per lab, so a source keeps its identity across
 # every panel and never changes appearance because a filter changed the mix.
 # WHICH WATERGURU. The vendor sells two instruments and this product reads

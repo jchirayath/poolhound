@@ -406,7 +406,53 @@ def summary(runs):
                     "schedule": cadence(tool, sched),
                     "row": row, "sends": sends, "note": note})
     out.append(_pushed_card())
+    meters = _meters_card()
+    if meters:
+        out.append(meters)
     return out
+
+
+METERS = "meters"
+METERS_LABEL = "Water meters"
+METERS_WHAT = ("The fill and drain meters and the drain valve, read off Home "
+               "Assistant on the Pi and pushed in. An idle meter reports nothing, "
+               "so what is judged here is whether the Pi is reading them, not "
+               "how recently water flowed.")
+
+
+def _meters_card(st=None, rows=None, now=None):
+    """The meters' card, on an install that has them; None on one that does not.
+
+    JUDGED ON THE READER, NOT ON THE METERS. A meter sends nothing until water
+    flows, and went a whole night without a report on the first one this
+    project paired. So "late" is the reader's hourly push gone missing, and
+    "failed" is Home Assistant not answering or not seeing a meter. The words
+    for each are water.problems()'s; this card does not keep a second set.
+    """
+    from . import water
+    from .render import rows as _rows
+    if st is None:
+        from . import render as _R
+        st = water.status(data=_R.DATA)      # where rows() reads, as watch does
+    if not st:
+        return None
+    now = now or dt.datetime.now()
+    found = water.problems(_rows(water.FILE) if rows is None else rows, st, now)
+    got = (st.get("received_at") or "").strip()
+    if "meter_reader" in found:
+        state, text = "late", f"last read {ago(got)}; the Pi pushes them hourly"
+    else:
+        bad = [p["title"] for k, p in sorted(found.items())
+               if k == "home_assistant" or k.startswith("unseen_")]
+        if bad:
+            state, text = "failed", "; ".join(bad)
+        else:
+            state, text = "ok", f"read {ago(got)}"
+    roles = ", ".join(water.LABEL.get(r, r) for r in sorted(st.get("roles") or {}))
+    return {"tool": METERS, "label": METERS_LABEL, "what": METERS_WHAT,
+            "state": state, "text": text,
+            "schedule": f"pushed by the Pi on a change, and hourly; reads {roles or 'nothing'}",
+            "row": {"at": got} if got else None, "sends": None, "note": None}
 
 
 def _pill(state, text):
@@ -457,7 +503,7 @@ def panel(public=False):
       <p class="sub"><b>Scheduled:</b> {html.escape(c["schedule"])}</p>
       {_sends(c)}
       {_note(c)}
-      {_last_detail(c["row"], pushed=c["tool"] == PUSHED)}
+      {_last_detail(c["row"], pushed=c["tool"] in (PUSHED, METERS))}
     </div>''' for c in cards)
 
     # ALARMS, AND WHETHER THEY REACHED ANYBODY. A watchdog run that raises two

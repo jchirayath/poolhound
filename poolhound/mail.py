@@ -56,6 +56,7 @@ monochrome display and a colour-blind reader all get the severity from the
 label rather than from the fill behind it.
 """
 
+import textwrap
 import os
 import re
 
@@ -163,6 +164,9 @@ class Measure:
         self.state = state if state in VERDICT else "unknown"
         self.band = (float(band[0]), float(band[-1])) if band else None
         self.note = note or ""
+        # What to do about it, as (dose, more): drawn INSIDE this reading's
+        # row, so the remedy is read with the problem rather than hunted for.
+        self.todo = []
 
     @property
     def word(self):
@@ -221,7 +225,15 @@ def text(a):
     rows = a.rows()
     if rows:
         w = max(len(k) for k, _ in rows)
-        blocks.append("\n".join(f"  {k.ljust(w)}   {v}" for k, v in rows))
+        todo = {m.name: m.todo for m in a.measures}
+        lines = []
+        for k, v in rows:
+            lines.append(f"  {k.ljust(w)}   {v}")
+            for dose, more in todo.get(k, ()):
+                pad = " " * (w + 5)
+                lines.append(f"{pad}What to do: {dose}")
+                lines += [pad + "  " + l for l in textwrap.wrap(more, 66)]
+        blocks.append("\n".join(lines))
     if a.url:
         blocks.append(f"Dashboard: {a.url}")
     blocks.append("You are receiving this because poolhound is configured to "
@@ -371,6 +383,27 @@ def _bar(m):
             t.format(extra="", row=bar) + t.format(extra="", row=ends))
 
 
+def _todo_html(m):
+    """What to do about one reading, in a tinted panel inside its row: the
+    dose in bold, then the shop names, price and handling note beneath."""
+    if not m.todo:
+        return ""
+    ink, ink2 = tok("ink"), tok("ink2")
+    _, fg, bgk = VERDICT[m.state]
+    body = "".join(
+        f'<div style="font:700 14px/1.45 {_FONT};color:{ink};margin-top:2px">'
+        f'{esc(dose)}</div>'
+        + (f'<div style="font:400 13px/1.5 {_FONT};color:{ink2};margin-top:3px">'
+           f'{esc(more)}</div>' if more else "")
+        for dose, more in m.todo)
+    return (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+            f'border="0" style="margin-top:12px"><tr><td style="background:{tok(bgk)};'
+            f'border-left:3px solid {tok(fg)};border-radius:6px;padding:10px 12px">'
+            f'<div style="font:700 11px/1.3 {_FONT};color:{tok(fg)};'
+            f'text-transform:uppercase;letter-spacing:.06em">What to do</div>'
+            f'{body}</td></tr></table>')
+
+
 def _measures_html(measures):
     """Each reading as a row: name and source on the left, the value and a
     coloured verdict pill on the right, and the range bar beneath."""
@@ -396,7 +429,7 @@ def _measures_html(measures):
             f'<span style="font:700 20px/1.2 {_FONT};color:{ink}">{esc(_n(m.value))}</span>'
             f'<span style="font:400 13px/1.2 {_FONT};color:{ink3}">{esc(m.unit)}</span>'
             f'&nbsp;&nbsp;{pill}</td></tr></table>'
-            f'{_bar(m) if m.band else ""}</td></tr>')
+            f'{_bar(m) if m.band else ""}{_todo_html(m)}</td></tr>')
     return (f'<table role="presentation" cellpadding="0" cellspacing="0" border="0" '
             f'style="width:100%;margin:0 0 8px;border-top:1px solid {line}">'
             f'{"".join(rows)}</table>')

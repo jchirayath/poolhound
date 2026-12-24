@@ -120,6 +120,11 @@ def control(h, data, cfg):
     # Keys starting "_" are the server's own (a scene's off-after);
     # a request does not get to set them.
     data = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    # An action can cost more than the route: the drain is admin only.
+    from . import access
+    ok, need, have = access.may_action(h.whoami(), data.get("action"), cfg, h.roles())
+    if not ok:
+        return None, f"this needs {need} access and you have {have}"
     return _server().command(data, cfg, h.whoami())
 
 

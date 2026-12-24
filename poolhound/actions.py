@@ -147,7 +147,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             detail=f"{ch:.0f} ppm against a target of {TG['ch'][0]:.0f}–{TG['ch'][2]:.0f}. "
                    f"Water short of calcium takes it from the plaster and the grout, and "
                    f"that damage does not reverse when the number is fixed.",
-            dose=dose_line('calcium', need, 'ch', '77% calcium chloride'),
+            dose=dose_line('calcium', need, 'ch', '77% calcium chloride'), chem='calcium',
             src=prov("ch"),
             note="Dissolve in a bucket first — it gets hot. Re-test in a week.")
         if s_now is not None:
@@ -212,7 +212,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
                    f"{hocl_fraction(ph):.0f}% of the free chlorine is in the active form, "
                    f"against {hocl_fraction(7.4):.0f}% at 7.4 — the same chlorine, mostly "
                    f"switched off." + cost,
-            dose=f"{amt} of {acid_pct:g}% muriatic acid" if amt else "",
+            dose=f"{amt} of {acid_pct:g}% muriatic acid" if amt else "", chem='acid',
             note="Pour slowly over a return with the pump running, never into the skimmer."
                  + ("" if public else " Log it on the Chemicals tab.")))
     elif ph is not None and ph < TG["ph"][0]:
@@ -243,6 +243,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
                    f"which is set by cyanuric acid at {cya:.0f} ppm." if cya else
                    f"{fc:.1f} ppm against {TG['free_cl'][0]:.1f}–{TG['free_cl'][2]:.1f}.",
             dose=dose_line('chlorine', need, 'free_cl', '12.5% liquid chlorine'),
+            chem='chlorine',
             note="Or raise the cell output — the lasting fix is the dial, not the jug."))
     elif fc is not None and fc > TG["free_cl"][2]:
         st, _ = verdict(fc, TG["free_cl"], "free_cl")
@@ -288,6 +289,7 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             detail=f"{ta:.0f} ppm against {TG['ta'][0]:.0f}–{TG['ta'][2]:.0f}. Low alkalinity "
                    f"does not slow the pH climb so much as make it erratic.",
             dose=dose_line('bicarb', TG['ta'][1] - ta, 'ta', 'sodium bicarbonate'),
+            chem='bicarb',
             note=""))
     if salt is not None and salt < TG["salt"][0]:
         out.append(dict(pri="watch", measure="salt", title="Salt is low",
@@ -295,7 +297,31 @@ def actions(LAB, latest, TG, chems, health, gallons, acid_pct, traj=None,
             detail=f"{salt:.0f} ppm against {TG['salt'][0]:.0f}–{TG['salt'][2]:.0f}. Below "
                    f"range the cell throttles back or stops.",
             dose=dose_line('salt', TG['salt'][1] - salt, 'salt', 'pool salt'),
+            chem='salt',
             note="Brush it off the floor and run the pump a day before re-testing."))
+
+    # 4a. Copper. A "watch", not a "do": the sequestrant that prevents the
+    # stain does not lower the reading, so the card cannot clear on the dose
+    # and a "do" would stand at the top of the list for weeks over something
+    # already handled. It is said; it does not shout. The dose is the bottle's starting rate
+    # for this volume (chemicals.label_dose) -- a sequestrant has no predicted
+    # effect on the reading, so amount_for() rightly has nothing to invert.
+    cu = LAB.get("copper", {}).get("value")
+    if cu is not None and "copper" in TG and cu > TG["copper"][2]:
+        floz = CH.label_dose("sequestrant", gallons)
+        out.append(dict(pri="watch", measure="copper", title="Copper is high",
+            src=prov("copper"),
+            detail=f"{cu:.2f} ppm against a ceiling of {TG['copper'][2]:.1f}. Above it "
+                   f"copper plates out as blue-green or dark stains, worst when pH "
+                   f"rises. A salt pool has no copper of its own: the usual sources "
+                   f"are a gas heater's copper exchanger dissolving in water with low "
+                   f"pH or alkalinity, or a copper-based algaecide.",
+            dose=(f"{liquid(floz)} of metal sequestrant (the usual starting dose — "
+                  f"follow the bottle)" if floz else ""),
+            chem="sequestrant",
+            note="Keep pH at 7.4 or above so the source stops, and re-test copper in "
+                 "two to three weeks. A sequestrant holds the copper, it does not "
+                 "lower the reading — draining or a metal-absorbing pad does that."))
 
     # 4b. The index somewhere other than today's pool. Watch items: nothing is
     # being damaged at this moment, and each names the temperature it is
@@ -484,6 +510,50 @@ def stock_actions(summary):
                               "the shelf, on the Chemicals tab."),
                         go=("chemicals", "Open Chemicals")))
     return out
+
+
+def saturation_fix(sat, TG):
+    """What brings an aggressive index back, and where it would land.
+
+    None unless the index at today's water temperature is known and below
+    the balanced band. Otherwise a dict: `lsi` and `temp_f` now, `terms` --
+    each input below its own band, as (key, name, value, target) -- and
+    `lands`, the index with every one of those moved to its target, at the
+    same temperature. No terms means it is the temperature alone.
+
+    The levers are the inputs, never the index: nothing is poured "into the
+    saturation index", so the honest advice names which reading is holding
+    it down and what fixing that reading buys.
+    """
+    from . import chemicals as CH
+    sat = sat or {}
+    now = sat.get("now") or {}
+    lsi = (now.get("result") or {}).get("lsi")
+    LO, _ = CH.LSI_BALANCED
+    if lsi is None or lsi >= LO:
+        return None
+    ins = sat["inputs"]
+    val = {k: (ins.get(k) or {}).get("value") for k in ("ph", "ch", "ta", "cya")}
+    names = {"ta": "alkalinity", "ch": "calcium", "ph": "pH"}
+    terms, moved = [], dict(val)
+    for k in ("ta", "ch", "ph"):
+        if val[k] is not None and k in TG and val[k] < TG[k][0]:
+            terms.append((k, names[k], val[k], TG[k][1]))
+            moved[k] = TG[k][1]
+    def at(m):
+        r = CH.saturation_index(m["ph"], now["temp_f"], m["ch"], m["ta"],
+                                m["cya"], sat.get("tds"))
+        return r["lsi"] if r else None
+    lands = at(moved) if terms else None
+    # Where calcium at the TOP of its band would take it, on top of the
+    # fixes above: the one remaining lever that does not drift back, offered
+    # only with the figure it would actually reach.
+    ch_top = ch_lands = None
+    if val["ch"] is not None and "ch" in TG and moved["ch"] < TG["ch"][2]:
+        ch_top = TG["ch"][2]
+        ch_lands = at(dict(moved, ch=ch_top))
+    return dict(lsi=lsi, temp_f=now["temp_f"], terms=terms, lands=lands,
+                ch_top=ch_top, ch_lands=ch_lands)
 
 
 def hocl_fraction(ph):

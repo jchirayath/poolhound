@@ -1617,6 +1617,78 @@ input[type=password]:focus { outline:2px solid var(--pump); outline-offset:-1px;
 .tryish a { color:var(--ink); font-weight:600; }
 .tryish + .sub { margin-top:16px; }
 
+/* ---- Poolhound info: the first screen, given a surface ----
+   The hero was text on the page ground, which made the opening statement
+   look like the first paragraph of a document rather than the front of a
+   product. A lifted card on a faint wash of the pump blue -- --band, the
+   colour this stylesheet already uses for "the range the water should be
+   in" -- and the three things it does as rows with their glyph in a chip.
+   Nothing here is a new colour: every fill is a token both palettes define,
+   so the dark block needs no rule of its own. The compact hero on the
+   signed-in build is untouched. */
+.hero:not(.compact) { padding:30px 32px 28px; border:1px solid var(--line);
+  border-radius:var(--r-lg); box-shadow:var(--lift);
+  background:
+    radial-gradient(110% 130% at 100% 0%, var(--band), transparent 62%),
+    radial-gradient(90% 120% at 0% 100%, var(--band), transparent 55%),
+    var(--panel); }
+.hero:not(.compact) .does { margin:0; gap:12px; }
+.hero:not(.compact) .does li { align-items:center; color:var(--ink); gap:12px; }
+.hero:not(.compact) .does li svg { box-sizing:content-box; padding:8px;
+  margin:0; border-radius:50%; background:var(--band); color:var(--pump); }
+@media (max-width:640px) {
+  .hero:not(.compact) { padding:20px 18px; }
+}
+
+/* The cards' glyphs, in the same chip. They were bare 17px strokes beside a
+   heading, which read as a bullet rather than as a picture of the subject. */
+.purpose h3 { align-items:center; }
+.purpose h3 svg, .source-card .srch svg { box-sizing:content-box; padding:7px;
+  margin:0; border-radius:50%; background:var(--band); color:var(--pump); }
+.purpose .card, .source-card { transition:box-shadow .18s ease, transform .18s ease,
+  border-color .18s ease; }
+.purpose .card:hover, .source-card:hover { box-shadow:var(--lift);
+  border-color:var(--aim); transform:translateY(-2px); }
+@media (prefers-reduced-motion:reduce) {
+  .purpose .card, .source-card { transition:none; }
+  .purpose .card:hover, .source-card:hover { transform:none; }
+}
+/* Six sources now, the weather and the meters with the four: three across,
+   so they make two even rows rather than four and a stranded two. Scoped to
+   this tab, because Collection's grid of sources is a different count. */
+#info-sources .srcgrid { grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr)); }
+
+/* ---- Poolhound info: how long to drain, as a chain of terms ----
+   On the showpiece's deep ground, like the two drawings: it is a figure,
+   not prose. Five tiles in a row with the operator sitting on the seam
+   between each pair; below 900px they stack, and the operator moves to the
+   tile's top edge, where it still reads as "and then". */
+.eq-wrap { padding:22px 22px 18px; }
+.eq { list-style:none; margin:0; padding:0; display:grid; gap:14px;
+  grid-template-columns:repeat(5,minmax(0,1fr)); }
+.eq-term { position:relative; display:flex; flex-direction:column; gap:7px;
+  background:var(--deep-2); border:1px solid var(--deep-line);
+  border-radius:var(--r-md); padding:16px 15px 15px; }
+.eq-term b { font-family:var(--serif); font-size:15.5px; line-height:1.3;
+  color:var(--deepink); font-weight:600; }
+.eq-from { font-size:var(--meta); line-height:1.5; color:var(--deepink2); }
+.eq-ic { display:inline-flex; width:36px; height:36px; border-radius:50%;
+  align-items:center; justify-content:center; color:var(--deepink);
+  background:var(--deep); border:1px solid var(--deep-line); }
+.eq-term:last-child { border-color:var(--deepink2); }
+.eq-term:last-child .eq-ic { background:var(--accent); border-color:var(--accent);
+  color:var(--btnink); }
+.eq-op { position:absolute; left:-7px; top:50%; transform:translate(-50%,-50%);
+  width:26px; height:26px; border-radius:50%; display:flex; align-items:center;
+  justify-content:center; font:700 15px/1 var(--sans); color:var(--deep);
+  background:var(--deepink); z-index:1; }
+.eq-note { margin:16px 0 0; max-width:var(--measure); font-family:var(--serif);
+  font-size:13.5px; line-height:1.6; color:var(--deepink2); }
+@media (max-width:900px) {
+  .eq { grid-template-columns:1fr; gap:20px; }
+  .eq-op { left:50%; top:-10px; transform:translate(-50%,-50%); }
+}
+
 /* ---- source rows ---- */
 .srcrow { display:grid; grid-template-columns:1fr auto; gap:3px 14px;
   padding:13px 0; border-top:1px solid var(--line2); }

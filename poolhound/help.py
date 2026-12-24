@@ -335,6 +335,13 @@ _LOGOS = {
         '<circle cx="12" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.7"/>'
         '<path d="M4.8 20.2c.7-3.9 3.5-6.1 7.2-6.1s6.5 2.2 7.2 6.1" fill="none" stroke="currentColor"'
         ' stroke-width="1.7" stroke-linecap="round"/>'),
+    # A METER, drawn generic on purpose: the fill and drain meters and the
+    # drain valve are three vendors' devices read through a fourth's
+    # integration, and no one of their marks is the thing being shown.
+    "meter": (24, 24,
+        '<circle cx="12" cy="13" r="8.4" fill="none" stroke="currentColor" stroke-width="1.7"/>'
+        '<path d="M12 13l4.2-3.6M7.4 16.4h9.2M12 2.6v2" fill="none" stroke="currentColor"'
+        ' stroke-width="1.7" stroke-linecap="round"/>'),
     "key": (24, 24,
         '<circle cx="8.4" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.7"/>'
         '<path d="M12.6 12H21m-3.6 0v3.2M20.4 12v2.2" fill="none" stroke="currentColor"'
@@ -435,7 +442,7 @@ def _arch_simple(idp=""):
     p = []
     a = p.append
     a('<figure class="arch">')
-    a(f'<svg viewBox="0 0 1000 626" role="img" aria-labelledby="{idp}ad-t {idp}ad-d">')
+    a(f'<svg viewBox="0 0 1000 690" role="img" aria-labelledby="{idp}ad-t {idp}ad-d">')
     a(f'<title id="{idp}ad-t">How the pieces of poolhound connect</title>')
     a(f'<desc id="{idp}ad-d">Left to right: a Jandy Aqualink panel with an AquaPure '
       'salt cell is wired over RS485 to an FTDI USB adapter, which plugs into a '
@@ -457,7 +464,11 @@ def _arch_simple(idp=""):
       'runs an optional web server of its own, serving the household\'s pool '
       'page: it reaches AqualinkD through /poolapi, and before each command it '
       'tells the agent through /poolclaim that the change is its own, and it '
-      'shows the agent\'s list of recent activity through /poolactivity.</desc>')
+      'shows the agent\'s list of recent activity through /poolactivity. '
+      'Optionally, the fill and drain water meters and the drain valve report '
+      'through a Bluetooth gateway to Home Assistant on the Pi; the agent reads '
+      'them there every five minutes, pushes the readings out with the samples, '
+      'and opens the drain valve on its own timer when an admin asks.</desc>')
     a('<defs>')
     a(f'  <marker id="{idp}ph-ar-a" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="7"'
       ' markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="var(--ink)"/></marker>')
@@ -476,7 +487,7 @@ def _arch_simple(idp=""):
 
     # -- at the pool
     a('<text class="a-glbl" x="20" y="140">AT THE POOL</text>')
-    a('<rect class="a-grp" x="4" y="150" width="668" height="418" rx="12"/>')
+    a('<rect class="a-grp" x="4" y="150" width="668" height="522" rx="12"/>')
 
     a('<rect class="a-box" x="20" y="182" width="200" height="256" rx="9"/>')
     a(_logo("jandy", 36, 196, 21))
@@ -497,7 +508,7 @@ def _arch_simple(idp=""):
     a('<text class="a-t" x="334" y="326" text-anchor="middle">FTDI USB-RS485</text>')
     a('<text class="a-s" x="334" y="341" text-anchor="middle">two wires, 9600 baud</text>')
 
-    a('<rect class="a-box" x="448" y="182" width="208" height="364" rx="9"/>')
+    a('<rect class="a-box" x="448" y="182" width="208" height="474" rx="9"/>')
     a(_logo("rpi", 464, 196, 26))
     a('<text class="a-t" x="498" y="216">Raspberry Pi</text>')
     a('<text class="a-s" x="464" y="246">writes nothing to its card</text>')
@@ -529,6 +540,37 @@ def _arch_simple(idp=""):
     a('<text class="a-s" x="464" y="495">/poolapi → aqualinkd</text>')
     a('<text class="a-s" x="464" y="511">/poolclaim → the agent: “mine”</text>')
     a('<text class="a-s" x="464" y="527">/poolactivity ← the agent’s log</text>')
+    # THE WATER, OPTIONAL like the page at the pool, and drawn because the
+    # agent does two new things with it: it READS the meters and the valve off
+    # Home Assistant, and it can OPEN the drain -- the only device here that
+    # is not on the panel. Both through Home Assistant on loopback; the server
+    # still never reaches into the house (docs/WATER-METERS.md).
+    a('<path class="a-rule" d="M464 541 H640"/>')
+    a('<text class="a-m" x="464" y="561">agent · meters, OPTIONAL</text>')
+    a('<text class="a-s" x="464" y="578">reads them every five minutes</text>')
+    a('<text class="a-s" x="464" y="594">and pushes them out with the rest</text>')
+    a('<text class="a-s" x="464" y="616">opens the drain valve on the</text>')
+    a('<text class="a-s" x="464" y="632">valve’s own timer, read back first</text>')
+
+    a('<rect class="a-box" x="20" y="470" width="200" height="186" rx="9"/>')
+    a('<g class="a-ic">' + _logo("meter", 36, 484, 22) + '</g>')
+    a('<text class="a-t" x="66" y="501">Water meters</text>')
+    a('<path class="a-rule" d="M36 516 H204"/>')
+    a('<text class="a-m" x="36" y="536">fill meter</text>')
+    a('<text class="a-m" x="36" y="556">drain meter</text>')
+    a('<text class="a-m" x="36" y="576">drain valve, self-timed</text>')
+    a('<path class="a-rule" d="M36 590 H204"/>')
+    a('<text class="a-s" x="36" y="610">battery, Bluetooth, through</text>')
+    a('<text class="a-s" x="36" y="626">a gateway on the house Wi-Fi</text>')
+    a('<text class="a-s" x="36" y="642">and the vendor’s cloud</text>')
+
+    a('<rect class="a-box" x="260" y="540" width="148" height="76" rx="9"/>')
+    a('<text class="a-t" x="334" y="566" text-anchor="middle">Home Assistant</text>')
+    a('<text class="a-s" x="334" y="583" text-anchor="middle">on the Pi, loopback</text>')
+    a('<text class="a-s" x="334" y="599" text-anchor="middle">a non-admin token</text>')
+    a(f'<path class="a-l" d="M220 578 L256 578" marker-end="url(#{idp}ph-ar-n)"/>')
+    a(f'<path class="a-l" d="M444 578 L412 578" marker-end="url(#{idp}ph-ar-n)"/>')
+    a('<text class="a-e" x="428" y="570" text-anchor="middle">GET</text>')
 
     a(f'<path class="a-l" d="M220 310 L256 310" marker-end="url(#{idp}ph-ar-n)"/>')
     a('<text class="a-e" x="238" y="302" text-anchor="middle">RS485</text>')
@@ -568,7 +610,7 @@ def _arch_simple(idp=""):
     a(f'<text class="a-k" x="452" y="151">{_PORT_LABEL} · no auth</text>')
 
     # -- the boundary, and the only two arrows that cross it
-    a('<path class="a-bd" d="M690 132 L690 568"/>')
+    a('<path class="a-bd" d="M690 132 L690 672"/>')
     a('<rect class="a-box" x="646" y="128" width="88" height="20" rx="10"/>')
     a('<text class="a-k" x="690" y="142" text-anchor="middle">outbound only</text>')
     a(f'<path class="a-f" d="M656 296 L708 296" marker-end="url(#{idp}ph-ar-a)"/>')
@@ -645,7 +687,10 @@ def _arch_simple(idp=""):
       'the other half of the truth: AqualinkD serves its own web interface on '
       'the Pi, so a browser already on the house network controls the panel '
       'without poolhound in the path — which is why being on that network '
-      'is the thing this design treats as privileged.</figcaption>')
+      'is the thing this design treats as privileged. The water meters along '
+      'the bottom are optional, and come in the same way: the agent reads them '
+      'off Home Assistant beside it and pushes them out, so the server never '
+      'reaches into the house for those either.</figcaption>')
     a('</figure>')
     return "".join(p)
 
@@ -1365,14 +1410,17 @@ def help_panel(public=False):
           "from. Below that: the trend of every daily measure and of the "
           "weather (rain and air temperature) on one clock, lab history as small "
           "multiples, <i>Calcium and rain</i> — how much calcium an inch of rain "
-          "costs this pool, graded by how sure the record is — what changed "
+          "costs this pool, graded by how sure the record is — <i>How much "
+          "water the doses say is in the pool</i>, the volume every logged dose "
+          "measures, fitted across them with drift and rain taken out — what changed "
           "between the last two lab results, what is "
           "running right now, what the pool did, <i>Power and runtime</i> — "
           "pump hours and what they cost — and how close the model is to "
           "having enough doses to fit this pool's own response.",
           "One thing: under <b>Equipment health</b>, press <b>Mark it done</b> "
-          "when the filter or the salt cell is cleaned, the plumbing changes, or "
-          "the pod's batteries are replaced. A cleaning restarts the comparison "
+          "when the filter or the salt cell is cleaned, the plumbing changes, "
+          "the pod's batteries are replaced, or water is drained (with how "
+          "many inches the level came down). A cleaning restarts the comparison "
           "the filter and salt-cell alerts are judged against, so mark it the "
           "same day. Everything else on Home only reads."),
          "volume": (_tablink("volume", "Volume", public),
@@ -1406,7 +1454,10 @@ def help_panel(public=False):
           "(a command at a time, run by the Pi), <i>Programmed on the panel</i> "
           "(the panel's own programs, and AqualinkD's schedules), and "
           "<i>Switch off later</i>. There is an everything-off, and a log of "
-          "what has been switched and by whom.",
+          "what has been switched and by whom. On an install with a drain "
+          "valve, <i>Pool drain</i> says how long the rain since the last "
+          "drain needs and opens the valve for that long; only an admin can "
+          "press it.",
           "Commands. Every one is recorded with the identity that sent it."),
          "chemicals": (_tablink("chemicals", "Chemicals", public),
           "<b>Record what you poured, so the next answer can be better than a "
@@ -1440,8 +1491,13 @@ def help_panel(public=False):
           "listed with whether a notifier actually carried them, because an "
           "alarm raised and not delivered is a quiet night that was not quiet. "
           "A test you ran yourself is entered here too, because a hand-typed "
-          "result is a third source alongside the two collectors.",
-          "Hand-typed test results, and corrections to any reading."),
+          "result is a third source alongside the two collectors. On an "
+          "install with water meters, a card says whether the Pi is still "
+          "reading them, judged on the reader rather than the meters, since "
+          "an idle meter reports nothing at all.",
+          "Hand-typed test results, corrections to any reading, and the day "
+          "a WaterGuru sample was posted, so the result is dated by the "
+          "water rather than by the lab's answer."),
          "ask": (_tablink("ask", "Ask AI", public),
           "<b>A question answered against this pool's own record.</b> The "
           "current readings with their source and age, the targets, the volume "
@@ -1548,12 +1604,25 @@ def help_panel(public=False):
       "file, and samples arrive every fifteen minutes, so anything shorter "
       "is not seen.</p>")
 
+    a("<h3>Draining after rain</h3>")
+    a("<p>Rain dilutes a pool: a storm adds water with no calcium, alkalinity or "
+      "salt in it, and the level rises. On an install with a drain valve, the "
+      + _tablink("control", "Control", public) + " tab's <b>Pool drain</b> card "
+      "works out how long to drain for: the rain since the last drain, less "
+      "evaporation, over the pool's surface, at the rate the drain meter has "
+      "measured, rounded up and split into runs if it is long. It is a "
+      "suggestion, pre-filled; the minutes are yours. Pressing <b>Open the "
+      "drain</b> sets the valve's own timer, reads it back, opens the valve and "
+      "reads that back too; the card then follows the run every few seconds to "
+      "the valve shutting itself. Only an admin can open it, and a drain left "
+      "open too long, or open with no water counted, is an alert.</p>")
+
     a("<h3>Who may do what</h3>")
     a("<p>Signing in says <i>who</i>; an access policy says <i>what they may "
       "do</i>. There are three levels — <b>view</b> reads the private tabs and "
       "changes nothing, <b>operate</b> switches equipment, logs doses, records "
-      "readings and fixes a bad one, and <b>admin</b> adds settings, credentials "
-      "and the export. The split that matters is between acting on the pool and "
+      "readings and fixes a bad one, and <b>admin</b> adds settings, credentials, "
+      "the export and opening the pool drain. The split that matters is between acting on the pool and "
       "changing what the product knows: a guest may be trusted to turn the spa "
       "on and not to read the household's whole history.</p>")
     a("<p>Roles are <b>opt-in</b>. An install that has never written a policy "
@@ -1933,7 +2002,7 @@ def help_panel(public=False):
     # lede. Two sentences in one rendered as a shouted paragraph. Short label
     # here, prose in a plain <p>, which is what every other section does.
     a('<p class="sub">Required, optional, and what each one buys</p>')
-    a('<p>Three groups, and only the first is needed for the thing most people '
+    a('<p>Four groups, and only the first is needed for the thing most people '
       'come here for. Nothing on this page is affiliated with anything; the '
       'links go to whoever makes the part.</p>')
 
@@ -2012,6 +2081,42 @@ def help_panel(public=False):
           "rather than pool chemistry in general.",
           "Pennies per question, or nothing at all if you point it at a model "
           "running on your own network."),
+         ]))
+
+    # THE FOURTH GROUP, and it is not more of the third: these measure where
+    # the WATER went, not what is in it, and one of them is a valve poolhound
+    # can open. No links: the meters and the valve are whatever Home Assistant
+    # can already see, and naming one retailer's listing would be a
+    # recommendation this install has not earned with one season of use.
+    a("<h3>To meter the water, and drain after rain</h3>")
+    a("<p>Optional, and only worth it for a pool that has to be drained after "
+      "heavy rain. The agent reads these through Home Assistant running beside "
+      "it on the Pi, so whatever Home Assistant can see is enough, and nothing "
+      "here talks to the server directly. The design, and what one real drain "
+      "measured, are in " + _c("docs/WATER-METERS.md") + ".</p>")
+    a(_table(
+        "Optional, together. A meter without the valve still counts every "
+        "drain; the valve without a meter can be opened, but its rate is then "
+        "a setting rather than a measurement.",
+        ("Part", "What it gives", "Notes"),
+        [("<b>A water meter on the drain line</b>",
+          "Each drain in gallons, and the drain's rate measured from them.",
+          "This install uses battery Bluetooth meters that count each run "
+          "from zero. Their unit is set on the Pi, because the one Home "
+          "Assistant shows for them was ten times wrong."),
+         ("<b>A water meter on the fill line</b>",
+          "What the autofill or a hose put back.",
+          "Read and stored; not yet used by any fit."),
+         ("<b>A battery valve controller</b> on the drain",
+          "A drain opened from the Control tab, for a number of minutes.",
+          "It must have a run timer of its own: poolhound sets that timer and "
+          "reads it back before every open, so the valve shuts itself on "
+          "time with the Pi, Home Assistant and the server all gone."),
+         ("<b>The devices' gateway</b>, and <b>Home Assistant</b> on the Pi",
+          "The route from the meters to the agent.",
+          "Make a non-admin Home Assistant user for poolhound; its token stays "
+          "on the Pi in a mode-600 file. " + _c("deploy/install-pi.sh") +
+          " asks for the entities."),
          ]))
 
     a("<p>The pool panel and the adapter are the only parts with a "

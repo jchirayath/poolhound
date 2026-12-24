@@ -448,6 +448,158 @@ def t_the_daily_status_is_two_emails():
           [a.severity for a in sent], ["info", "info"])
 
 
+def t_an_out_of_range_email_says_what_to_add():
+    """A SERIOUS lab email said alkalinity was low and stopped there, leaving
+    the reader to open the dashboard for the dose. The dose now follows the
+    summary -- from actions(), the figure Home shows -- and only for the
+    measures that email is about, and not at all without a volume.
+    """
+    print("\n  watch — an out-of-range email carries the dose")
+    from .. import watch, actions as A
+    from ..render import targets
+    LAB = {"ta": {"value": 55.0, "source": "WaterGuru",
+                  "measured": "2026-12-14T08:00:00+00:00"},
+           "ch": {"value": 300.0, "source": "WaterGuru",
+                  "measured": "2026-12-14T08:00:00+00:00"}}
+    latest = {"ph": "8.0", "free_cl": "3.0", "measured": "2026-12-14T08:00:00+00:00"}
+    TG = targets(LAB, "salt", "")
+    lab_todo = watch.dose_guidance(latest, LAB, TG, 20000, 31.45, watch.LAB_DOSES)
+    flat = lambda ds: [d["dose"] + " " + d["more"] for d in ds]
+    want = next(a for a in A.actions(LAB, latest, TG, [], [], 20000, 31.45)
+                if a.get("measure") == "ta")["dose"]
+    check("low alkalinity gets the dose Home shows",
+          [l for l in flat(lab_todo) if want in l and "bicarbonate" in l] != [], True)
+    bic = next((l for l in flat(lab_todo) if "bicarbonate" in l), "")
+    check("with the names it is sold under, from the catalogue",
+          all(n in bic for n in ("Alkalinity Up", "baking soda", "Home Depot")), True)
+    check("and the chemistry's own name is not repeated as a shelf name",
+          bic.count("sodium bicarbonate"), 1)
+    check("and the lab email prescribes no acid for today's pH",
+          any("muriatic" in l for l in flat(lab_todo)), False)
+    pod_todo = watch.dose_guidance(latest, LAB, TG, 20000, 31.45, watch.POD_DOSES)
+    check("the water email prescribes acid for pH 8.0",
+          any("muriatic" in l for l in flat(pod_todo)), True)
+    check("no volume, no dose",
+          watch.dose_guidance(latest, LAB, TG, None, 31.45), [])
+    a = watch.lab_status(latest, LAB, {}, TG, None, lab_todo)
+    ta_row = next(m for m in a.measures if m.name == "Alkalinity")
+    check("the dose sits in the alkalinity row, with the problem",
+          [t[0] for t in ta_row.todo], [d["dose"] for d in lab_todo])
+    check("and only there", [m.name for m in a.measures if m.todo], ["Alkalinity"])
+    from .. import mail
+    txt = mail.text(a).splitlines()
+    i = next(n for n, l in enumerate(txt) if l.strip().startswith("Alkalinity"))
+    check("the plain part prints it under that row",
+          "What to do: " + lab_todo[0]["dose"] in txt[i + 1], True)
+    page = mail.html(a)
+    check("the HTML draws it inside the row, before the next reading",
+          page.index("Alkalinity") < page.index("What to do")
+          < page.index("Calcium"), True)
+    check("a dose with no row of its own is still said, as a paragraph",
+          watch.attach_doses([], lab_todo)[0].startswith("Alkalinity is low: Add"),
+          True)
+
+
+def t_high_copper_is_flagged_with_a_sequestrant():
+    """Copper read 0.5 ppm in three Leslie's tests in a row and nothing in the
+    product said a word: it had no band, so no verdict, no row in the lab
+    email and no card on Home. It is judged against a 0.3 ceiling now, and
+    the remedy is a sequestrant at the bottle's starting rate -- with no
+    predicted change to the reading, because a sequestrant makes none.
+    """
+    print("\n  watch — high copper is flagged, with a sequestrant")
+    from .. import watch, actions as A, chemicals as CH
+    from ..render import targets
+    at = "2026-12-17T08:00:00+00:00"
+    LAB = {"copper": {"value": 0.5, "source": "Leslie's", "measured": at},
+           "ta": {"value": 80.0, "source": "Leslie's", "measured": at},
+           "ch": {"value": 350.0, "source": "Leslie's", "measured": at}}
+    latest = {"ph": "7.5", "free_cl": "4.0", "measured": at}
+    TG = targets(LAB, "salt", "")
+    card = next((a for a in A.actions(LAB, latest, TG, [], [], 20000, 31.45)
+                 if a.get("measure") == "copper"), None)
+    check("0.5 ppm copper puts a card on Home", card is not None, True)
+    check("a thing to watch, not to do: the dose does not clear the reading",
+          (card or {}).get("pri"), "watch")
+    check("dosed at the label rate: a quart per 10,000 gal is 64 fl oz in 20,000",
+          "64 fl oz" in (card or {}).get("dose", ""), True)
+    check("a sequestrant predicts no change to the reading",
+          CH.effects("sequestrant", 1, "qt", 100, 20000), {})
+    check("and says why", bool(CH.CHEMICALS["sequestrant"].get("no_effect")), True)
+    todo = watch.dose_guidance(latest, LAB, TG, 20000, 31.45, watch.LAB_DOSES)
+    a = watch.lab_status(latest, LAB, {}, TG, None, todo)
+    row = next((m for m in a.measures if m.name == "Copper"), None)
+    check("the lab email carries a Copper row", row is not None, True)
+    check("graded high", getattr(row, "state", None), "high")
+    check("with the sequestrant in that row",
+          any("sequestrant" in t[0] for t in getattr(row, "todo", [])), True)
+    check("and the subject says so", "Copper (high)" in a.subject, True)
+    check("but copper alone does not make the email serious", a.severity, "info")
+    LAB["ta"]["value"] = 40.0
+    check("alkalinity out as well still does",
+          watch.lab_status(latest, LAB, {}, TG, None, todo).severity, "serious")
+    LAB["ta"]["value"] = 80.0
+    LAB["copper"]["value"] = 0.2
+    check("0.2 ppm is inside the band: no card",
+          [x for x in A.actions(LAB, latest, TG, [], [], 20000, 31.45)
+           if x.get("measure") == "copper"], [])
+    check("no volume, no dose",
+          CH.label_dose("sequestrant", None), None)
+
+
+def t_a_low_saturation_index_says_which_reading_to_fix():
+    """The Saturation index row said LOW and nothing else: nothing is poured
+    into an index, so no dose matched it. It now names the input holding it
+    down and where fixing that would land it, at today's water temperature.
+    """
+    print("\n  watch — a low saturation index names its lever")
+    from .. import watch, chemicals as CH
+    from ..render import targets
+    m = "2026-12-14T08:00:00+00:00"
+    LAB = {k: {"value": v, "source": "WaterGuru", "measured": m}
+           for k, v in (("ta", 52.0), ("ch", 361.0), ("cya", 54.0),
+                        ("saturation_index", -0.5))}
+    TG = targets(LAB, "salt", "")
+    ins = {"ph": {"value": 7.7}, "ch": {"value": 361.0}, "ta": {"value": 52.0},
+           "cya": {"value": 54.0}}
+    now = CH.saturation_index(7.7, 47.0, 361.0, 52.0, 54.0, 3400)["lsi"]
+    sat = {"now": {"temp_f": 47.0, "result": {"lsi": now}}, "inputs": ins,
+           "tds": 3400}
+    g = watch.saturation_guidance(TG, sat)
+    check("one item, for the saturation index row",
+          [d["measure"] for d in g], ["saturation_index"])
+    if not g:
+        return
+    check("it names alkalinity, the input below its band",
+          g[0]["dose"], f"Raise alkalinity to {TG['ta'][1]:.0f} ppm.")
+    lands = CH.saturation_index(7.7, 47.0, 361.0, TG["ta"][1], 54.0, 3400)["lsi"]
+    check("and where that lands the index, computed, not asserted",
+          f"about {lands:+.2f}" in g[0]["more"], True)
+    # The live case: a salt pool aiming alkalinity at 75, in 49°F water,
+    # where fixing alkalinity still leaves the index just short.
+    TG75 = dict(TG, ta=(60.0, 75.0, 120.0))
+    s49 = dict(sat, now={"temp_f": 49.0, "result": {
+        "lsi": CH.saturation_index(7.7, 49.0, 361.0, 52.0, 54.0, 3400)["lsi"]}})
+    short = CH.saturation_index(7.7, 49.0, 361.0, 75.0, 54.0, 3400)["lsi"]
+    check("the fixture is the short case", short < CH.LSI_BALANCED[0], True)
+    more = watch.saturation_guidance(TG75, s49)[0]["more"]
+    check("still short: the cold is named, and calcium offered, not ordered",
+          "recovers as the water warms" in more
+          and "only draining takes calcium back out" in more
+          and "raise calcium as well" not in more, True)
+    check("and warns off acid while alkalinity is low",
+          "Don't add acid" in g[0]["more"], True)
+    a = watch.lab_status({}, LAB, {}, TG, None, g)
+    check("it sits in the Saturation index row",
+          [m.name for m in a.measures if m.todo], ["Saturation index"])
+    warm = dict(sat, now={"temp_f": 85.0, "result": {"lsi": 0.0}})
+    check("a balanced index says nothing", watch.saturation_guidance(TG, warm), [])
+    cold = {"now": {"temp_f": 40.0, "result": {"lsi": -0.4}}, "tds": 3400,
+            "inputs": dict(ins, ta={"value": 100.0})}
+    check("cold alone is said to be the cold",
+          "cold water" in watch.saturation_guidance(TG, cold)[0]["dose"], True)
+
+
 def t_the_daily_status_is_sent_once_per_reading():
     """Twice an hour is not daily.
 

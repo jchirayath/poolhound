@@ -893,8 +893,19 @@ def sensor_stuck(ctx, p):
         hours = p.get(key) or 0
         if hours <= 0:
             continue
-        runs, cur = [], None
+        # A GAP IN THE SAMPLES ENDS A RUN. Two readings of 42° either side of
+        # a day and a half with no samples at all were counted as a sensor
+        # stuck for 43.9 h, and sent as serious: the Pi had stopped sending,
+        # which is the collector alert's to say and had already been said.
+        # Measured between SAMPLES, not between readings of this column --
+        # the pool temperature is blank whenever the pump is off, so its own
+        # readings are hours apart every night by design.
+        runs, cur, prev = [], None, None
         for t, s in ctx["S"]:
+            if cur and prev is not None and t - prev > ctx["gap"]:
+                runs.append((cur, True))
+                cur = None
+            prev = t
             row = _flow(s)
             if col == "pool_temp" and _on(_v(row, "spa")):
                 continue

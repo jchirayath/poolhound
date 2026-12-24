@@ -55,7 +55,7 @@ from .saturation import (  # noqa: F401
 from .charts import (  # noqa: F401
     CHART_RANGES, C_PUMP, C_SHEER, C_SPA, _SVG_SEQ,
     _lanes, calcium_section, lab_chart, line_chart, name_svg,
-    rain_chart, range_bar, ranged_chart, strip, tile,
+    rain_chart, range_bar, ranged_chart, strip, tile, volume_fit_section,
 )
 from .power import (  # noqa: F401
     SEG_MAX, by_day, energy, power_block, sample_spans,

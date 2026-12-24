@@ -55,6 +55,7 @@ def fills(src, sh, public):
     fc_chart, ph_chart, temp_chart = trend_charts(readings, leslies, manual, TG, public)
     rain_chart, air_chart = weather_charts(WX, public)
     calcium_html = calcium(sh.HIST, WX, chems, public)
+    volume_html = volume_from_doses(sh.HIST, WX, src, public)
     rows = day_rows(days, samples, TG, WX)
     found = next_actions(src, sh, public)
     acts_block, badge = actions_block(found.ACTS)
@@ -104,6 +105,7 @@ def fills(src, sh, public):
         fc_chart=fc_chart, ph_chart=ph_chart, temp_chart=temp_chart,
         rain_chart=rain_chart, air_chart=air_chart,
         calcium=calcium_html,
+        volume_fit=volume_html,
         fc_state=fc_state, ph_state=ph_state,
         rows=rows,
         power="" if public else R.power_block(
@@ -304,40 +306,82 @@ def calcium(HIST, WX, chems, public):
     calcium_html = ""
     if not public:
         from . import calcium as _ca
-        from . import chemicals as CH
-
-        def _fx(chem, amount, unit, pct, gallons):
-            spec = CH.CHEMICALS.get(chem)
-            if spec is None:
-                return None
-            return CH.effects(chem, amount, unit,
-                              float(pct) if pct not in (None, "") else spec["default_pct"],
-                              gallons)
-        # Drains from the maintenance log, and the depth that makes inches a
-        # share of the water: the traced shape's average, the one figure the
-        # Volume tab already shows. No trace, no depth, and the page says so.
-        from . import equipment as _eqm, pool_shape as _ps
-        _drains = _eqm.drains(R.rows(_eqm.FILE), R.when)
-        _depth = None
-        try:
-            _shape = _ps.load()
-            if _shape and _shape.get("points"):
-                _v, _ = _ps.compute(_shape)
-                _depth = (_v or {}).get("average_depth_ft")
-        except Exception:                                # noqa: BLE001
-            _depth = None        # a shape that will not compute is no depth
-        if not _depth:
-            try:
-                _depth = float(R.POOL.get("average_depth_ft") or 0) or None
-            except (TypeError, ValueError):
-                _depth = None
-        CA_ROWS = _ca.intervals(HIST.get("ch", []), WX, chems, config.volume(R.CFG), _fx,
-                                R.when, drains=_drains, depth_ft=_depth)
+        _drains, _depth = drains_and_depth()
+        CA_ROWS = _ca.intervals(HIST.get("ch", []), WX, chems, config.volume(R.CFG),
+                                dose_effects, R.when, drains=_drains, depth_ft=_depth)
         CA_FIT = _ca.fit(CA_ROWS)
         CA_HEAT = _ca.heat_link(CA_ROWS)
         calcium_html = R.calcium_section(CA_ROWS, CA_FIT, CA_HEAT, bool(WX),
                                          _ca.drain_note(CA_ROWS, _depth))
     return calcium_html
+
+
+def dose_effects(chem, amount, unit, pct, gallons):
+    """chemicals.effects() for a logged row, whose strength may be blank.
+
+    The shape calcium.py and volume_fit.py take, so the dose arithmetic stays
+    in chemicals.py and the blank-strength rule is written once.
+    """
+    from . import chemicals as CH
+    spec = CH.CHEMICALS.get(chem)
+    if spec is None:
+        return None
+    return CH.effects(chem, amount, unit,
+                      float(pct) if pct not in (None, "") else spec["default_pct"],
+                      gallons)
+
+
+def drains_and_depth():
+    """([(datetime, inches)], average depth in feet or None).
+
+    Drains from the maintenance log, and the depth that makes inches a share
+    of the water: the traced shape's average, the one figure the Volume tab
+    already shows, then the Settings figure. No trace, no depth, and the
+    sections that need one say so.
+    """
+    from . import equipment as _eqm, pool_shape as _ps
+    drains = _eqm.drains(R.rows(_eqm.FILE), R.when)
+    depth = None
+    try:
+        shape = _ps.load()
+        if shape and shape.get("points"):
+            v, _ = _ps.compute(shape)
+            depth = (v or {}).get("average_depth_ft")
+    except Exception:                                    # noqa: BLE001
+        depth = None             # a shape that will not compute is no depth
+    if not depth:
+        try:
+            depth = float(R.POOL.get("average_depth_ft") or 0) or None
+        except (TypeError, ValueError):
+            depth = None
+    return drains, depth
+
+
+# The panel's salt as one figure a day (its median), and only from a day the
+# panel was heard for at least three hours of fifteen-minute samples.
+PANEL_SALT_MIN_SAMPLES = 12
+
+
+def volume_from_doses(HIST, WX, src, public):
+    """How much water the logged doses say is in the pool. See volume_fit.py."""
+    if public:
+        return ""
+    from . import volume_fit as _vf, equipment as _eqm
+    series = {m: [dict(p, dated=len(str(p.get("d") or "")) == 10)
+                  for p in HIST.get(m, [])] for m in _vf.FIT_MEASURES}
+    for day, d in sorted(_eqm._per_day(src.samples, R.when, R.num).items()):
+        if d.get("salt") is not None and d["n"] >= PANEL_SALT_MIN_SAMPLES:
+            series["salt"].append({"d": day, "v": d["salt"], "src": "Panel",
+                                   "dated": True})
+    gallons = config.volume(R.CFG)
+    drains, depth = drains_and_depth()
+    rows = _vf.intervals(series, WX, src.chems, gallons, dose_effects, R.when,
+                         drains=drains, depth_ft=depth)
+    f = _vf.fit(rows, gallons, bool(WX))
+    pod = [(R.when(r.get("measured")), R.num(r.get("free_cl"))) for r in src.readings]
+    bounds = _vf.chlorine_bounds(pod, src.chems, gallons, dose_effects, R.when) \
+        if gallons else []
+    return R.volume_fit_section(rows, f, bounds, gallons, bool(WX))
 
 
 DAY_WINDOW = 30
@@ -761,8 +805,12 @@ def data_tables(src, public):
                     ["measured", "free_cl", "ph", "water_temp", "skimmer_flow", "status", "alerts"],
                     source=src_("readings.csv"))
               + R.data_table("WaterGuru lab (mailed-in sample)", lab,
+                      # result_at: a mailed result is placed on the day it was
+                      # SAMPLED (corrections.py), and the day WaterGuru reported
+                      # it is the stamp a correction to it is keyed on.
                       ["measured", "ta", "ch", "cya", "salt", "phosphates",
-                       "copper", "iron", "saturation_index"], source=src_("lab.csv"))
+                       "copper", "iron", "saturation_index", "result_at"],
+                      source=src_("lab.csv"))
               + R.data_table("Leslie's in-store tests", leslies,
                       ["measured", "score", "free_cl", "total_cl", "ph", "ta", "ch",
                        "cya", "iron", "copper", "phosphates", "salt", "issues"],

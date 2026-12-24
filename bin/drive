@@ -33,6 +33,7 @@ import re
 import socketserver
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from poolhound import config, contrast, headers, render, style  # noqa: E402
@@ -1033,6 +1034,171 @@ def drive_session(sync_playwright, site, port):
     return len(FAILS) == fails_before
 
 
+def drive_drain(sync_playwright, site, port):
+    """The Pool drain card: the live state it shows, and what it sends.
+
+    The valve's state is fetched from /api/drain, never rendered, so the card
+    is driven against the answers it will meet: not connected, connected but
+    the Pi cannot open it (buttons off, and said), and open with water going.
+    Then a press: the dialog must name the minutes typed, the command must be
+    the `drain` the agent validates, and a run past the cap is refused here
+    before anything is sent.
+    """
+    ident = {"ok": True, "user": "someone@example.com", "public": True,
+             "signed_in": True, "token": "t1", "role": "operate", "agents": 1,
+             "pending": {}, "states": {}}
+    httpd = serve(site, port, ident)
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            # AN OPERATOR FIRST: the drain is admin only (access.ACTION_NEEDS),
+            # so the buttons must be off for them and the card must say why.
+            pg = browser.new_page(viewport={"width": 390, "height": 800})
+            pg.route("**/api/drain", lambda r: r.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"configured": True, "control": True, "state": "closed"})))
+            pg.goto(f"http://127.0.0.1:{port}/admin.html", wait_until="networkidle")
+            pg.click('[data-tab="control"]')
+            print("\n  admin.html — the Pool drain card")
+            _settle(pg, "() => document.getElementById('drain-state').textContent"
+                        ".includes('needs admin')")
+            got = pg.evaluate("""() => [document.getElementById('drain-open').disabled,
+              document.getElementById('drain-state').textContent]""")
+            check("an operator: the buttons are off, and it says admin",
+                  (got[0], "needs admin" in got[1]), (True, True))
+            pg.close()
+            ident["role"] = "admin"
+            pg = browser.new_page(viewport={"width": 390, "height": 800})
+            errors, dialogs, sent, pending = [], [], [], []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            violations = csp_watch(pg)
+            answer = {"body": {"configured": False, "control": False, "state": "unknown"}}
+            asked = []
+
+            def drain_route(r):
+                asked.append(time.monotonic())
+                r.fulfill(status=200, content_type="application/json",
+                          body=json.dumps(answer["body"]))
+            pg.route("**/api/drain", drain_route)
+
+            def control(route):
+                body = json.loads(route.request.post_data or "{}")
+                sent.append(body)
+                what = ("Pool drain closed" if body.get("value") == 0
+                        else f"Pool drain open for {body.get('value')} min")
+                if pending:
+                    # As the live server answers: queued for the Pi, no result.
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps({"what": what, "pending": True}))
+                    return
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps({"what": what, "result": {
+                                  "ok": True, "detail": "open, and its own timer "
+                                                        "shuts it in 30 min"}}))
+            pg.route("**/api/control", control)
+
+            def on_dialog(d):
+                dialogs.append(d.message)
+                d.accept()
+            pg.on("dialog", on_dialog)
+            pg.goto(f"http://127.0.0.1:{port}/admin.html", wait_until="networkidle")
+            pg.click('[data-tab="control"]')
+
+            def card():
+                return pg.evaluate("""() => ({
+                  state: document.getElementById('drain-state').textContent,
+                  open: document.getElementById('drain-open').disabled,
+                  close: document.getElementById('drain-close').disabled,
+                  msg: document.getElementById('drain-msg').textContent})""")
+
+            def reload_state(body):
+                answer["body"] = body
+                pg.reload(wait_until="networkidle")
+                pg.click('[data-tab="control"]')
+                _settle(pg, "() => !document.getElementById('drain-state')"
+                            ".textContent.startsWith('Asking') && ROLE === 'admin'")
+                pg.wait_for_timeout(200)
+                return card()
+
+            c = reload_state({"configured": False, "control": False, "state": "unknown"})
+            check("not connected: said, and nothing to press",
+                  ("not connected" in c["state"], c["open"], c["close"]), (True, True, True))
+            c = reload_state({"configured": True, "control": False, "state": "closed"})
+            check("watching only: the buttons are off, and it says why",
+                  (c["state"].startswith("Closed.") and "not set up" in c["state"],
+                   c["open"]), (True, True))
+            c = reload_state({"configured": True, "control": True, "state": "open",
+                              "open_min": 12, "run_gal": 38.0})
+            check("open: for how long and how much",
+                  (c["state"], c["open"], c["close"]),
+                  ("Open 12 min, 38 gal so far.", False, False))
+            pg.fill("#drain-min", "30")
+            pg.click("#drain-open")
+            _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('timer')")
+            check("the dialog names the minutes typed",
+                  bool(dialogs) and dialogs[-1].startswith("Open the pool drain for 30 min"), True)
+            check("the command is the drain, in minutes",
+                  sent[-1:], [{"action": "drain", "device": "Drain_Valve", "value": 30}])
+            check("and the answer is the Pi's, not 'done'",
+                  card()["msg"], "Pool drain open for 30 min — open, and its own timer "
+                                 "shuts it in 30 min")
+            n = len(sent)
+            pg.fill("#drain-min", "500")
+            pg.click("#drain-open")
+            check("a run past the cap is refused before it is sent",
+                  (len(sent) == n, "1 to 110" in card()["msg"]), (True, True))
+            pg.click("#drain-close")
+            _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('closed')")
+            check("close is the drain at 0", sent[-1:],
+                  [{"action": "drain", "device": "Drain_Valve", "value": 0}])
+            # SENT, THEN THE VALVE: the live answer is "pending", and only the
+            # valve's own new state may replace "waiting for the Pi". 2026-12-23
+            # it never did, while the valve opened, ran and shut beside it.
+            c = reload_state({"configured": True, "control": True, "state": "closed",
+                              "since": "2026-12-23T16:55:56"})
+            pending.append(True)
+            pg.fill("#drain-min", "2")
+            pg.click("#drain-open")
+            _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('waiting')")
+            check("a queued press says it is waiting for the Pi",
+                  card()["msg"], "Pool drain open for 2 min — sent, waiting for the Pi")
+            answer["body"] = {"configured": True, "control": True, "state": "open",
+                              "since": "2026-12-23T17:01:24", "open_min": 0, "run_gal": 0}
+            _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('reports')")
+            check("and the valve's own state replaces it once it moves",
+                  card()["msg"], "Pool drain open for 2 min — the valve reports it open")
+            check("a run just begun is not 'open for 0 min', and says its length",
+                  card()["state"], "Opened under a minute ago, for 2 min, 0 gal so far.")
+            answer["body"] = dict(answer["body"], open_min=1, run_gal=3.2)
+            _settle(pg, "() => document.getElementById('drain-state').textContent.startsWith('Open 1')", timeout=25000)
+            check("then the minutes gone, of the minutes asked",
+                  card()["state"], "Open 1 min of 2, 3.2 gal so far.")
+            # WHILE A RUN IS OPEN THE CARD ASKS EVERY FEW SECONDS, so it follows
+            # the valve to within a few: 2026-12-23 it trailed the server by
+            # 14 s on the open and 19 s on the close, asking every 20.
+            n0 = len(asked)
+            pg.wait_for_timeout(7000)
+            check("while the drain is open it asks every few seconds",
+                  len(asked) - n0 >= 2, True)
+            answer["body"] = {"configured": True, "control": True, "state": "closed",
+                              "since": "2026-12-23T17:03:24"}
+            _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('shut')", timeout=25000)
+            check("and the message follows it to the valve shutting",
+                  (card()["state"], card()["msg"]),
+                  ("Closed.", "Pool drain open for 2 min — done, the valve has shut"))
+            n0 = len(asked)
+            pg.wait_for_timeout(7000)
+            check("and once it is shut, it goes back to asking seldom",
+                  len(asked) - n0 <= 1, True)
+            pending.clear()
+            check("and the script raised nothing", errors, [])
+            check("the policy refused nothing the page needs", violations, [])
+            browser.close()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def main():
     port = 8788
     if "--port" in sys.argv:
@@ -1296,6 +1462,8 @@ def main():
     # An open tab while the server changes under it: a stand-in whose answer
     # the case rewrites, on a port of its own.
     drive_session(sync_playwright, site, port + 2)
+    # The Pool drain card, against each answer /api/drain gives.
+    drive_drain(sync_playwright, site, port + 3)
 
     print()
     if FAILS:

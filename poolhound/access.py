@@ -123,6 +123,9 @@ NEEDS = {
     "/api/scenes":           "view",
     # The panel's own programs and AqualinkD's schedules, as the Pi read them.
     "/api/panel-schedules":  "view",
+    # Whether the drain valve is open and how much has gone: what the Control
+    # tab's drain card shows, to anybody who can see the card.
+    "/api/drain":            "view",
 
     "/api/settings":         "admin",
     "/api/credential":       "admin",
@@ -191,6 +194,7 @@ ROLE_UI = {
     "/api/schedules":        "",
     "/api/scenes":           "",
     "/api/panel-schedules":  "",
+    "/api/drain":            "",
     # The download links are anchors, and an anchor has no .disabled -- setting
     # it is a silent no-op, which is how a view-only reader kept a working
     # "download the whole history" link. They are hidden instead, by the page
@@ -521,5 +525,20 @@ def allows(have, need):
 def may(who, route, cfg=None, roles=None):
     """(allowed, needed_level, held_level) for one write route."""
     need = NEEDS.get(route, "admin")
+    have = role(who, cfg, roles)
+    return allows(have, need), need, have
+
+
+# WHAT ONE ACTION ON /api/control COSTS, where it is more than the route's
+# `operate`. Opening the pool's drain empties water that has to be bought
+# back and re-balanced, and the household decided on 2026-12-22 that only an
+# admin may do it. Checked by routes_write.control() after the route's own
+# check, so an action missing from here costs what the route costs.
+ACTION_NEEDS = {"drain": "admin"}
+
+
+def may_action(who, action, cfg=None, roles=None):
+    """(allowed, needed_level, held_level) for one /api/control action."""
+    need = ACTION_NEEDS.get(action, NEEDS["/api/control"])
     have = role(who, cfg, roles)
     return allows(have, need), need, have

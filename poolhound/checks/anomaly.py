@@ -245,6 +245,45 @@ def t_a_sensor_that_stopped_is_the_samplers_fault_not_the_pools():
           [("sensor_range", "info")])
 
 
+def t_a_gap_in_the_samples_is_not_a_stuck_sensor():
+    """MEASURED, 13-14 Dec 2026: the Pi sent nothing for 43.9 h, and the one
+    42° reading either side of the silence was sent as a stuck air sensor,
+    serious. Readings that stopped are the collector alert's to say."""
+    gone = (T0 + dt.timedelta(days=1, hours=2, minutes=30),
+            T0 + dt.timedelta(days=2, hours=22))
+    rows = []
+    for r in _pool(4):
+        t = when(r["ts"])
+        if gone[0] < t < gone[1]:
+            continue
+        if abs(t - gone[0]) <= Q or abs(t - gone[1]) <= 2 * Q:
+            r["air_temp"] = "42"
+        rows.append(r)
+    check("42° either side of a day and a half of silence",
+          [o for o in _detect(rows) if o["rule"] == "sensor_stuck"], [])
+
+
+def t_an_ended_anomaly_is_said_once_even_as_it_ages_out():
+    """MEASURED, 21 Dec 2026: an occurrence that STARTED more than eight days
+    ago and ENDED less than seven ago was recorded, forgotten by the start-
+    based horizon in the same pass, and sent again every thirty minutes."""
+    from .. import watch as W
+
+    def stuck(t, r):
+        if T0 + dt.timedelta(hours=12) <= t < T0 + dt.timedelta(days=2, hours=12):
+            r["air_temp"] = "71"
+    rows = _pool(9, edit=stuck)
+    now = when(rows[-1]["ts"]) + dt.timedelta(minutes=5)
+    sent = []
+    st = {"anomaly": {}}
+    for i in range(3):
+        W._watch_anomalies({}, now + i * 2 * Q, st, True, False, samples=rows,
+                           notify_fn=lambda **kw: sent.append(kw["title"]) or True,
+                           inputs={})
+    check("a stuck air sensor from last week is said once, not each run",
+          len(sent), 1)
+
+
 def t_config_moves_a_threshold_and_switches_a_rule_off():
     def cold(t, r):
         if t.date() == (T0 + dt.timedelta(days=2)).date() and 2 <= t.hour < 4:
@@ -561,6 +600,14 @@ def _register():
          _an('            pri="fix" if serious else "watch", title=o["title"],',
              '            pri="watch", title=o["title"],'),
          "a heater running dry filed under keep an eye on"),
+        (t_a_gap_in_the_samples_is_not_a_stuck_sensor,
+         _an('            if cur and prev is not None and t - prev > ctx["gap"]:',
+             '            if False:'),
+         "a day and a half with no samples sent as a stuck air sensor"),
+        (t_an_ended_anomaly_is_said_once_even_as_it_ages_out,
+         _watch_live('              if not r.get("open") and k not in reported',
+                     '              if not r.get("open")'),
+         "the same week-old alert mailed every thirty minutes"),
         (t_the_example_config_names_every_rule_and_threshold, _an_extra_rule,
          "a rule nobody can find out how to configure"),
     ])

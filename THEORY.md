@@ -466,6 +466,88 @@ when the season turns), and it should be made on purpose.
 
 ---
 
+## The volume is a coefficient too
+
+Every dose figure divides by the pool's volume, and on most installs that
+number is a guess. But a dose's effect on any species that only *dilutes* —
+alkalinity, calcium, stabiliser, salt — is inversely proportional to the
+water it lands in, so a dose with a measured response is a measurement of the
+volume. `volume_fit.py` reads every one of them at once:
+
+```
+Δm  =  k·predicted_m  +  a_m·days  +  b_m·inches of rain
+```
+
+for each pair of consecutive results of measure `m` from **one** instrument,
+where `predicted_m` is what `chemicals.effects()` says the doses in between
+did at the configured volume, and the pool holds `configured ÷ k` gallons.
+
+**One `k`, many `a` and `b`.** All four measures dilute in the same water, so
+they share the one coefficient that is about the water; each keeps its own
+drift and rain response, which are about the chemistry. That is what makes
+the fit stronger than its doses: an undosed fortnight says nothing about `k`
+directly, but it pins `a` and `b`, and a dosed interval with its drift and rain
+already known says much more about `k` than the same interval alone. No
+intercept — no time, no rain and no dose is no change.
+
+It is the same shape as calcium's fit, and inherits its cautions. **pH is not
+used**: the step from alkalinity to pH is the soft rule of thumb above, and a pH
+response would measure the rule as much as the water. **Free chlorine is not
+fitted** because it is consumed while it is measured; it gives a ceiling
+instead — had every dose of it survived, the pool could hold at most this much.
+Pairs across labs measure the labs. A reading taken while a dose is still
+mixing measures the eddy around where it went in. And the answer is graded by
+leaving each dosed interval out in turn, because one large dose read against a
+noisy result can drag the line by itself.
+
+The fitted volume is shown **beside** the traced one, never averaged into it,
+and nothing switches the dose arithmetic over to it automatically: like every
+other coefficient here, feeding a measured figure back into the doses is a
+decision made on purpose.
+
+## Water in and out, and draining for the rain
+
+Rain is water with nothing in it. Overflow and splash take a share of the
+pool's chemistry with them, and the calcium fit's rain term `b` is how much,
+for this pool — *but only the share nobody measured*. The drain meter
+(`docs/WATER-METERS.md`) measures the deliberate share in gallons, and in a
+salt pool with heavy rain that is most of it: the water has to come off, or the
+salt and stabiliser are diluted by whatever the sky added and the pool
+overflows with the rest.
+
+**How long to drain is arithmetic on three figures**, `water.suggestion()`:
+
+```
+gallons  =  (rain − evaporation) since the last drain  ×  surface area  ×  7.48 ÷ 12
+minutes  =  gallons ÷ the drain's rate, rounded up to five
+```
+
+with rain and evaporation (`rain_in`, `et0_in`) Open-Meteo's for ended days,
+no further back than a week; the surface from `[meters] surface_sqft` or the
+traced outline; and the rate from the drain meter.
+
+**The rate is measured, not configured**, because it is a property of this
+pool's pipe and pump and of the water above the outlet: it falls a little as
+the level does. `water.drain_rate()` takes the median of the finished drains
+the meter counted; a setting stands in only until the first one. The first
+timed drain gave 12.0 L/min — 3.17 gal/min — and the median replaces it as
+soon as there are others.
+
+**The figure is a lower bound, and the page says so.** Rain off the deck and
+the roof runs into the pool and is not in a figure per square foot of water,
+and the rain is a model's for a location rounded to a tenth of a degree, not a
+gauge at the pool. Reference evapotranspiration is a crop's, and a pool loses
+somewhat more than it. Both biases point the same way: the pool has gained at
+least this much.
+
+What the meters make possible next is the **balance** — fill + rain × area −
+drain is what evaporation, splash and leaks took — and with it the first
+evaporation figure this product has had, and dilution in gallons rather than
+inches in both the calcium and the volume fits. Both are designed in
+`docs/WATER-METERS.md` and not yet built.
+
+---
+
 ## Equipment health — the same record, read for wear
 
 The coefficients above describe the water. Three more describe the machinery,

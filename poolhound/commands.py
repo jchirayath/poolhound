@@ -204,7 +204,23 @@ def setpoint_value(device, row):
             pass
     return raw
 
-ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron")
+ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron", "drain")
+
+# THE POOL'S DRAIN VALVE, which is not on the panel. A valve timer on its own
+# gateway, reached by the Pi through Home Assistant (havalve.py), and opened
+# for a number of MINUTES: `value` is how long, and 0 shuts it. The valve's
+# own run timer is set to that length BEFORE it is opened, so the valve closes
+# itself on time with the Pi, Home Assistant and the server all gone -- the
+# agent never opens it without that timer read back first.
+#
+# DRAIN_MAX_MIN is under water.DRAIN_OPEN_H on purpose. The drain-open alert
+# fires past two hours, and the meter reader sees the close up to five
+# minutes late, so a run the product itself offers must never be long enough
+# to raise the alarm the product raises about runs left open.
+DRAIN_DEVICE = "Drain_Valve"
+DRAIN_LABEL = "Pool drain"
+DRAIN_MAX_MIN = 110
+DRAIN_COOLDOWN_S = 30
 
 # THE HEATERS' OWN SWITCH. A heater is two things on this panel, and the PDA's
 # home screen shows both: its temperature (a setpoint, above) and whether it is
@@ -381,6 +397,8 @@ def is_off(cmd):
     a = (cmd or {}).get("action")
     if a == "all_off":
         return True
+    if a == "drain":
+        return cmd.get("value") in (0, "0")
     if a in ("set", "heat"):
         return (cmd.get("value") in (0, "0", False))
     # A temperature is never an off: a heater is stopped by its own switch,
@@ -576,6 +594,23 @@ def validate_shape(cmd, now=None):
         return out
 
     device = cmd.get("device")
+    if action == "drain":
+        if device != DRAIN_DEVICE:
+            raise Refused(f"{device!r} is not the drain valve")
+        raw = cmd.get("value")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise Refused("the drain takes a number of minutes, or 0 to close it")
+        try:
+            m = float(raw)
+        except ValueError:
+            raise Refused("the drain takes a number of minutes, or 0 to close it")
+        if m != int(m) or not 0 <= m <= DRAIN_MAX_MIN:
+            raise Refused(f"the drain opens for 1 to {DRAIN_MAX_MIN} whole minutes, "
+                          f"or 0 to close it")
+        out["device"] = device
+        out["value"] = int(m)
+        return out
+
     if action == "heat":
         if device not in HEATERS:
             raise Refused(f"{device!r} is not a heater this agent will switch")
@@ -636,6 +671,8 @@ def cooldown_for(cmd, heating=False):
                    max(SETPOINTS[h]["cooldown_s"] for h in HEATERS))
     if cmd.get("action") == "all_off":
         return 30
+    if cmd.get("action") == "drain":
+        return DRAIN_COOLDOWN_S
     if cmd.get("action") == "resync":
         return 60
     if cmd.get("action") == "program":
@@ -678,6 +715,13 @@ def describe(cmd, cfg=None):
         t = program_times(cmd.get("value"))
         return (f"{d} program to on {clock_words(t[0])}, off {clock_words(t[1])}"
                 if t else f"{d} program change")
+    if a == "drain":
+        try:
+            m = int(cmd.get("value"))
+        except (TypeError, ValueError):
+            return f"{DRAIN_LABEL} change"
+        return (f"{DRAIN_LABEL} closed" if m == 0
+                else f"{DRAIN_LABEL} open for {m} min")
     label = label_for(d, cfg)
     if a in ("set", "heat"):
         return f"{label} {'on' if cmd.get('value') else 'off'}"
@@ -758,6 +802,8 @@ def catalogue(cfg=None):
                           "read_only": v.get("read_only") or None}
                       for k, v in SETPOINTS.items()},
         "actions": list(ACTIONS), "heaters": list(HEATERS), "max_age_s": MAX_AGE_S,
+        "drain": {"device": DRAIN_DEVICE, "label": DRAIN_LABEL,
+                  "max_min": DRAIN_MAX_MIN, "cooldown_s": DRAIN_COOLDOWN_S},
         "rate_limit": RATE_LIMIT, "rate_window_s": RATE_WINDOW_S,
     }
 

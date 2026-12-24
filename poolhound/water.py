@@ -1,0 +1,664 @@
+"""Water in and water out: the fill meter, the drain meter, the drain valve.
+
+docs/WATER-METERS.md owns the design. This module is its Phase 1, the
+collecting half: what a reading is, what is refused, and how it is stored. The
+deriving half -- runs, gallons between two lab results, the balance -- is
+Phase 2 and will live here too, so that no two tabs can disagree about a
+gallon.
+
+WHAT A METER SENDS IS A RUN COUNTER, NOT A RUNNING TOTAL. Measured on the
+drain meter, 2026-12-22: the RESTMO entity named `instant_flow_rate` counts up
+from zero while water flows, holds its last value after the flow stops, and
+starts from zero at the next run. So a stored reading is "how far the run in
+progress, or the last one, had got", and a fall is the next run starting.
+
+THE UNIT IS CONFIGURED, NEVER READ OFF HOME ASSISTANT'S LABEL. That meter's
+label says `0.1L` and its numbers are whole litres: 121.3 on the meter was the
+32 gallons the RESTMO app showed. Believing the label would store every drain
+at a tenth of its size. The agent sends the unit it was told
+(POOLHOUND_METER_UNIT), and `raw` and `unit` are kept beside the converted
+figure, so a wrong setting is correctable afterwards.
+
+AN IDLE METER SAYS NOTHING. The same meters went from one evening to the next
+morning without a single report, because nothing flowed. So nothing here
+grades a meter on how recently it reported: a silent meter is the ordinary
+case. What can be judged is whether the agent reached Home Assistant (the
+status file below), whether Home Assistant calls the meter unavailable, and
+whether the drain counted water while the valve was open.
+"""
+import csv
+import datetime as dt
+import json
+import math
+import os
+import re
+
+from . import config, locking
+from .values import CLOCK_SKEW, when
+
+# THE COLUMN LIST, in one place (CLAUDE.md: every writer of a shared CSV calls
+# locking.append_row, and a column list lives in ONE place).
+COLS = ("ts", "role", "counter_gal", "raw", "unit", "battery", "read_at", "by")
+FILE = "meters.csv"
+LOCK = "meters"
+STATUS = "meters-status.json"
+
+METER_ROLES = ("fill", "drain")
+VALVE_ROLES = ("valve",)
+ROLES = METER_ROLES + VALVE_ROLES
+
+# Litres become gallons here and nowhere else.
+UNITS = {"L": 0.264172052, "gal": 1.0}
+
+# A PLAUSIBILITY BOUND IN GALLONS, NOT A UNIT. A run counter larger than the
+# whole pool several times over is a misread or a unit set wrong by a factor
+# of a thousand, not a drain. (CLAUDE.md has the story of a temperature
+# ceiling left on a salt reading; this one is named for what it bounds.)
+METER_MAX_GAL = 50_000
+
+# What Home Assistant says when it cannot see a device. Stored as said, with
+# no figure, because "the meter could not be seen" is a fact worth keeping and
+# a zero would be a reading nobody took.
+GONE = ("unavailable", "unknown")
+VALVE_STATES = {"on": "open", "off": "closed"}
+
+# A reading older than the newest one already stored for its role by more
+# than this is a replay, not a retry: a retry arrives within minutes.
+REPLAY = dt.timedelta(days=1)
+
+# How much of the file's tail is read to find duplicates. A duplicate only
+# arrives from the agent retrying a push it is not sure landed.
+TAIL = 256 * 1024
+
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:?\d{2}|Z)")
+_HA_WORD = re.compile(r"[A-Za-z0-9_ .:-]{0,80}")
+
+
+def gallons(raw, unit):
+    """A meter's figure in US gallons, or ValueError saying why it is not one."""
+    if unit not in UNITS:
+        raise ValueError(f"unit {unit!r} is not one of {', '.join(UNITS)}")
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{raw!r} is not a number")
+    if not math.isfinite(v) or v < 0:
+        raise ValueError(f"{raw!r} is not a finite, non-negative figure")
+    g = v * UNITS[unit]
+    if g > METER_MAX_GAL:
+        raise ValueError(f"{g:.0f} gallons is past the {METER_MAX_GAL} gallon "
+                         f"plausibility bound; check the unit")
+    return round(g, 3)
+
+
+def stamp(text):
+    """Home Assistant's ISO time, as the local-with-offset form we store."""
+    text = str(text or "").strip()
+    if not _STAMP.fullmatch(text):
+        raise ValueError("a reading needs an ISO timestamp with an offset")
+    # Parsed by values.when(), which owns it, to naive-local, then given this
+    # machine's offset back: the form every other writer stores.
+    t = when(text)
+    if t is None:
+        raise ValueError("a reading needs an ISO timestamp with an offset")
+    return t.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def battery(v):
+    """A battery percent, '' when absent, or ValueError."""
+    if v in (None, ""):
+        return ""
+    try:
+        b = float(v)
+    except (TypeError, ValueError):
+        if str(v).strip().lower() in GONE:
+            return ""
+        raise ValueError(f"battery {v!r} is not a number")
+    if not math.isfinite(b) or not 0 <= b <= 100:
+        raise ValueError(f"battery {v!r} is not a percent")
+    return f"{b:g}"
+
+
+def validate(reading, now=None):
+    """One reading as the agent sent it -> the row to store, or ValueError.
+
+    Refused: an unknown role, a time that is not ISO with an offset or is in
+    the future, a meter figure that is not finite or not in a known unit, a
+    valve state that is neither on nor off nor unseen, and a battery that is
+    not a percent.
+    """
+    now = now or dt.datetime.now()
+    role = str(reading.get("role") or "")
+    if role not in ROLES:
+        raise ValueError(f"role {role!r} is not one of {', '.join(ROLES)}")
+    ts = stamp(reading.get("ts"))
+    if when(ts) > now + CLOCK_SKEW:
+        raise ValueError(f"{ts} is in the future")
+    raw = str(reading.get("raw") if reading.get("raw") is not None else "").strip()
+    row = {"ts": ts, "role": role, "counter_gal": "", "raw": raw, "unit": "",
+           "battery": battery(reading.get("battery")), "by": "agent"}
+    if raw.lower() in GONE:
+        row["raw"] = raw.lower()
+        return row
+    if role in VALVE_ROLES:
+        if raw.lower() not in VALVE_STATES:
+            raise ValueError(f"a valve is on, off or unavailable, not {raw!r}")
+        row["raw"] = VALVE_STATES[raw.lower()]
+        return row
+    unit = str(reading.get("unit") or "")
+    row["counter_gal"] = f"{gallons(raw, unit):g}"
+    row["unit"] = unit
+    return row
+
+
+def _tail(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        f.seek(max(0, size - TAIL))
+        chunk = f.read().decode("utf-8", "replace")
+    lines = chunk.splitlines()
+    if size > TAIL and lines:
+        lines = lines[1:]               # mid-row after the seek
+    elif lines:
+        lines = lines[1:]               # the header
+    out = []
+    for f in csv.reader(lines):
+        if len(f) >= 4:
+            out.append(dict(zip(COLS, f)))
+    return out
+
+
+def ingest(body, cfg, now=None):
+    """POST /api/agent/meter: what the agent read off Home Assistant.
+
+    The body is {"read_at", "ha", "readings": [{role, ts, raw, unit, battery}]}.
+    Each reading is validated on its own and the good ones are stored: one
+    meter sending nonsense must not stop the valve's open-and-shut rows, which
+    are what the drain-open alarm reads. A reading already stored (same role,
+    time and figure) is skipped silently, because the agent re-sends its whole
+    state hourly so that the status below stays fresh.
+
+    The status file is written on every push, readings or none: it is how the
+    server tells "the meters are quiet" from "the agent cannot reach Home
+    Assistant", and an idle meter is the ordinary case.
+    """
+    if not isinstance(body, dict):
+        return None, "a meter push is a JSON object"
+    readings = body.get("readings")
+    if not isinstance(readings, list) or len(readings) > 50:
+        return None, "a meter push needs a list of at most 50 readings"
+    now = now or dt.datetime.now()
+    ha = str(body.get("ha") or "")
+    if not _HA_WORD.fullmatch(ha):
+        ha = "unreadable"
+    read_at = ""
+    try:
+        read_at = stamp(body.get("read_at")) if body.get("read_at") else ""
+    except ValueError:
+        read_at = ""
+    data = config.data_dir(cfg)
+    path = os.path.join(data, FILE)
+    stored, refused, kept = 0, [], {}
+    with locking.exclusive(data, LOCK):
+        tail = _tail(path)
+        seen = {(r["role"], r["ts"], r["raw"]) for r in tail}
+        newest = {}
+        for r in tail:
+            t = when(r["ts"])
+            if t and (r["role"] not in newest or t > newest[r["role"]]):
+                newest[r["role"]] = t
+        for rd in readings:
+            if not isinstance(rd, dict):
+                refused.append({"role": "", "why": "a reading is a JSON object"})
+                continue
+            try:
+                row = validate(rd, now)
+            except ValueError as e:
+                refused.append({"role": str(rd.get("role") or "")[:16], "why": str(e)})
+                continue
+            kept[row["role"]] = {"ts": row["ts"], "raw": row["raw"],
+                                 "battery": row["battery"]}
+            t = when(row["ts"])
+            last = newest.get(row["role"])
+            if last and t < last - REPLAY:
+                refused.append({"role": row["role"],
+                                "why": f"{row['ts']} is more than a day older than "
+                                       f"the newest reading already stored"})
+                continue
+            key = (row["role"], row["ts"], row["raw"])
+            if key in seen:
+                continue
+            row["read_at"] = read_at
+            locking.append_locked(path, COLS, row)
+            seen.add(key)
+            newest[row["role"]] = max(t, last) if last else t
+            stored += 1
+        _write_status(data, {"received_at": now.astimezone().isoformat(timespec="seconds"),
+                             "read_at": read_at, "ha": ha, "roles": kept,
+                             # Whether the Pi can open the drain. A boolean
+                             # and nothing else: the page offers the buttons
+                             # on it, and the agent refuses regardless.
+                             "control": body.get("control") is True})
+    return {"stored": stored, "refused": refused}, None
+
+
+def _write_status(data, st):
+    path = os.path.join(data, STATUS)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def status(cfg=None, data=None):
+    """The last push's status, or None if the agent has never pushed one."""
+    data = data or config.data_dir(cfg)
+    try:
+        with open(os.path.join(data, STATUS), encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def valve_open_since(rows):
+    """When the drain valve opened, if its newest row says open; else None.
+
+    The opening is the first of the unbroken run of `open` rows at the end, so
+    a valve reported open five times is still one opening, dated by the first.
+    """
+    vs = sorted(((when(r.get("ts")), r.get("raw")) for r in rows
+                 if r.get("role") == "valve" and when(r.get("ts"))),
+                key=lambda p: p[0])
+    since = None
+    for t, raw in vs:
+        if raw == "open":
+            since = since or t
+        elif raw == "closed":
+            since = None
+        # "unavailable" says nothing about the valve, so it neither opens
+        # nor closes the run.
+    return since
+
+
+def counted_since(rows, role, t):
+    """Did `role`'s meter count water at or after `t`?
+
+    COUNTING IS A CHANGE IN THE FIGURE, NOT A FIGURE. The counter holds the
+    last run's volume until the next run starts, and Home Assistant re-reports
+    it with a fresh time whenever the integration reloads: 121.3, again, at
+    19:23 on 2026-12-22, with no water moving. Reading "a figure above zero
+    since the valve opened" would call that held value a drain in progress.
+    """
+    figs = []
+    for r in rows:
+        if r.get("role") != role:
+            continue
+        rt = when(r.get("ts"))
+        try:
+            g = float(r.get("counter_gal") or "nan")
+        except ValueError:
+            continue
+        if rt and math.isfinite(g):
+            figs.append((rt, g))
+    figs.sort(key=lambda p: p[0])
+    prev = None
+    for rt, g in figs:
+        # A meter's first figure has nothing before it, and is counted
+        # against zero: it is a run that has started.
+        if rt >= t and g != (0.0 if prev is None else prev) and g > 0:
+            return True
+        prev = g
+    return False
+
+
+# ------------------------------------------------------------------ alerts
+#
+# What bin/watch says about the water, decided here and sent there. Each
+# problem is a key with how long it must have lasted before it is said
+# (`after`), how often it is said again while it lasts (`remind`), and the
+# words. watch.py keeps when each one began; this module never sends.
+
+# An open drain empties the pool at about 190 gallons an hour (the drain was
+# calibrated on 2026-12-22 at 12.0 L/min), so two hours is about 380 gallons,
+# an inch or so off the top. Past that, somebody should know: the household
+# asked for two hours on 2026-12-22. `[meters] drain_open_h` changes it.
+DRAIN_OPEN_H = 2.0
+# The meter reported within four seconds of the valve opening, every five
+# seconds after. Ten minutes open and nothing counted is not a slow meter.
+NO_COUNT_MIN = 10
+# The agent pushes the meters hourly at the least, so three hours without a
+# push is the reader stopped, not a quiet pool.
+READER_STALE_H = 3.0
+LOW_BATTERY = 20
+LABEL = {"fill": "fill meter", "drain": "drain meter", "valve": "drain valve"}
+
+H = dt.timedelta(hours=1)
+
+
+def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True):
+    """{key: alert} for everything wrong with the water's instruments now.
+
+    `rows` is meters.csv, `st` the agent's last status (or None: no meters
+    configured, or never pushed, and nothing to say), `agent_ok` whether the
+    agent's samples are arriving -- when they are not, the pool controller's
+    own alarm already says so and a second one about its meters is noise.
+    """
+    out = {}
+    since = valve_open_since(rows)
+    if since:
+        open_for = now - since
+        if open_for >= dt.timedelta(hours=open_h):
+            out["drain_open"] = {
+                "after": dt.timedelta(0), "remind": H, "severity": "critical",
+                "urgent": True, "group": None,
+                "title": f"The drain valve has been open {open_for.total_seconds() / 3600:.1f} hours",
+                "subtitle": f"Open since {since.strftime('%-d %b %H:%M')}",
+                "message": ("An open drain lowers the pool by roughly 190 gallons an "
+                            "hour. If this is a long drain you meant, it can be left; "
+                            "if not, press Close it now on the Control tab's Pool drain "
+                            "card, or close it from Smart Life. The valve shuts "
+                            "itself after its own set duration, so one open this long "
+                            "is either set for a long drain or not shutting."),
+}
+        if open_for >= dt.timedelta(minutes=NO_COUNT_MIN) and \
+                not counted_since(rows, "drain", since):
+            out["drain_not_counting"] = {
+                "after": dt.timedelta(0), "remind": 24 * H, "severity": "serious",
+                "urgent": False, "group": None,
+                "title": "The drain valve is open and the drain meter counts nothing",
+                "subtitle": f"Open since {since.strftime('%-d %b %H:%M')}",
+                "message": ("Either no water is flowing (a hand valve shut, the pump "
+                            "off), or the meter or its gateway has stopped reporting. "
+                            "A drain nothing counted is one the chemistry cannot "
+                            "account for. The Smart Life app shows whether the meter "
+                            "is counting.")}
+    if not st:
+        return out
+    got = when(str(st.get("received_at") or ""))
+    if agent_ok and got and now - got >= dt.timedelta(hours=READER_STALE_H):
+        out["meter_reader"] = {
+            "after": dt.timedelta(0), "remind": 24 * H, "severity": "serious",
+            "urgent": False, "group": "collectors",
+            "title": "The water meters are not being read",
+            "subtitle": f"Last read {got.strftime('%-d %b %H:%M')}",
+            "message": ("The Pi's agent pushes the meters at least hourly and has "
+                        "not for hours, while its panel samples still arrive. Its "
+                        "meter thread has stopped or never started: "
+                        "journalctl -u poolhound-agent says which.")}
+        return out
+    ha = str(st.get("ha") or "")
+    if ha and ha != "ok":
+        out["home_assistant"] = {
+            "after": H, "remind": 24 * H, "severity": "serious",
+            "urgent": False, "group": "collectors",
+            "title": "The Pi cannot read Home Assistant",
+            "subtitle": f"The meter reader gets {ha}",
+            "message": ("Nothing is lost while this lasts if no water moves: each "
+                        "meter holds its last run. A run that starts while the last "
+                        "one was never read is lost. Check Home Assistant is up on "
+                        "the Pi, and that the token in /etc/poolhound/ha.token is "
+                        "still valid.")}
+        return out
+    for role, r in sorted((st.get("roles") or {}).items()):
+        name = LABEL.get(role, role)
+        if str(r.get("raw") or "") in GONE:
+            out[f"unseen_{role}"] = {
+                "after": 6 * H, "remind": 24 * H, "severity": "serious",
+                "urgent": False, "group": "collectors",
+                "title": f"Home Assistant cannot see the {name}",
+                "subtitle": "It has said unavailable for hours",
+                "message": ("Its gateway is offline, or its battery is flat. The "
+                            "Smart Life app shows which; a gateway can be unplugged "
+                            "and plugged back in, and a device the app cannot reach "
+                            "may have to be paired again.")}
+        try:
+            b = float(r.get("battery") or "nan")
+        except ValueError:
+            continue
+        if math.isfinite(b) and b < LOW_BATTERY:
+            out[f"battery_{role}"] = {
+                "after": dt.timedelta(0), "remind": 7 * 24 * H,
+                "severity": "critical" if role == "valve" else "info",
+                "urgent": role == "valve", "group": "collectors",
+                "title": f"The {name}'s battery is at {b:.0f}%",
+                "subtitle": "Replace it soon",
+                "message": ("A valve whose battery dies while it is open is the worst "
+                            "way for this to fail: the pool drains until somebody "
+                            "notices." if role == "valve" else
+                            "A meter with a flat battery counts nothing, and the "
+                            "water it misses cannot be recovered.")}
+    return out
+
+
+def recovered(key):
+    """The one line said when a problem that was told of has ended."""
+    role = key.split("_", 1)[1] if "_" in key else ""
+    name = LABEL.get(role, role)
+    return {"drain_open": "The drain valve is shut",
+            "drain_not_counting": "The drain meter is counting, or the valve is shut",
+            "meter_reader": "The water meters are being read again",
+            "home_assistant": "The Pi is reading Home Assistant again",
+            }.get(key) or (f"Home Assistant can see the {name} again"
+                           if key.startswith("unseen_") else
+                           f"The {name}'s battery is fine again")
+
+
+# ------------------------------------------------------------------ draining
+#
+# How fast the drain runs, how much rain has fallen since the last drain, and
+# how long to open it for. docs/WATER-METERS.md, "Opening the drain". Pure:
+# rows in, figures out, so the Control tab and the email say the same thing.
+
+# One inch of water over one square foot: 1/12 cubic foot, 7.48 gal a cube.
+GAL_PER_SQFT_IN = 7.48052 / 12
+# A run shorter than this is a test or a mistake, and its rate is mostly the
+# meter's first report arriving late.
+RATE_MIN_RUN_MIN = 5
+RATE_MIN_RUN = dt.timedelta(minutes=RATE_MIN_RUN_MIN)
+# Rain older than this is not what the pool is carrying now: the autofill,
+# splash and evaporation have all moved the level since.
+RAIN_WINDOW_DAYS = 7
+# Net rain under this is not worth a drain; at or over HEAVY_RAIN_IN it is
+# said by email as well as on the Control tab. `[meters] heavy_rain_in`.
+SUGGEST_MIN_IN = 0.25
+HEAVY_RAIN_IN = 1.0
+
+
+def _figures(rows, role):
+    out = []
+    for r in rows:
+        if r.get("role") != role:
+            continue
+        t = when(r.get("ts"))
+        try:
+            g = float(r.get("counter_gal") or "nan")
+        except ValueError:
+            continue
+        if t and math.isfinite(g):
+            out.append((t, g))
+    return sorted(out, key=lambda p: p[0])
+
+
+def drain_runs(rows):
+    """[(opened, closed, gallons or None)] for every drain that has finished.
+
+    Opened and closed come from the valve, the gallons from the drain meter's
+    run counter. The counter holds the last run's figure until the next run
+    starts and is re-reported with fresh times, so a figure equal to the one
+    held from before the opening is not this run's water.
+    """
+    vs = sorted(((when(r.get("ts")), r.get("raw")) for r in rows
+                 if r.get("role") == "valve" and when(r.get("ts"))),
+                key=lambda p: p[0])
+    spans, opened = [], None
+    for t, raw in vs:
+        if raw == "open":
+            opened = opened or t
+        elif raw == "closed" and opened:
+            spans.append((opened, t))
+            opened = None
+    figs = _figures(rows, "drain")
+    out = []
+    for o, c in spans:
+        held = None
+        for t, g in figs:
+            if t < o:
+                held = g
+        run = [g for t, g in figs if o <= t <= c + dt.timedelta(minutes=10)]
+        while run and held is not None and run[0] == held:
+            run.pop(0)
+        out.append((o, c, max(run) if run else None))
+    return out
+
+
+def drain_rate(rows, cfg=None):
+    """(gallons a minute, where that figure came from) or (None, why not).
+
+    MEASURED BEFORE SET: the median of the drains the meter counted, because
+    the rate is this pool's pipe and pump and changes as the level falls.
+    `[meters] drain_gpm` stands in until one has been measured.
+    """
+    rates = sorted(g / ((c - o).total_seconds() / 60)
+                   for o, c, g in drain_runs(rows)
+                   if g and c - o >= RATE_MIN_RUN)
+    if rates:
+        n = len(rates)
+        mid = rates[n // 2] if n % 2 else (rates[n // 2 - 1] + rates[n // 2]) / 2
+        return mid, f"measured over {n} drain{'s' if n != 1 else ''}"
+    try:
+        v = float(((cfg or {}).get("meters") or {}).get("drain_gpm") or "nan")
+    except (TypeError, ValueError):
+        v = float("nan")
+    if math.isfinite(v) and v > 0:
+        return v, "from the drain_gpm setting; no drain has been measured yet"
+    return None, "no drain has been measured yet, and drain_gpm is not set"
+
+
+def surface_sqft(cfg=None, shape=None):
+    """(square feet of water surface, where from) or (None, why not)."""
+    try:
+        v = float(((cfg or {}).get("meters") or {}).get("surface_sqft") or "nan")
+    except (TypeError, ValueError):
+        v = float("nan")
+    if math.isfinite(v) and v > 0:
+        return v, "the surface_sqft setting"
+    if shape:
+        from . import pool_shape
+        try:
+            got, _err = pool_shape.compute(shape)
+        except Exception:                                  # noqa: BLE001
+            got = None
+        a = (got or {}).get("area_sqft")
+        if a and a > 0:
+            return float(a), "the outline saved on the Volume tab"
+    return None, "the pool's surface area is not known: set surface_sqft or save an outline"
+
+
+def _num(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) and f > 0 else 0.0
+
+
+def suggestion(weather, rows, cfg=None, shape=None, now=None):
+    """How long to open the drain for the rain since the last drain.
+
+    NET OF EVAPORATION, AND SAID AS AN ESTIMATE. The rain is Open-Meteo's for
+    the pool's location, not a gauge at the pool, and evaporation is its
+    reference figure (et0), which a pool roughly matches. Only ended days are
+    counted -- the day in progress is not a day -- after the last drain closed,
+    and no further back than RAIN_WINDOW_DAYS. Water off the deck and the roof
+    is not in it, so the figure is the least the rain added.
+    """
+    now = now or dt.datetime.now()
+    today = now.date()
+    runs = drain_runs(rows)
+    last = runs[-1][1] if runs else None
+    start = today - dt.timedelta(days=RAIN_WINDOW_DAYS)
+    if last and last.date() >= start:
+        start = last.date() + dt.timedelta(days=1)
+    rain = evap = 0.0
+    days = []
+    for w in weather:
+        t = when(str(w.get("date") or "")[:10])
+        if not t:
+            continue
+        d = t.date()
+        if start <= d < today:
+            r = _num(w.get("rain_in") or w.get("precip_in"))
+            rain += r
+            evap += _num(w.get("et0_in"))
+            days.append(d)
+    net = max(0.0, rain - evap)
+    m = (cfg or {}).get("meters") or {}
+    heavy = _num(m.get("heavy_rain_in")) or HEAVY_RAIN_IN
+    area, area_from = surface_sqft(cfg, shape)
+    gpm, gpm_from = drain_rate(rows, cfg)
+    out = {"from": start.isoformat(), "to": (today - dt.timedelta(days=1)).isoformat(),
+           "days": len(days), "rain_in": round(rain, 2), "evap_in": round(evap, 2),
+           "net_in": round(net, 2), "last_drain": last.isoformat() if last else None,
+           "area_sqft": area, "area_from": area_from, "gpm": gpm, "gpm_from": gpm_from,
+           "gallons": None, "minutes": None, "runs": 0,
+           "worth_it": net >= SUGGEST_MIN_IN, "heavy": net >= heavy, "heavy_in": heavy}
+    if area:
+        out["gallons"] = round(net * area * GAL_PER_SQFT_IN)
+        if gpm and out["worth_it"]:
+            from .commands import DRAIN_MAX_MIN
+            mins = math.ceil(out["gallons"] / gpm / 5) * 5
+            out["minutes"] = mins
+            out["runs"] = math.ceil(mins / DRAIN_MAX_MIN)
+    return out
+
+
+def drain_words(sg):
+    """The suggestion as a sentence: the Control tab's card and the email."""
+    rain = (f"{sg['rain_in']:.2f} in of rain since "
+            + ("the last drain" if sg.get("last_drain") else f"{sg['from']}")
+            + f", less about {sg['evap_in']:.2f} in of evaporation: "
+            f"{sg['net_in']:.2f} in more water")
+    if sg.get("gallons") is None:
+        return rain + f". {sg['area_from'][0].upper()}{sg['area_from'][1:]}, so it cannot be put in gallons."
+    rain += f", about {sg['gallons']:,} gal"
+    if not sg.get("worth_it"):
+        return rain + ". Not worth a drain."
+    if sg.get("minutes") is None:
+        return rain + f". The drain's rate is not known ({sg['gpm_from']})."
+    from .commands import DRAIN_MAX_MIN
+    if sg["runs"] > 1:
+        return (rain + f". Drain for about {sg['minutes']} min in all, as "
+                f"{sg['runs']} runs of up to {DRAIN_MAX_MIN} min.")
+    return rain + f". Drain for about {sg['minutes']} min."
+
+
+def drain_state(rows, st, now=None):
+    """What the Control tab shows live: is the valve open, since when, how
+    much has gone, and can the Pi open it. /api/drain answers this."""
+    now = now or dt.datetime.now()
+    st = st or {}
+    vs = [(when(r.get("ts")), r.get("raw")) for r in rows if r.get("role") == "valve"]
+    vs = sorted((p for p in vs if p[0]), key=lambda p: p[0])
+    since = valve_open_since(rows)
+    state = "unknown"
+    for _t, raw in reversed(vs):
+        if raw in ("open", "closed"):
+            state = raw
+            break
+    run = None
+    if since:
+        held = None
+        figs = _figures(rows, "drain")
+        for t, g in figs:
+            if t < since:
+                held = g
+        now_figs = [g for t, g in figs if t >= since and g != held]
+        run = max(now_figs) if now_figs else 0.0
+    return {"state": state, "since": since.isoformat() if since else None,
+            "open_min": round((now - since).total_seconds() / 60) if since else None,
+            "run_gal": round(run, 1) if run is not None else None,
+            "control": st.get("control") is True,
+            "read_at": st.get("received_at"), "configured": bool(st)}

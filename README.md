@@ -102,8 +102,11 @@ The in-app **Guide** tab has the full parts list with links, and
 | 🛡️ **Limits that hold on their own** | A household ceiling on how long each heater may run, read from what the panel reports so it covers the wall panel too. *All off* turns the heaters off first, and an off is never held back. |
 | 🏠 **A page at the pool** | poolhound local, served by the Pi on the house network: the same circuits, scenes, schedules and salt cell output, working with the server unreachable, and a list of every change and where it came from. |
 | 🔔 **Alerts that reach a person** | A reading leaving safe limits, a source that has gone quiet, a heater that came on, a filter drawing less power because it needs a clean, or the scheduler itself stopping — and the Collection tab says whether each alert was delivered. |
+| 🌧️ **Drain after the rain** | The Control tab says how long the rain since the last drain needs — rain less evaporation, over the pool's surface, at the drain's measured rate — and opens the drain valve for that many minutes. The valve's own timer shuts it, so it closes on time with everything else gone. Admin only. |
+| 💧 **Water in and water out, metered** | A meter on the fill line and one on the drain, read by the Pi through Home Assistant: every drain in gallons rather than inches, and an alert for a valve left open, a drain the meter is not counting, or a battery running low. Optional. |
 | 🧪 **Dosing fitted to this pool** | What to do next, ordered by consequence, with the dose computed for this pool's volume and the reading it rests on. |
 | 📐 **A volume calculator anyone can use** | Trace a photograph or pick a stock shape; pool and spa separately, with an uncertainty band. Public, no sign-in. |
+| 📏 **The volume, measured by your doses** | Every logged dose is an experiment on the volume: what the labs saw against what the dose predicted, fitted across all of them with drift and rain taken out, graded, and shown beside the traced figure rather than replacing it. |
 
 Every press — a button, a scene, a schedule or the page at the pool — goes
 through the same path, so none of them can skip a check the others get:
@@ -274,6 +277,7 @@ flowchart LR
 
     WG["WaterGuru<br/><i>optional</i>"]
     LES["Leslie's<br/><i>optional</i>"]
+    WATER["Water meters ·<br/>drain valve<br/><i>optional, via<br/>Home Assistant</i>"]
 
     JANDY ---|"two wires"| USB
     USB ---|"USB"| PI
@@ -282,13 +286,14 @@ flowchart LR
     LES -.->|"lab results"| WEB
     WEB --- YOU
     PI -.-|"house network"| LOCAL
+    WATER -.-|"read on the Pi"| PI
 
     classDef pool fill:#eef4fb,stroke:#2a78d6,color:#16202b
     classDef app fill:#eafaf3,stroke:#1baf7a,color:#16202b
     classDef opt fill:#fdf3e7,stroke:#c98a2e,color:#16202b,stroke-dasharray:4 3
     class JANDY,USB,PI pool
     class WEB,YOU app
-    class WG,LES,LOCAL opt
+    class WG,LES,LOCAL,WATER opt
 ```
 
 **The panel is at the pool; the web app can be anywhere.** The only link between
@@ -297,7 +302,10 @@ opens it, so nothing needs to reach into the house. The dashed boxes are
 optional. Two are where water *test results* come from, and poolhound works
 without either (you can type readings in by hand, or use it purely to control
 the pool). The third, **poolhound local**, is a page the Pi serves on the house
-network — step 8.
+network — step 8. The fourth is **water in and water out**: a meter on the fill
+line, a meter on the drain line and a smart valve on the drain, which the Pi
+reads through Home Assistant beside it and which poolhound can open for a set
+number of minutes — [Water in, water out](#water-in-water-out).
 
 Now the same thing with the parts that matter for running it:
 
@@ -308,8 +316,10 @@ flowchart LR
         PANEL["1 · Jandy panel<br/><i>pump · salt cell · heaters · lights</i>"]
         AQD["3 · AqualinkD<br/><i>on the Pi (2)</i>"]
         AGENT["4 · poolhound-agent<br/><i>reads the panel,<br/>connects OUT</i>"]
+        HA["Home Assistant<br/><i>optional · fill and drain<br/>meters, drain valve</i>"]
         PANEL ---|"RS485, 9600 baud"| AQD
         AQD ---|"HTTP on the house LAN"| AGENT
+        HA ---|"loopback, its own token"| AGENT
     end
 
     subgraph server["Your server"]
@@ -340,7 +350,7 @@ flowchart LR
     classDef box fill:#eef4fb,stroke:#2a78d6,color:#16202b
     classDef store fill:#eafaf3,stroke:#1baf7a,color:#16202b
     classDef ext fill:#fdf3e7,stroke:#c98a2e,color:#16202b
-    class PANEL,AQD,AGENT,PROXY,APP box
+    class PANEL,AQD,AGENT,HA,PROXY,APP box
     class FILES,VAULT store
     class LABS,MAIL,YOU ext
 ```
@@ -456,6 +466,32 @@ contributor's orientation and the rules the gates enforce.
 ## What's new
 
 <table>
+<tr>
+<td colspan="2" valign="top">
+
+**Water in, water out**
+
+- **Open the pool drain from the Control tab**, for a set number of
+  minutes, with the valve's own timer set first and read back so it shuts
+  on time whatever else fails. The card follows the run every few seconds —
+  open, how long, gallons so far — and says it has shut when the valve does.
+  Admin only. [More](#opening-the-drain-from-the-control-tab)
+- **How long to drain, worked out for you**: the rain since the last drain,
+  less evaporation, over the pool's surface, at the rate the drain meter
+  measured. Heavy rain is emailed once with the minutes.
+- **Fill and drain meters, read by the Pi** through Home Assistant, with a
+  Water meters card on Collection and alerts for a valve left open, a drain
+  nothing is counting, a reader that stopped and a low battery. The first
+  timed drain calibrated the line at 3.17 gal/min.
+- **The volume, measured by the doses**: a fit across every logged dose and
+  the lab results either side, on Home, beside the traced figure.
+  [More](#measured-by-the-doses)
+- **A mailed WaterGuru result is dated by the day it was sampled**, not the
+  day the lab answered — and **Posted a sample**, on the Collection tab, on
+  the day it goes out, dates it before it arrives.
+
+</td>
+</tr>
 <tr>
 <td width="50%" valign="top">
 
@@ -669,7 +705,9 @@ On the Pi, from a clone of this repository:
 sudo ./deploy/install-pi.sh
 ```
 
-It asks for the server's address, the agent token and the time zone. The
+It asks for the server's address, the agent token and the time zone, and
+then, optionally, for water meters and a drain valve read through Home
+Assistant (below). The
 token is the one the server's `install.sh` generated; on the server,
 `sudo cat deploy/agent.token` prints it. The installer then:
 
@@ -681,6 +719,26 @@ token is the one the server's `install.sh` generated; on the server,
 
 Run it again after `git pull` to update. `--reconfigure` asks the questions
 again.
+
+#### The water meters and the drain valve, optional
+
+If Home Assistant runs beside the agent and can see a fill meter, a drain
+meter or the drain valve, the agent reads them too: a second thread,
+`meter_reader` (`poolhound/hameters.py`), asks Home Assistant on loopback for
+each configured entity every five minutes, pushes a reading to
+`/api/agent/meter` only when something changed (and an unchanged one hourly,
+so the server can tell a quiet meter from a reader that stopped), and the
+server appends it to `meters.csv`. It is a GET-only client with its own
+token, kept in `/etc/poolhound/ha.token`, mode 600, and never in
+`agent.env`; a failure is logged and retried and never stops the sampler.
+
+**Opening the drain** is a separate client, `poolhound/havalve.py`, and it
+exists only when the installer is given the valve's own run timer. See
+[Water in, water out](#water-in-water-out) for what it does and why it reads
+everything back. [DEPLOY.md](DEPLOY.md) has the questions the installer asks,
+including making a non-administrator Home Assistant user for the token, and
+[docs/WATER-METERS.md](docs/WATER-METERS.md) the design and what was measured
+before any of it was built.
 
 `deploy/update-pi.sh` does the shipping, and you can also run it from another
 machine on the house LAN, over ssh. That needs passwordless `sudo` for the
@@ -1311,11 +1369,13 @@ server holds neither, and rebuilding it loses nothing. See
 | Leslie's — bench photometer | daily 14:05 | `leslies.csv` | the server — `/etc/cron.d/poolhound` |
 | You — chemical additions | when you dose | `chemicals.csv` | the Chemicals tab, or `bin/chem` |
 | You — purchases and stocktakes | when you buy or count | `stock.csv` | the Chemicals tab, or `bin/chem bought` / `bin/chem stocktake` |
-| You — corrections to a bad reading | rarely | `corrections.csv` | the Settings tab |
+| Open-Meteo — rain, air temperature and evaporation for ended days | daily | `weather.csv` | the server — `/etc/cron.d/poolhound` |
+| Water meters and the drain valve, *optional* — each meter's run counter, the valve open or shut, batteries | every 5 min, pushed only when something changed, and hourly regardless | `meters.csv` | **the Pi** — the agent's `meter_reader` thread, read off Home Assistant and pushed out |
+| You — corrections to a bad reading, the day a mailed WaterGuru sample was taken, and the day you posted one | rarely | `corrections.csv` | the Collection tab |
 | You — a filter or salt cell cleaned, the plumbing changed, the WaterGuru pod's batteries replaced, or water drained (with how many inches) | when you do one | `maintenance.csv` | Home, under Equipment health |
 | *(watchdog)* | every 30 min | email | the server — `/etc/cron.d/poolhound` |
 
-The controller sampler is the one that is not a cron job and not on the server, and
+The controller sampler and the meter reader are the two that are not cron jobs and not on the server, and
 that is the whole security model rather than an accident: AqualinkD has no
 authentication, so the server has no route to it and never will. The Pi reads its own
 panel and pushes the reading outward.
@@ -1492,12 +1552,12 @@ the signed-in nav's order (`render.TAB_ORDER`), under the names the nav shows.
 
 | Tab | What it is | Public |
 |---|---|:--:|
-| **Home** | current readings, then **what to do next**, then trends (chlorine, pH, water temperature, rain, air temperature), lab history, calcium against rain, what is running right now, power, and equipment health (where you mark the filter or the cell cleaned, or water drained) | no |
-| **Control** | switch the circuits and set the heaters, through the agent; scenes, schedules, the panel's own programs, and switch off later | no |
+| **Home** | current readings, then **what to do next**, then trends (chlorine, pH, water temperature, rain, air temperature), lab history, calcium against rain, how much water the doses say is in the pool, what is running right now, power, and equipment health (where you mark the filter or the cell cleaned, or water drained) | no |
+| **Control** | switch the circuits and set the heaters, through the agent; scenes, schedules, the panel's own programs, switch off later, and the pool drain — how long the rain needs, and the valve opened for that long (admin only) | no |
 | **Settings** | pool volume, logins, notifications, chemical prices, and where the data comes from | no |
 | **Chemicals** | log a dose, with the effect estimated as you type; what is on the shelf and how long it lasts; what has been added and what it cost, by month, for any period; and what upkeep takes, by week and by year, worked out from this pool's own record | no |
 | **Ask AI** | a question answered against this pool's own record — tuned to its volume, targets and doses rather than pool chemistry in general | no |
-| **Collection** | every attempt to fetch anything, whether it worked, and whether an alarm was delivered; and where you record a test result by hand | no |
+| **Collection** | every attempt to fetch anything, whether it worked, and whether an alarm was delivered; the water meters, if any; where you record a test result by hand, correct a wrong one, and say when a mailed WaterGuru sample was posted | no |
 | **Poolhound info** | the public landing page: the three-piece picture above, what this is and what it measures, with screenshots | yes |
 | **Volume** | the pool volume calculator: any pool's volume from a photo or a stock design; pool and spa separately, with a total | yes |
 | **Chemistry** | the causal reference — what raises and lowers each factor | yes |
@@ -1956,17 +2016,22 @@ click.
   work from a thumb drive.
 
 
-## Three ways to get the volume
+## Four ways to get the volume, and one of them is a measurement
 
 | Route | What you supply | Uncertainty |
 |---|---|---|
 | **Stock design** | shape from a list, length × width, two depths | ±11% |
 | **Trace a photo** | outline, one measured distance, two depths | ±11% |
 | **Trace a photo, camera scale** | outline, camera height, two depths | ±15% |
+| **What the doses did** | nothing new: the doses you already log, and the lab results either side of them | graded from the record, never a fixed figure — [below](#measured-by-the-doses) |
 
-All three end up as a polygon and go through identical code from there — the same
+The first three end up as a polygon and go through identical code from there — the same
 long-axis detection, the same slicing, the same area-weighted depth, the same spa
-handling. There is no per-shape volume formula anywhere in the project.
+handling. There is no per-shape volume formula anywhere in the project. The
+fourth is different in kind: it does not model the shape at all, it measures
+the water, and it is shown **beside** the geometric figure rather than averaged
+into it. Two figures that agree are the confidence; two that do not are the
+finding.
 
 ### Stock designs
 
@@ -2221,13 +2286,54 @@ change depths and watch the volume move.
 Saving does **not** reload the page. A reload would discard the photo and the
 outline, so adjusting one depth would mean starting over.
 
-### It is still only a prior
+### It is only a prior
 
-The fitted acid response measures volume directly — a known dose of known
-strength produces a pH change inversely proportional to the water it went into.
-Once enough doses are logged, that supersedes this. Stated uncertainty is
+A dose of known strength moves a reading by an amount inversely proportional
+to the water it went into, so every logged dose is a measurement of the
+volume — and that is now fitted, below. The traced figure stays what every dose
+calculation divides by until you choose otherwise; the dose fit is the check
+on it. Stated uncertainty is
 **±10–12%**, from scale (entering area squared), tracing, perspective, the
 modelled floor, and the step approximations, combined in quadrature.
+
+### Measured by the doses
+
+On the signed-in build, Home carries **How much water the doses say is in the
+pool** (`poolhound/volume_fit.py`). Ten pounds of bicarbonate predicts so many
+ppm of alkalinity in the configured volume; if the labs see less, the pool
+holds more water than that. One dose is a noisy answer. Every dose read
+together, with what the pool would have done anyway taken out, is a
+measurement.
+
+For each pair of consecutive results **from the same instrument**, of a
+measure a dose moves — alkalinity, calcium, stabiliser, salt — the change is
+fitted as
+
+```
+change  =  k · predicted  +  a · days  +  b · inches of rain
+```
+
+where `predicted` is what `chemicals.effects()` says the doses in between did
+at the configured volume (the dose arithmetic is still that module's alone),
+and the pool holds `configured ÷ k` gallons. **One `k` across every measure**,
+because they all dilute in the same water; each measure keeps its own drift and
+rain terms, fitted mostly from the undosed intervals, which is what lets a quiet
+fortnight sharpen a dosed one. Weighted by each instrument's noise — a prior at
+first, then the instrument's own scatter once it has enough intervals to say.
+
+What it leaves out, and says so on the page: **pH**, because the step from
+alkalinity to pH is a rule of thumb and a pH response would measure the rule;
+**free chlorine**, which is consumed while it is measured and is shown instead
+as a ceiling (if every bit had survived, the pool could hold at most this much);
+**steps from one lab to the other**, which measure the labs; readings taken
+while a dose is still mixing; and a logged drain, unless the pool's depth turns
+its inches into a share, in which case its dilution is subtracted as known. The
+answer is **graded, never stated bare**, with calcium's rule: each dosed interval
+is left out in turn, and if one alone moves the answer past
+`volume_fit.PIVOT_SHARE` the page says the finding is that interval's.
+
+It changes nothing by itself. The figure every dose divides by is still the one
+on Settings or the Volume tab; this is the evidence for or against it.
 
 
 ## Controlling the pool from outside the house
@@ -2484,6 +2590,134 @@ The panel's own schedule lives in the panel, not here. If the agent is down, the
 down, or the internet is out, the pool keeps running its own schedule and the
 page says so plainly. What is unavailable is the remote control, not the pool.
 
+
+## Water in, water out
+
+Rain is the one water event the product used to see, and only in inches on
+the ground. A drain was logged by hand in inches; a top-up was not recorded
+at all. Two RESTMO meters now count the water — one on the fill line, one on
+the drain line — and a smart valve shuts the drain. All three are battery
+devices on Bluetooth, behind a Tuya gateway, read by Home Assistant on the
+Pi, and **the Pi reads Home Assistant**, the same way it reads the panel: the
+server never reaches into the house, and holds no cloud credential for a
+figure the Pi can already see. [docs/WATER-METERS.md](docs/WATER-METERS.md)
+owns the design, the measurements it rests on, and the phases still to come.
+
+**What a meter sends is a run counter, not a running total.** Measured on the
+first timed drain (2026-12-22): the entity counts up from zero while water
+flows, holds its last figure after the flow stops, and starts from zero at
+the next run. So a stored reading is "how far the run in progress, or the
+last one, had got", and a fall is the next run starting, never negative
+water. **The unit is configured, never read off Home Assistant's label**: the
+label says `0.1L` and the numbers are whole litres — 121.3 on the meter was
+the 32 gallons the vendor's app showed. `meters.csv` keeps the raw figure and
+the configured unit beside the gallons, so a wrong setting is correctable
+afterwards.
+
+**That drain also calibrated the line: 12.0 L/min, 3.17 gal/min**, about 190
+gallons an hour at that day's level. The product does not keep that number:
+`water.drain_rate()` takes the median of the finished drains the meter
+counted, so the rate is this pool's pipe and pump, re-measured on every drain,
+with `[meters] drain_gpm` standing in only until the first one.
+
+### Opening the drain from the Control tab
+
+The Control tab's **Pool drain** card opens the valve for a whole number of
+minutes, up to `commands.DRAIN_MAX_MIN` a run — deliberately under the
+two-hour alert for a drain left open, so a run the product offers cannot
+raise the product's own alarm. It is **admin only**: `/api/control` needs
+`operate`, and `access.ACTION_NEEDS` raises this one action, checked on the
+server; the card dims its buttons for anybody else and says why. Otherwise a
+drain is an ordinary command — validated on both machines, rate-limited,
+written to `audit.csv`, held by the Pi's Guard (a short cooldown on an open,
+none on a close) — and never a scene step or a schedule.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Control tab
+    participant S as poolhound server
+    participant A as Pi agent (havalve)
+    participant H as Home Assistant
+    participant V as Drain valve
+    P->>S: POST /api/control · drain, 30 min (admin)
+    S->>S: validate · rate limit · audit
+    S-->>A: command, down the stream the Pi opened
+    A->>A: Guard: age, replay, cooldown
+    A->>H: set the valve's own run timer to 30 min
+    A->>H: read the timer back
+    Note over A: refused unless it says 30 min,<br/>to the valve's one-second rounding
+    A->>H: switch the valve on
+    H->>V: open
+    A->>H: read the valve back, until it says on
+    A->>A: wake the meter reader
+    A->>S: ack, and the valve's new state within seconds
+    loop every 3 s while it is open
+        P->>S: GET /api/drain
+    end
+    V->>V: its own timer runs out, it shuts itself
+    A->>H: watching from just before the timer ends
+    A->>S: valve shut, the run's gallons
+    S-->>P: "done, the valve has shut"
+```
+
+**The valve's own timer is set first and read back**, because it is what
+shuts the drain with the Pi, Home Assistant and the server all gone; an open
+whose timer could not be confirmed is never sent. **Only a read-back says it
+happened**: on the day the gateway was found offline, Home Assistant accepted
+an open, answered 200, and nothing moved. So an open the valve does not
+report within twenty seconds is answered as not done, and a close is sent
+after it. And because the close is the valve's own, the Pi **watches for
+it** — from just before the timer runs out it asks every second, and reads the
+meters the moment the valve reads shut — rather than reading at a fixed delay,
+which was tried twice and was timed from the wrong event both times.
+
+Whether the valve is open **now** is never rendered into the page: a render
+can happen in a different process from the one serving, and cannot know the
+valve moved. The card asks `/api/drain` (`view`) every twenty seconds, every
+three while a press is waiting or the valve is open, and says what the valve
+reported — "Open 12 min of 30, 38 gal so far" — not what was asked for.
+"Sent" is never "done".
+
+The client that does this, `poolhound/havalve.py`, is **opt-in and narrow**:
+it exists only when the Pi is given the valve's run timer, and it can call
+exactly three Home Assistant services on the two configured entities. The
+meter reader stays a GET-only client either way.
+
+### How long to drain for
+
+The same card opens with a suggestion, pre-filled into the minutes box:
+**the rain since the last drain closed**, less evaporation, over the pool's
+surface, at the measured drain rate, rounded up to five minutes —
+`water.suggestion()`. Ended days only (the day in progress is not a day), no
+further back than a week, both figures Open-Meteo's (`rain_in`, `et0_in`).
+The surface is `[meters] surface_sqft`, or the outline saved on the Volume
+tab. With no surface it says so and invents no gallons; with no rate, no
+minutes; under a quarter of an inch net it says a drain is not worth it; and
+more than one run's worth is said as runs. **It is the least the rain
+added**: water off the deck and the roof is not in it, and the rain is a
+model's for this location, not a gauge at the pool. Past `[meters]
+heavy_rain_in` the watchdog says it once by email as well.
+
+### What is watched
+
+`bin/watch` judges the instruments, not the meters' silence — an idle meter
+reports nothing at all, overnight and longer, so "has not reported" is the
+ordinary case and cannot be an alarm:
+
+- **the drain valve open longer than `water.DRAIN_OPEN_H`** — critical, and
+  reminded hourly, because an open drain empties the pool;
+- **the valve open and the drain meter counting nothing** ten minutes in;
+- **the meters not being read** — no push from the Pi for hours while its
+  panel samples still arrive;
+- **the Pi unable to reach Home Assistant**, or Home Assistant unable to see
+  a meter or the valve;
+- **a battery under 20%** — critical for the valve, since a valve that dies
+  open is the worst way for this to fail, and a notice for a meter.
+
+The Collection tab carries a **Water meters** card, graded on the same
+question: whether the reader reached Home Assistant and what Home Assistant
+said, never on how recently a meter reported.
 
 ## Knowing when a collector has stopped
 
@@ -2936,6 +3170,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/scenes` | GET | `view` | Every scene — several controls in one tap — in words, in the order it runs, with what "then off after" switches off, and the templates the form offers. |
 | `/api/scene` | POST | `operate` | Save a scene: a name, up to ten steps (a switch on or off, a heater on or off, a heater's temperature, or another setpoint such as the pump's speed) and an optional off-after. Validated step by step against `commands.py` now; run in a fixed safe order whatever order it was saved in. Running one is `/api/control` with `action: "scene"`. |
 | `/api/scene/delete` | POST | `operate` | Delete a scene. A schedule that runs it then does nothing, and says so. |
+| `/api/drain` | GET | `view` | The drain valve as the Pi last read it: open or closed, for how long, the gallons the drain meter has counted this run, and whether the Pi can open it. Opening and closing it is `/api/control` with `action: "drain"` and a number of minutes, 0 to close, and needs `admin` (`access.ACTION_NEEDS`), not the route's `operate`. See `docs/WATER-METERS.md`. |
 | `/api/panel-schedules` | GET | `view` | The panel's own programs and AqualinkD's cron schedules, as the Pi last reported them, each described in words. Read-only: neither is edited here. See `docs/JANDY-PROGRAMS.md`. |
 | `/api/schedule` | POST | `operate` | Add a schedule: one command, a scene run or stopped, or everything off, once or daily/weekdays/weekends at a time in the pool's zone. A scene run may carry `until` (HH:MM): its stop is saved with it as a time window, the two tied by a shared `window` id and cancelled together. Validated now, issued later through `/api/control`'s own path. |
 | `/api/schedule/delete` | POST | `operate` | Cancel a schedule or a pending auto-off. The household max-on cannot be cancelled here. |
@@ -2946,7 +3181,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/chemical/stock/edit` | POST | `operate` | Correct a purchase or a stocktake **in place**, by its id — our own record, like a dose. |
 | `/api/chemical/stock/delete` | POST | `operate` | Remove a purchase or a stocktake that never happened. |
 | `/api/reading` | POST | `operate` | A test you ran yourself: strip, drop kit or pool shop. Lands in `manual.csv`. |
-| `/api/lab-correction` | POST | `operate` | Drop or override one lab reading. Appends to `corrections.csv`; never edits the lab's own file. |
+| `/api/lab-correction` | POST | `operate` | Drop or override one lab reading, record the day a mailed WaterGuru sample was taken, or that one was posted today. Appends to `corrections.csv`; never edits the lab's own file. |
 | `/api/pool-shape` | POST | `operate` | **Saves** the traced outline and the volume it implies. |
 | `/api/maintenance` | POST | `operate` | Mark the filter or the salt cell cleaned, the plumbing changed, the WaterGuru pod's batteries replaced, or water drained (`inches`, required for a drain and refused for anything else). Appends to `maintenance.csv`; a cleaning or plumbing change restarts the baseline Equipment health judges that part against, and pod batteries and drains restart nothing. A drain is read by the calcium-and-rain section, which turns its inches into water replaced at the traced pool's average depth. |
 | `/api/refresh` | POST | `operate` | Run a collector now. |
@@ -3013,13 +3248,21 @@ data/stock.csv      manual         a purchase (with what was paid) or a count of
                                    what is on the shelf. Its own file, because
                                    every reader of chemicals.csv takes a row as
                                    something poured into the pool
-data/corrections.csv on a mistake  drops and field overrides, append-only.
+data/corrections.csv on a mistake  drops, field overrides, mailed-sample dates and
+                                   postings, append-only.
                                    Applied at load; the lab file is untouched
-data/maintenance.csv on a cleaning filter or salt cell cleaned, or the plumbing
-                                   changed (note required), append-only; restarts
+data/maintenance.csv on a cleaning filter or salt cell cleaned, the plumbing
+                                   changed (note required), or water drained (with
+                                   its inches), append-only; restarts
                                    that part's Equipment health baseline, and a
                                    plumbing change restarts both; new pod
                                    batteries are recorded and restart nothing
+data/meters.csv     on a change    fill and drain meters' run counters (gallons,
+                                   with the raw figure and its unit kept beside),
+                                   the drain valve open or closed, batteries.
+                                   Optional; pushed by the Pi
+data/weather.csv    daily          Open-Meteo rain, air temperature and
+                                   evaporation (et0) for each ended day
 data/audit.csv      every write    who changed what, and to what value
 data/wg_targets.csv on change      WaterGuru's own targets for this pool
 data/pool_shape.json on save       the traced pool and spa outline — the only
@@ -3153,6 +3396,15 @@ poolhound/
   leslies.py            the login + XHR chain, and the results-table parser
   weather.py            Open-Meteo: the rounded location it sends, the
                         archive-over-forecast rule, and weather.csv's columns
+  water.py              the fill and drain meters and the drain valve:
+                        meters.csv's columns, litres to gallons, what a push
+                        may store, and when the valve opened
+  hameters.py           runs on the Pi: reads the meters and the valve off
+                        Home Assistant with a GET-only client, and pushes
+  havalve.py            runs on the Pi, opt-in: opens and closes the drain
+                        valve, its own timer set and read back first
+  drain_ui.py           the Control tab's Pool drain card: the rain's
+                        suggestion, and the buttons that open the valve
   updates.py            is a newer poolhound published: the release it asks
                         GitHub for, the version comparison, the one line
   cadence.py            THE pull schedule: how often each lab is fetched, the
@@ -3196,6 +3448,10 @@ poolhound/
                         only while the reading it was given for is current
   calcium.py            does rain take calcium out: same-lab intervals less
                         logged doses, fitted against rain, graded
+  volume_fit.py         how much water the logged doses landed in: one
+                        response across alkalinity, calcium, stabiliser and
+                        salt, each measure's drift and rain taken out, graded;
+                        free chlorine as a ceiling only
   grant.py              give a person a role from the server's shell, never
                         leaving nobody an admin; install.sh --set-role uses it
   help.py               the Guide tab: what each tab does, then the wiring
@@ -3313,10 +3569,14 @@ poolhound/
                         hold, the backup key's only command, --check's line
   checks/weather_home.py  calcium against rain, same lab only; a postal code
                         moves the pool only to the place that holds it
+  checks/volume_fit.py  a pool of 20,000 gallons found behind a setting of
+                        15,000; mixing, bare dates and one result set aside
   checks/updates.py     the update notice: newer only when decidable, the link
                         held to GitHub, silent unconfigured, private only
   checks/weather.py     what weather sends, which day is a day, which source
                         wins — against the synthetic responses in fixtures/
+  checks/water.py       a meter figure in its configured unit, a held counter
+                        that is not a drain, a push stored once
   checks/review_server.py  the exposed edges: public routes, body caps,
                         secrets, budgets, exports
   checks/review_integration.py  where the review's streams met: an OFF never

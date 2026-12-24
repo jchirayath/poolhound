@@ -35,6 +35,7 @@ from . import switchlog
 from . import schedule_ui as _SUI
 from . import programs_ui as _PUI
 from . import scenes_ui as _SCUI
+from . import drain_ui as _DUI
 from .queue_ import QUEUE
 from . import templates as TPL
 from .render import (rows, num, when, ago, best_lab, targets, newest,
@@ -1103,6 +1104,7 @@ def control_panel():
   </div>
 </section>
 
+{_DUI.section()}
 {_SCUI.section()}
 {_SUI.section()}
 {_PUI.section()}
@@ -2084,6 +2086,66 @@ def audit_panel():
   {table}
 </section>'''
 
+def mailed_sample_card(limit=6):
+    """When the water in each mailed WaterGuru result was taken.
+
+    WaterGuru reports a mailed sample days after it was posted and its API
+    gives only the report time, so every result arrives dated late and, until
+    somebody says otherwise, is placed MAIL_LAG_DAYS earlier on an estimate.
+    corrections.py says why that matters and where the date is applied. This
+    is the one place an owner can state the real day; the newest results come
+    first and an estimated one says so, because that is the one worth fixing.
+    """
+    from . import corrections as CORR
+    lab = rows("lab.csv")
+    mailed = [r for r in lab if r.get("result_at")]
+    mailed.sort(key=lambda r: r.get("result_at") or "", reverse=True)
+    waiting = CORR.waiting()
+    # Only where there is a WaterGuru to post to: an install with no lab history
+    # and nothing posted has no use for a card about mailing samples.
+    if not lab and not waiting:
+        return ""
+    words = {"logged": "recorded",
+             "posted": "the day you posted it",
+             "estimated": f"estimated, {CORR.MAIL_LAG_DAYS} days before the result"}
+    body = []
+    for r in mailed[:limit]:
+        res = when(r["result_at"])
+        res_s = res.strftime("%Y-%m-%d") if res else r["result_at"][:10]
+        how = words.get(r.get("sample_dated"), words["estimated"])
+        body.append(
+            f'<div class="frow" data-result="{esc(r["result_at"])}">'
+            f'<label class="f f-sm"><span>Result of {esc(res_s)} &middot; sampled '
+            f'<b>{esc(r["measured"])}</b> <i>{esc(how)}</i></span>'
+            f'<input type="date" data-samp-date value="{esc(r["measured"])}" '
+            f'max="{esc(res_s)}"></label>'
+            f'<button type="button" class="btn" data-samp-save '
+            f'aria-label="Save the sample date for the result of {esc(res_s)}">Save</button>'
+            f'</div>')
+    more = (f'<p class="sub">Showing the newest {limit} of {len(mailed)} mailed results.</p>'
+            if len(mailed) > limit else "")
+    pending = ("".join(f'<p class="sub">Posted <b>{esc(d)}</b> &mdash; waiting for '
+                       f'its result.</p>' for d in waiting))
+    return f'''
+  <h2 id="set-samples">When a mailed WaterGuru sample was taken</h2>
+  <p class="sub">WaterGuru dates a mailed-in result by the day its lab
+  <b>reported</b> it, and the sample is usually several days older. Each one is
+  placed on the day its water was taken, so it is compared with the doses and the
+  other tests from that day. Press <b>Posted a sample</b> on the day you send one
+  and its result is dated by it when it arrives; otherwise the day is
+  <b>estimated</b> until you record it here.</p>
+  <div class="card">
+    <div class="frow">
+      <label class="f f-sm"><span>Posted a sample on</span>
+        <input type="date" id="samp-posted-day"></label>
+      <button type="button" class="btn primary" id="samp-posted">Posted a sample</button>
+    </div>
+    {pending}
+    {"".join(body)}
+    {more}
+    <div class="factions"><span class="fmsg" id="samp-msg"></span></div>
+  </div>'''
+
 def corrections_panel():
     """Drop or override a reading that is wrong.
 
@@ -2105,7 +2167,8 @@ def corrections_panel():
           "Source": CORR.SOURCES.get(c["source"], c["source"]),
           "Reading": (c["measured"] or "")[:16],
           "What": (c["action"] + (f' {c["field"]}={c["value"]}'
-                                  if c["action"] == "set" else "")),
+                                  if c["action"] == "set" else
+                                  f' {c["value"]}' if c["action"] in ("sampled", "posted") else "")),
           "Why": c.get("note") or "",
           "By": (c.get("by") or "").split("@")[0]}
          for c in existing],
@@ -2119,6 +2182,7 @@ def corrections_panel():
                  'labs reported them</span></div>')
 
     sopts = "".join(f'<option value="{k}">{esc(v)}</option>' for k, v in CORR.SOURCES.items())
+    mailed = mailed_sample_card()
 
     return f'''
 <section id="set-corrections">
@@ -2157,6 +2221,7 @@ def corrections_panel():
     </div>
     <div style="margin-top:14px">{table}</div>
   </div>
+{mailed}
 </section>'''
 
 def volume_panel(public=False):

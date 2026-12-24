@@ -148,7 +148,8 @@ def chemistry_alarms(latest, lab, TG):
 # was last analysed, so those rows carry their date.
 FACTS = (("free_cl", " ppm", "pod"), ("ph", "", "pod"),
          ("ta", " ppm", "lab"), ("ch", " ppm", "lab"), ("cya", " ppm", "lab"),
-         ("salt", " ppm", "lab"), ("saturation_index", "", "lab"))
+         ("salt", " ppm", "lab"), ("copper", " ppm", "lab"),
+         ("saturation_index", "", "lab"))
 
 # A lab value older than this is shown with its age, because it is no longer a
 # description of the water. Alkalinity can move 20 ppm in a week on one dose of
@@ -207,7 +208,143 @@ def chemistry_measures(latest, lab, TG, src=None, now=None):
                                   (band[0], band[2]) if band else None, note))
     return facts, off
 
-def water_status(latest, TG, now):
+# Which measures each email is about, so the water email does not prescribe
+# calcium and the lab email does not prescribe acid for today's pH.
+POD_DOSES = ("ph", "free_cl")
+LAB_DOSES = ("ch", "ta", "salt", "cya", "copper")
+
+# Out of range, said in the row and the summary, but not on its own a reason
+# for a SERIOUS email. Copper: the remedy (a sequestrant) leaves the reading
+# where it was, so it would mark every lab email serious for weeks over a
+# problem already being handled -- the alarm that gets dismissed unread.
+WATCH_ONLY = ("Copper",)
+
+def dose_guidance(latest, lab, TG, gallons, acid_pct, keys=None):
+    """What to add, for the measures in `keys`: one dict per dose, with the
+    measure it answers, the dose ("Add 4.8 lb of sodium bicarbonate"), and
+    the shop names, price and handling note beneath it.
+
+    Asked of actions() -- Home's "What to do next" -- and never worked out
+    here: the dose arithmetic has one owner (chemicals.py, through
+    actions.py), and an email that disagreed with the page about how much
+    acid to pour would be worse than one that said nothing. Only the items
+    that carry a dose: the rest are observations the summary already makes.
+    No volume, no dose.
+    """
+    if gallons is None:
+        return []
+    from .render import actions
+    out = []
+    for a in actions(lab, latest, TG, [], [], gallons, acid_pct):
+        if not a.get("dose") or (keys and a.get("measure") not in keys):
+            continue
+        more = " ".join(x for x in (shelf_names(a.get("chem"), a["dose"]),
+                                    a.get("note") or "") if x)
+        out.append(dict(measure=a.get("measure"), title=a["title"],
+                        dose=f"Add {a['dose']}.", more=more))
+    return out
+
+def saturation_guidance(TG, sat=None):
+    """The Saturation index row's "What to do", in dose_guidance()'s shape,
+    or nothing when the index is not aggressive at today's temperature.
+
+    Worked out by actions.saturation_fix(), from the same report Home's tile
+    reads (render.current_saturation), so the email cannot describe a
+    different index from the page. Never fatal: an alarm about chlorine must
+    not fail to send because the index could not be computed.
+    """
+    from . import actions as A
+    from .chemicals import LSI_BALANCED
+    try:
+        if sat is None:
+            from .render import current_saturation
+            sat = current_saturation()
+        fix = A.saturation_fix(sat, TG)
+    except Exception as e:                       # noqa: BLE001
+        print(f"  saturation advice skipped: {type(e).__name__}: {e}")
+        return []
+    if not fix:
+        return []
+    lo, hi = LSI_BALANCED
+    here = (f"At today's {fix['temp_f']:.0f}°F water the index is "
+            f"{fix['lsi']:+.2f}, below {lo:+.1f}: the water is taking calcium "
+            f"from the plaster.")
+    t = fix["terms"]
+    if not t:
+        return [dict(measure="saturation_index", title="Saturation index is low",
+                     dose="Nothing is out of its own range — it is the cold water.",
+                     more=here + " Calcium is the lever that stays put; pH drifts "
+                          "back. It recovers as the water warms.")]
+    unit = lambda k, v: f"{v:.1f}" if k == "ph" else f"{v:.0f} ppm"
+    what = " and ".join(f"{name} to {unit(k, target)}" for k, name, _, target in t)
+    why = "; ".join(f"{name} at {unit(k, v)}" for k, name, v, _ in t)
+    more = here + f" What holds it down: {why}."
+    if fix["lands"] is not None:
+        more += f" With {what} it would be about {fix['lands']:+.2f}"
+        if fix["lands"] >= lo:
+            more += ", inside the balanced band." if fix["lands"] <= hi else "."
+        else:
+            # The rest is the temperature. Calcium is offered as a choice,
+            # not an instruction: it only leaves by draining, and the gap
+            # closes by itself as the water warms.
+            more += (", just short of the balanced band; the rest is the cold "
+                     "water, and it recovers as the water warms.")
+            if fix["ch_lands"] is not None:
+                more += (f" Calcium toward {fix['ch_top']:.0f} ppm would "
+                         + (f"close it now (about {fix['ch_lands']:+.2f})"
+                            if fix["ch_lands"] >= lo else
+                            f"help (about {fix['ch_lands']:+.2f})")
+                         + ", but only draining takes calcium back out.")
+    if any(k == "ta" for k, *_ in t):
+        more += " Don't add acid while alkalinity is this low: acid lowers both."
+    return [dict(measure="saturation_index", title="Saturation index is low",
+                 dose=f"Raise {what}.", more=more)]
+
+def attach_doses(measures, doses):
+    """Put each dose in the row of the reading it corrects, so the reader
+    sees the problem and the remedy in one place. Returns, as paragraphs,
+    any dose whose reading is not in this email."""
+    from .render import MEASURE_NAMES
+    by_name = {m.name: m for m in measures}
+    loose = []
+    for d in doses:
+        m = by_name.get(MEASURE_NAMES.get(d["measure"]))
+        if m is not None:
+            m.todo.append((d["dose"], d["more"]))
+        else:
+            loose.append(" ".join(x for x in (f"{d['title']}: {d['dose']}",
+                                              d["more"]) if x))
+    return loose
+
+def shelf_names(chem, dose=""):
+    """What the dose is called in a shop, and the cheapest listing on record.
+
+    The email names the chemistry ("sodium bicarbonate"); the bag in the shop
+    says "Alkalinity Up" or "baking soda". Both lists are the catalogue's --
+    chemicals.SOLD_AS and REFERENCE_PRICES -- so a name offered here is one
+    the Chemicals tab's picker also recognises, and never a second spelling.
+    """
+    from . import chemicals as CH
+    if not chem:
+        return ""
+    names = [n for n in CH.sold_as(chem) if n.lower() not in dose.lower()]
+    out = ""
+    if names:
+        out = ("Sold as " + (", ".join(names[:-1]) + " or " + names[-1]
+                             if len(names) > 1 else names[0])
+               + " — the same chemical.")
+    ref = CH.REFERENCE_PRICES.get(chem)
+    if ref:
+        out += (f" Cheapest found: {ref['source']} "
+                f"({CH.REFERENCE_PRICES_AS_OF}).")
+    return out.strip()
+
+def _pool_dosing(cfg):
+    """(gallons, acid strength) for dose_guidance(), as Home reads them."""
+    pool = (cfg or {}).get("pool", {}) or {}
+    return config.volume(cfg), float(pool.get("acid_pct", 31.45))
+
+def water_status(latest, TG, now, todo=()):
     """The daily pod email: free chlorine and pH, judged against their bands.
 
     Only the two numbers the pod measured today. WaterGuru's own status is
@@ -224,13 +361,15 @@ def water_status(latest, TG, now):
     if temp is not None:
         facts.append(("Water", f"{temp:.0f}°F"))
     fc, ph = latest.get("free_cl", "?"), latest.get("ph", "?")
+    paras = ["Outside its range: " + ", ".join(off) + "." if off
+             else "Both within range."]
+    paras += attach_doses(measures, todo)
     return mail.Alert(
         subject=f"Today's water: free chlorine {fc} ppm, pH {ph}",
-        detail=("Outside its range: " + ", ".join(off) + "." if off
-                else "Both within range."),
+        detail="\n\n".join(paras),
         measures=measures, facts=facts, severity="serious" if off else "info")
 
-def lab_status(latest, lab, wg_lab, TG, now):
+def lab_status(latest, lab, wg_lab, TG, now, todo=()):
     """The daily lab email: every lab measure, its band, its source and its date.
 
     The newest value per measure, whichever lab measured it (render.best_lab).
@@ -243,6 +382,8 @@ def lab_status(latest, lab, wg_lab, TG, now):
     facts = []
     paras = ["Outside its range: " + ", ".join(off) + "." if off
              else "Every lab measure is within range."]
+    # What to add sits in the row of the reading it corrects.
+    paras += attach_doses(measures, todo)
     status = (latest.get("status") or "").strip()
     if status:
         reasons = (latest.get("alerts") or "").strip()
@@ -264,10 +405,11 @@ def lab_status(latest, lab, wg_lab, TG, now):
                 + (f"; the rows above use the newer "
                    f"{', '.join(sorted({e.get('source') for _, e in over}))} "
                    f"result." if over else "."))
+    serious = [o for o in off if not o.startswith(WATCH_ONLY)]
     return mail.Alert(subject="Lab results: " + (", ".join(off) + " out of range"
                                                  if off else "all within range"),
                       detail="\n\n".join(paras), measures=measures,
-                      facts=facts, severity="serious" if off else "info")
+                      facts=facts, severity="serious" if serious else "info")
 
 LABELS = {"sample": "Pool controller (Pi)", "waterguru": "WaterGuru"}
 
@@ -1074,6 +1216,8 @@ def _run(cfg, now, quiet, force):
                 paras += [f"{t}. {w}" for _, _, t, w in ordered]
             if off:
                 paras.append("Outside its range: " + ", ".join(off) + ".")
+                paras += attach_doses(measures, dose_guidance(
+                    latest, LAB, TG, *_pool_dosing(cfg)) + saturation_guidance(TG))
             if recovered:
                 paras.append("No longer in alarm: "
                              + ", ".join(names.get(k, k) for k in recovered) + ".")
@@ -1140,6 +1284,15 @@ def _run(cfg, now, quiet, force):
     raised += r3
     sent += s3
     undelivered += u3
+
+    # ---------------------------------------------------------- the water
+    # The drain valve, the meters and the Pi's reader of them (water.py).
+    # Nothing is said by an install with no meters: no status, no valve rows.
+    r4, s4, u4 = _watch_meters(cfg, now, st, quiet, force,
+                               agent_ok="sample" not in health)
+    raised += r4
+    sent += s4
+    undelivered += u4
 
     # ---------------------------------------------------------- the shelf
     # A jug running low is worth one notice, once, and no reminder: nothing is
@@ -1265,8 +1418,14 @@ def _daily_status(cfg, now, st, quiet):
                  newest(les_rows).get("sanitizer", ""))
     told = st.setdefault("daily", {})
     raised = sent = undelivered = 0
-    for key, build in (("water", lambda: water_status(latest, TG, now)),
-                       ("lab", lambda: lab_status(latest, LAB, wg_lab, TG, now))):
+    gal, acid = _pool_dosing(cfg)
+    def todo(keys):
+        return dose_guidance(latest, LAB, TG, gal, acid, keys)
+    for key, build in (("water", lambda: water_status(latest, TG, now,
+                                                      todo(POD_DOSES))),
+                       ("lab", lambda: lab_status(latest, LAB, wg_lab, TG, now,
+                                                  todo(LAB_DOSES)
+                                                  + saturation_guidance(TG)))):
         if told.get(key) == day:
             continue
         alert = build()
@@ -1345,6 +1504,106 @@ def _watch_schedule(cfg, now, st, quiet, force):
         if not quiet:
             print(f"  scheduler alerts: {len(ids)} of {len(late)} delivered on retry")
     return raised, sent, undelivered
+
+
+def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
+                  meter_rows=None, status=None, weather_rows=None, shape=None):
+    """The drain valve and the water meters, judged by water.problems().
+
+    Each problem is remembered from when it began, said once it has lasted
+    its `after`, said again every `remind` while it lasts, and closed with one
+    line when it ends -- but only if it was said: "the drain valve is shut"
+    about an opening nobody was told of is news about nothing.
+
+    Returns (raised, sent, undelivered) for the run's tally.
+    """
+    from . import water
+    notify_fn = notify_fn or notify
+    raised = sent = undelivered = 0
+    open_h = float((cfg.get("meters") or {}).get("drain_open_h", water.DRAIN_OPEN_H))
+    meter_rows = rows(water.FILE) if meter_rows is None else meter_rows
+    # FROM THE DIRECTORY rows() READS, not from `cfg`: the watchdog is run
+    # with whatever config its caller has, and one without a [paths] section
+    # put a KeyError through the whole run -- the watchdog dying, which is
+    # the failure it exists to report.
+    if status is None:
+        from . import render as _R
+        status = water.status(data=_R.DATA)
+    found = water.problems(meter_rows, status, now,
+                           open_h=open_h, agent_ok=agent_ok)
+    seen = st.setdefault("water", {})
+    for key, p in sorted(found.items()):
+        rec = seen.setdefault(key, {"since": now.isoformat(), "told": None})
+        try:
+            began = dt.datetime.fromisoformat(rec["since"])
+        except (KeyError, ValueError):
+            began, rec["since"] = now, now.isoformat()
+        if now - began < p["after"] and not force:
+            continue
+        told = None
+        if rec.get("told"):
+            try:
+                told = dt.datetime.fromisoformat(rec["told"])
+            except ValueError:
+                told = None
+        if told and now - told < p["remind"] and not force:
+            continue
+        ok = notify_fn(title=p["title"], subtitle=p["subtitle"], message=p["message"],
+                       url=site_url(cfg, "#home"), urgent=p["urgent"], cfg=cfg,
+                       severity=p["severity"], group=p["group"])
+        raised += 1
+        if ok:
+            rec["told"] = now.isoformat()
+            sent += 1
+        else:
+            undelivered += 1
+        if not quiet:
+            print(f"  {'NOTIFIED ' if ok else 'COULD NOT NOTIFY'} {p['title']}")
+    for key in [k for k in seen if k not in found]:
+        rec = seen.pop(key)
+        if not rec.get("told"):
+            continue
+        words = water.recovered(key)
+        ok = notify_fn(title=words, message="", url=site_url(cfg, "#home"),
+                       cfg=cfg, severity="info",
+                       group=None if key.startswith("drain_") else "collectors")
+        raised += 1
+        sent += 1 if ok else 0
+        undelivered += 0 if ok else 1
+        if not quiet:
+            print(f"  {'RECOVERED' if ok else 'COULD NOT SAY RECOVERED'} {words}")
+    r, s_, u = _suggest_drain(cfg, now, st, quiet, notify_fn, meter_rows, status,
+                              weather_rows, shape)
+    return raised + r, sent + s_, undelivered + u
+
+
+def _suggest_drain(cfg, now, st, quiet, notify_fn, meter_rows, status,
+                   weather_rows=None, shape=None):
+    """Heavy rain since the last drain: say once how long to drain for.
+
+    Once per rain, keyed by the last day it counted, and only on an install
+    with the drain meter set up -- the email offers a drain, and a pool with
+    no drain on poolhound has nothing to offer.
+    """
+    from . import water, pool_shape
+    if not status:
+        return 0, 0, 0
+    weather_rows = rows("weather.csv") if weather_rows is None else weather_rows
+    shape = pool_shape.load(cfg) if shape is None else shape
+    sg = water.suggestion(weather_rows, meter_rows, cfg, shape, now)
+    seen = st.setdefault("water", {})
+    if not sg["heavy"] or seen.get("rain_told") == sg["to"]:
+        return 0, 0, 0
+    ok = notify_fn(title=f"{sg['net_in']:.2f} in of rain since the last drain",
+                   subtitle=("Open the drain from the Control tab" if status.get("control")
+                             else "Open the drain at the valve or in its app"),
+                   message=water.drain_words(sg), url=site_url(cfg, "#control"),
+                   cfg=cfg, severity="info", group=None)
+    if ok:
+        seen["rain_told"] = sg["to"]
+    if not quiet:
+        print(f"  {'NOTIFIED ' if ok else 'COULD NOT NOTIFY'} heavy rain: {water.drain_words(sg)}")
+    return 1, 1 if ok else 0, 0 if ok else 1
 
 
 def anomaly_inputs(cfg, samples=None, now=None):
@@ -1442,10 +1701,18 @@ def _watch_anomalies(cfg, now, st, quiet, force, samples=None, notify_fn=None,
         if rec.get("told") and rec.get("open") and not o["open"]:
             continue
         rec["open"] = bool(o["open"])
-    # Forget what has fallen out of the window and is not open.
+    # Forget what has fallen out of the window and is not open -- and never
+    # what the detectors still report. The horizon is on an occurrence's
+    # START, while a detector keeps reporting one until its END leaves the
+    # window, so a run that began more than eight days ago and ended less
+    # than seven ago was recorded and forgotten in the same pass, and came
+    # back as new on the next: the same serious alert every thirty minutes
+    # until its end aged out.
+    reported = {o["key"] for o in occs}
     horizon = (now - A.LOOKBACK - dt.timedelta(days=1)).isoformat()
     for k in [k for k, r in state.items()
-              if not r.get("open") and str(r.get("start") or "") < horizon]:
+              if not r.get("open") and k not in reported
+              and str(r.get("start") or "") < horizon]:
         state.pop(k)
     return raised, sent, undelivered
 

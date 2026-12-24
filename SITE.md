@@ -222,6 +222,22 @@ queue, so anything *live* — whether an agent is connected, what is pending, th
 command history, the current setpoints — must be fetched by the browser from
 `/api/health` or `/api/commands`, never baked in.
 
+**The Control tab's Pool drain card is the newest instance of that rule, and
+it splits along it exactly.** What is *rendered* (`drain_ui.py`) is what a
+render can know: the suggestion, built from ended days of weather and the
+drains already finished, and the rate it was worked out at. What is
+*fetched* is whether the valve is open now, for how long, how many gallons
+have gone this run, and whether the Pi can open it at all — from
+`/api/drain` (`view`), every twenty seconds while nothing is happening and
+every three while a press is waiting on the Pi or the valve is open, on one
+timer rescheduled after each answer so a press never stacks a second loop.
+The line under the buttons says "sent" until the valve's own state, read back
+by the Pi, says it moved, and follows a run this page opened to the valve
+shutting itself; a run opened from the valve's own app is shown without a
+length, because none is known. The buttons are live only for an admin
+(`access.ACTION_NEEDS`) on a Pi that has said it can open the valve, and the
+server refuses either way: the card dims, it does not decide.
+
 ---
 
 ## The template
@@ -280,6 +296,8 @@ render.py       the page shell, the loaders, and the build's steps
 home.py         Home: the tiles, the trend and weather charts, the day strip,
                 what to do next, the lab cross-check, the fit, the tables,
                 and the masthead's freshness line and verdict
+                — and "How much water the doses say is in the pool", whose
+                fit is volume_fit.py's and whose drawing is charts.py's
 equipment.py    Home's Equipment health section, its form and its script
 anomaly.py      Home's Anomalies section, just above it, and the open
                 serious ones that lead "What to do next"; no script
@@ -292,6 +310,10 @@ schedule_ui.py  Control's schedule section AND its script, which
 scenes_ui.py    Control's Scenes section (one tap, several controls)
                 and its editor; @@scenes_js@@ in the same priv pair, fetched
                 from /api/scenes, run through /api/control as action "scene"
+drain_ui.py     Control's Pool drain card: the rain's suggestion, rendered,
+                and the buttons; its live state and script are in the
+                template, fetched from /api/drain, the press a `drain`
+                command through /api/control
 programs_ui.py  Control's "Programmed on the panel" section and its
                 script, @@programs_js@@ in the same priv pair; fetched from
                 /api/panel-schedules. Its Change form posts a `program`
@@ -301,7 +323,11 @@ programs_ui.py  Control's "Programmed on the panel" section and its
 collection.py   Collection — every fetch, whether alerts were delivered, the
                 one line saying a newer release is out (updates.py decides;
                 private build only, `data-update="notice"` on the leak list),
-                and the form that records a test result by hand
+                the Water meters card (graded on the Pi's reader, never on
+                how recently an idle meter reported), the form that records
+                a test result by hand, and — through panels.py — corrections
+                and "When a mailed WaterGuru sample was taken", with its
+                Posted a sample button
 assistant.py    Ask — the question, the context it sends, and the client
 help.py         Guide (tab id `help`), and the two architecture drawings
 policies.py     Safety & privacy — the disclaimer, what the site keeps and

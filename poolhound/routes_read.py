@@ -301,6 +301,20 @@ def panel_schedules(h):
     return h._json(200, _prog.listing(_cfg))
 
 
+def drain(h):
+    """GET /api/drain: is the drain valve open, for how long, how much has gone."""
+    # Live, so fetched: a render in another process cannot know the valve
+    # moved. A tail of meters.csv, not the history: the share is CIFS.
+    _cfg, _have, refused = _admit(h, "/api/drain")
+    if _cfg is None:
+        return refused
+    import os as _os
+    from . import config as _config, water as _W
+    data = _config.data_dir(_cfg)
+    return h._json(200, _W.drain_state(_W._tail(_os.path.join(data, _W.FILE)),
+                                       _W.status(data=data)))
+
+
 def commands(h):
     """GET /api/commands: the Control tab's command history, both halves."""
     S = _server()
@@ -412,4 +426,5 @@ ROUTES = {
     "/api/scenes": scenes,
     "/api/panel-schedules": panel_schedules,
     "/api/commands": commands,
+    "/api/drain": drain,
 }

@@ -968,6 +968,24 @@ def _register_mail():
              '    facts = [("WaterGuru status", latest.get("status", ""))]\n'
              '    t = when(latest.get("measured"))'),
          "the pod's daily email carrying the vendor's RED again"),
+        (M.t_an_out_of_range_email_says_what_to_add,
+         lambda: _break_live_code(
+             "poolhound/watch.py", "poolhound.watch",
+             "            m.todo.append((d[\"dose\"], d[\"more\"]))",
+             "            pass"),
+         "a dose that no longer sits in the row of the reading it corrects"),
+        (M.t_a_low_saturation_index_says_which_reading_to_fix,
+         lambda: _break_live_code(
+             "poolhound/actions.py", "poolhound.actions",
+             "            moved[k] = TG[k][1]",
+             "            pass"),
+         "an index fix that claims a result it never computed"),
+        (M.t_high_copper_is_flagged_with_a_sequestrant,
+         lambda: _break_live_code(
+             "poolhound/actions.py", "poolhound.actions",
+             '    if cu is not None and "copper" in TG and cu > TG["copper"][2]:',
+             '    if False:'),
+         "high copper that puts nothing on Home"),
         (M.t_the_daily_status_is_sent_once_per_reading,
          lambda: _break_live_code(
              "poolhound/watch.py", "poolhound.watch",
@@ -3820,6 +3838,71 @@ def _register_weather_home():
 _register_weather_home()
 
 
+def _register_volume_fit():
+    """The volume the doses measure: each rule shown to go red without it."""
+    from . import volume_fit as H
+    from .. import volume_fit as VF
+
+    def pair_across_labs():
+        real = VF.intervals
+
+        def one_series(series, *a, **k):
+            return real({m: [dict(p, src="") for p in pts]
+                         for m, pts in series.items()}, *a, **k)
+        return _patch(VF, "intervals", one_series)
+
+    def ignore_rain():
+        real = VF._columns
+
+        def dry(use, have_weather):
+            return real(use, False)
+        return _patch(VF, "_columns", dry)
+
+    def no_settling():
+        return _patch(VF, "SETTLE_DEFAULT_H", 0)
+
+    def trust_a_bare_date():
+        real = VF.intervals
+
+        def timed(series, *a, **k):
+            return real({m: [dict(p, dated=False) for p in pts]
+                         for m, pts in series.items()}, *a, **k)
+        return _patch(VF, "intervals", timed)
+
+    def count_intervals_as_doses():
+        return _patch(VF, "MIN_DOSED", 1)
+
+    def trust_the_interval():
+        return _patch(VF, "PIVOT_SHARE", float("inf"))
+
+    def credit_the_trend_to_the_dose():
+        real = VF.chlorine_bounds
+
+        def flat(pod, *a, **k):
+            return real(pod, *a, **dict(k, trend_days=0))
+        return _patch(VF, "chlorine_bounds", flat)
+
+    PROVES.extend([
+        (H.t_the_doses_measure_a_volume_the_settings_got_wrong, pair_across_labs,
+         "consecutive results paired across two labs that disagree"),
+        (H.t_the_doses_measure_a_volume_the_settings_got_wrong, ignore_rain,
+         "rain in a dosed week credited to the dose"),
+        (H.t_a_reading_taken_while_a_dose_mixes_is_set_aside, no_settling,
+         "a reading of the dose's plume taken as the pool"),
+        (H.t_a_result_with_only_a_date_cannot_be_ordered_against_a_dose,
+         trust_a_bare_date, "a date-only result ordered against a same-day dose"),
+        (H.t_two_doses_are_not_an_answer, count_intervals_as_doses,
+         "a volume printed from two doses"),
+        (H.t_one_wild_result_cannot_set_the_volume, trust_the_interval,
+         "one result's leverage reported as a measured volume"),
+        (H.t_chlorine_gives_a_ceiling_not_an_estimate, credit_the_trend_to_the_dose,
+         "a falling chlorine trend left in the shock's rise"),
+    ])
+
+
+_register_volume_fit()
+
+
 def _register_deploy_ease():
     """Roles from the shell and the setup card: each shown to go red."""
     import importlib
@@ -4046,6 +4129,51 @@ def _register_lab_times():
 
 
 _register_lab_times()
+
+
+def _register_mailed_sample_dates():
+    """A mailed result on its sample day, and a sample date that is checked."""
+    from . import wguru as K
+    from .. import corrections as CORR
+
+    def date_by_the_report_again():
+        return _patch(CORR, "_dated", lambda r, sampled: r)
+
+    def ignore_the_postings():
+        return _patch(CORR, "postings", lambda cfg=None: [])
+
+    def claim_the_newest_posting():
+        # Newest posting first: the second result takes the first's day.
+        def unsorted(results, explicit, posted):
+            free = sorted(posted, reverse=True)
+            for day in explicit.values():
+                if day in free:
+                    free.remove(day)
+            paired = {}
+            for r in sorted(r for r in results if r not in explicit):
+                t = CORR._when(r)
+                for day in free:
+                    if day <= t.date().isoformat():
+                        paired[r] = day; free.remove(day); break
+            return paired, free
+        return _patch(CORR, "pair_postings", unsorted)
+
+    def believe_any_sample_date():
+        return _patch(CORR, "check_sample_date", lambda value, result_at: (value, None))
+
+    PROVES.extend([
+        (K.t_a_mailed_result_is_placed_on_the_day_it_was_sampled, date_by_the_report_again,
+         "a mailed result dated by when the lab reported it, outranking the pod"),
+        (K.t_a_mailed_result_is_placed_on_the_day_it_was_sampled, believe_any_sample_date,
+         "a sample date after its own result, or a year out, accepted"),
+        (K.t_a_posted_sample_dates_the_result_it_becomes, ignore_the_postings,
+         "a posted sample forgotten, so its result is dated on an estimate"),
+        (K.t_a_posted_sample_dates_the_result_it_becomes, claim_the_newest_posting,
+         "two samples in flight, each result dated by the other's posting"),
+    ])
+
+
+_register_mailed_sample_dates()
 
 
 def _register_type_scale():

@@ -119,7 +119,32 @@ agent ──── POST /api/agent/note ─────────────�
 agent ──── POST /api/agent/schedules ────────►  hub      the panel's programs, every 30 min
 agent ──── POST /api/agent/sync ─────────────►  hub      scenes and schedules, only on a change
       ◄─── {"type": "sync"} down the stream ───  the hub's scenes or schedules changed
+agent ──── POST /api/agent/meter ────────────►  hub      water meters and the drain valve, on a change
 ```
+
+**The agent talks to two things in the house, and both are on its own
+loopback.** AqualinkD, for the panel; and, on an install with water meters,
+Home Assistant, for the fill and drain meters and the drain valve
+([WATER-METERS.md](WATER-METERS.md)). The second is a separate thread,
+`meter_reader` (`hameters.py`), beside the sampler: it reads each configured
+entity every five minutes, pushes only when the figure or the device's own
+report time changed, and pushes an unchanged state hourly so the hub can tell
+a quiet meter from a reader that stopped. Its failures are logged and retried
+and never fatal — the agent is the pool's only sampler, and a meter is not
+worth losing samples over. Home Assistant has its own token, in its own
+mode-600 file, which never leaves the Pi and is never sent to the hub; the hub
+learns a role (`fill`, `drain`, `valve`), never an entity id.
+
+**One command reaches past the panel.** `drain`, on device `Drain_Valve`, comes
+down the same stream as every other command, is validated against the same
+catalogue on both sides, and is held by the same Guard — and is then carried
+out by `havalve.py` against Home Assistant instead of AqualinkD. It is opt-in
+(the agent refuses every `drain` unless the Pi names the valve's run timer),
+it can make three service calls on two configured entities and no others, and
+its ack, like every other, reports a read-back: the valve's timer set and read
+back before the open, the valve's own state after it. After any move the meter
+reader is woken, so the hub sees the valve within seconds rather than at the
+next five-minute read, and the Pi watches for the valve's own timer to shut it.
 
 Those are poolhound's paths. A generic implementation would name the upstream one
 for whatever it carries; the shape is what is being specified, not the spelling.
@@ -504,12 +529,13 @@ The checklist, if this becomes a shared thing rather than a description.
 
 ## Gaps in what we run today
 
-Honest list. None is urgent for one device; all three are why this document
+Honest list. None is urgent for one device; all of them are why this document
 exists before a second one.
 
 | Gap | Consequence | Fix |
 |---|---|---|
 | **No `id:` on frames, no `Last-Event-ID` on reconnect.** We send `data:` only. | A reconnect cannot resume. In practice unexpired commands are lost across a drop, which is consistent with at-most-once but is a silent behaviour rather than a chosen one. | Emit the command id as `id:`, replay unexpired commands after it on reconnect. |
+| **The meter reader cannot tell a lost run from a quiet one.** A meter sends a run counter that resets at the next run, and the reader samples it every five minutes. | A run that starts within five minutes of the last one ending, before that one's final figure was read, loses the last one. A hand-opened drain does not do this; a burst of short runs could. | A running total from the meter, if a future integration exposes one; until then the gap is named in WATER-METERS.md. |
 | **No `retry:` hint.** | Reconnect timing is entirely the agent's, so a hub that wants to shed load cannot ask for a longer interval. | Send `retry:` once on connect. |
 | **Static bearer token, and nothing binds it to the device.** Rotation now has a window and a runbook (above), and the outgoing half of a rotation now expires — but the token in steady state still does not, and a stolen one is replayable by anything that can reach the server. | A copy of the token is a copy of the agent's whole authority: it can push fabricated samples and acknowledge commands. | Client credentials with an expiry first; mTLS or DPoP binding when there is more than one agent. |
 | **A restart during an outage is normal, not exceptional.** | The watchdog churns a restart every few minutes through a long hub outage. Harmless now that the interlocks persist, but it means `NRestarts` is not a fault count. | Read `NRestarts` against `WatchdogTimestamp` and the hub's own uptime, not on its own. |

@@ -525,7 +525,8 @@ class Guard:
                 cool = C.cooldown_for(cmd, heating=heating)
                 since = now - self.last.get(C.cooldown_key(cmd), 0)
                 if since < cool:
-                    spec = C.SWITCHES.get(d) or C.SETPOINTS.get(d) or {}
+                    spec = (C.SWITCHES.get(d) or C.SETPOINTS.get(d)
+                            or ({"label": C.DRAIN_LABEL} if d == C.DRAIN_DEVICE else {}))
                     why = spec.get("why") or ""
                     if heating and d in C.HEATER_FLOW:
                         why = ("A heater is enabled, so this would cycle its burner. "
@@ -674,6 +675,11 @@ def execute(cmd, guard):
         return change_program(cmd, guard)
     if a == "cron":
         return change_cron(cmd, guard)
+    if a == "drain":
+        # Not the panel: the drain valve, through Home Assistant. havalve sets
+        # and reads back the valve's own timer before it opens anything.
+        from . import havalve
+        return havalve.execute(cmd, guard, log=log)
     if a == "setpoint":
         # A temperature goes to its own route; the device id stays the
         # vocabulary's, so the audit and the page are unchanged.
@@ -868,6 +874,11 @@ class Server:
     def push_sample(self, sample):
         with self._req("/api/agent/sample", sample, "POST", 30) as r:
             return r.status
+
+    def push_meters(self, body):
+        """The water meters and the drain valve (hameters.py); the server's answer."""
+        with self._req("/api/agent/meter", body, "POST", 20) as r:
+            return json.loads(read_capped(r, JSON_CAP))
 
     def ack(self, cmd_id, result):
         try:
@@ -1848,6 +1859,11 @@ def main():
     threading.Thread(target=watcher, args=(server, stop),
                      kwargs={"claims": claims, "activity": activity},
                      daemon=True, name="poolhound-watcher").start()
+    # THE WATER METERS AND THE DRAIN VALVE, if this Pi has them
+    # (docs/WATER-METERS.md). Read off Home Assistant; nothing set, nothing
+    # started, and a bad setting is said once and costs the samples nothing.
+    from . import hameters
+    hameters.start(server, stop, log)
 
     # THE CLOCK STARTS AT LAUNCH, not at first contact. Otherwise link_age()
     # is None until the stream opens and the watchdog would ping forever on a

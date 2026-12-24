@@ -9,7 +9,7 @@ import tempfile
 
 from .. import advice as A, cassette as C, collect_wg as W
 from ..render import num, when
-from ..selftest import check
+from ..selftest import check, in_deploy_tz
 
 
 def _resp(left=186, cap=192, refill="2026-12-09T22:55:33Z", hrs=24, advice=True,
@@ -179,3 +179,157 @@ def t_a_lab_result_is_kept_under_its_own_time():
           + ((cur.get("salt") or {}).get("measured"),), (56, 48, 3963, old))
     check("one row is still accepted as a source",
           render.best_lab((on_disk[0], "WaterGuru lab"))["ta"]["value"], 91)
+
+
+def t_a_mailed_result_is_placed_on_the_day_it_was_sampled():
+    """A mailed result is dated by when its water was taken, not reported.
+
+    MEASURED 2026-12-23: WaterGuru reported a mailed sample that afternoon
+    (labResultsTime 21:11Z) whose water was taken on the 18th. Stored as the
+    23rd, it outranked that morning's pod cassette in best_lab(): the page
+    showed alkalinity 91 as current while the pod read 64 and the pool, with
+    an acid dose since the sample, was about 78.
+    """
+    import csv as _csv, shutil
+    from .. import corrections as CORR, render, server
+    print("\n  WaterGuru — a mailed result is placed on the day it was sampled")
+    pod, mail = "2026-12-23T19:49:00.264Z", "2026-12-23T21:11:18.282Z"
+    cols = ["measured", "fetched", "ta", "ch", "cya", "salt", "phosphates",
+            "copper", "iron", "saturation_index"]
+    d = tempfile.mkdtemp()
+    dd = os.path.join(d, "data"); os.makedirs(dd)
+    with open(os.path.join(dd, "lab.csv"), "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=cols); w.writeheader()
+        w.writerow({"measured": "2026-12-18T19:48:33.000Z", "ta": "77", "ch": "372", "cya": "40"})
+        w.writerow({"measured": pod, "ta": "64", "ch": "331", "cya": "45"})
+        w.writerow({"measured": mail, "ta": "91", "ch": "306", "cya": "35",
+                    "salt": "3829", "copper": "0.1", "iron": "0.1"})
+    prev_data, prev_env = render.DATA, os.environ.get("POOLHOUND_DATA")
+    # Which side of the 18th's cassette reading the estimate lands on is a
+    # local-time answer: the zone is stated, not taken from the host.
+    tz = in_deploy_tz(); tz.__enter__()
+    try:
+        os.environ["POOLHOUND_DATA"] = dd
+        render.DATA = dd
+        cfg = {}
+        rs = render.rows("lab.csv")
+        m = [r for r in rs if r.get("result_at")]
+        check("only the mailed row is re-dated, never the cassette's",
+              [r["measured"] for r in rs if not r.get("result_at")],
+              ["2026-12-18T19:48:33.000Z", pod])
+        check("with nothing recorded it is placed on an estimate, and says so",
+              [(r["measured"], r["sample_dated"], r["result_at"]) for r in m],
+              [(CORR.estimate_sampled(mail), "estimated", mail)])
+        check("and the rows are read in time order after it moves",
+              [r["ta"] for r in rs], ["91", "77", "64"])
+        cur = render.best_lab((rs, "WaterGuru lab"))
+        check("the pod's newer alkalinity is current, not the mailed one",
+              cur["ta"]["value"], 64)
+        check("salt still comes from the mailed result",
+              cur["salt"]["value"], 3829)
+
+        refused = []
+        for args in (("2026-12-25",),          # after the result came back, in any zone
+                     ("2026-08-01",),          # months before: a year typo
+                     ("18 Dec",)):             # not a date
+            try:
+                CORR.record("lab", mail, "sampled", value=args[0], by="t", cfg=cfg)
+                refused.append(False)
+            except ValueError:
+                refused.append(True)
+        try:
+            CORR.record("lab", pod, "sampled", value="2026-12-22", by="t", cfg=cfg)
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+        check("an impossible sample date, or one on a pod reading, is refused",
+              refused, [True, True, True, True])
+
+        CORR.record("lab", mail, "sampled", value="2026-12-18", by="t", cfg=cfg)
+        rs = render.rows("lab.csv")
+        m = [r for r in rs if r.get("result_at")]
+        check("a recorded date replaces the estimate",
+              [(r["measured"], r["sample_dated"]) for r in m], [("2026-12-18", "logged")])
+        check("and /api/rows answers with the same dates",
+              sorted(r["measured"] for r in server.rows_slice("lab.csv", cfg)["rows"]),
+              sorted(r["measured"] for r in rs))
+        CORR.record("lab", mail, "set", field="ta", value="90", by="t", cfg=cfg)
+        check("a correction is still keyed on the result's own stamp",
+              [r["ta"] for r in render.rows("lab.csv") if r.get("result_at")], ["90"])
+    finally:
+        tz.__exit__(None, None, None)
+        render.DATA = prev_data
+        if prev_env is None:
+            os.environ.pop("POOLHOUND_DATA", None)
+        else:
+            os.environ["POOLHOUND_DATA"] = prev_env
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def t_a_posted_sample_dates_the_result_it_becomes():
+    """"Posted a sample" on the day it goes out dates the result when it comes.
+
+    The result arrives days later under the day the lab reported it, and the
+    owner then had to remember when the water was taken. A posting is recorded
+    before there is any result to attach it to, and each mailed result claims
+    the earliest posting not yet claimed: samples come back in the order they
+    were sent.
+    """
+    import csv as _csv, datetime as _dt, shutil
+    from .. import corrections as CORR, render
+    print("\n  WaterGuru — a posted sample dates the result it becomes")
+    P, E = CORR.pair_postings, {}
+    first, second = "2026-12-06T21:00:00.000Z", "2026-12-23T21:11:18.282Z"
+    with in_deploy_tz():
+        check("two postings, two results: each claims the one before it, in order",
+              P([second, first], E, ["2026-12-18", "2026-12-01"]),
+              ({first: "2026-12-01", second: "2026-12-18"}, []))
+        check("a posting after a result is not that result's, and is still waiting",
+              P([first], E, ["2026-12-18"]), ({}, ["2026-12-18"]))
+        check("a date recorded on the result claims the posting of the same day",
+              P([second], {second: "2026-12-18"}, ["2026-12-18"]), ({}, []))
+        check("a posting months before a result is not paired with it",
+              P([second], E, ["2026-09-01"]), ({}, ["2026-09-01"]))
+    today = _dt.date(2026, 12, 23)
+    check("posted today is accepted, tomorrow and a year back are not",
+          [CORR.check_posted_date(v, today)[0] is not None
+           for v in ("2026-12-23", "2026-12-24", "2025-12-23", "23/12")],
+          [True, False, False, False])
+
+    cols = ["measured", "fetched", "ta", "ch", "cya", "salt", "phosphates",
+            "copper", "iron", "saturation_index"]
+    d = tempfile.mkdtemp()
+    dd = os.path.join(d, "data"); os.makedirs(dd)
+    with open(os.path.join(dd, "lab.csv"), "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=cols); w.writeheader()
+        w.writerow({"measured": second, "ta": "91", "salt": "3829"})
+    with open(os.path.join(dd, "corrections.csv"), "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=CORR.COLS); w.writeheader()
+        for day in ("2026-12-18", "2026-12-22"):
+            w.writerow({"at": day + "T09:00:00-0800", "by": "t", "source": "lab",
+                        "measured": "", "field": "", "action": "posted",
+                        "value": day, "note": ""})
+    prev_data, prev_env = render.DATA, os.environ.get("POOLHOUND_DATA")
+    tz = in_deploy_tz(); tz.__enter__()
+    try:
+        os.environ["POOLHOUND_DATA"] = dd
+        render.DATA = dd
+        got = [(r["measured"], r["sample_dated"]) for r in render.rows("lab.csv")]
+        check("the result is placed on the day it was posted, and says so",
+              got, [("2026-12-18", "posted")])
+        check("and the later posting is still waiting for its own result",
+              CORR.waiting({}), ["2026-12-22"])
+        refused = False
+        try:
+            CORR.record("leslies", "", "posted", value="2026-12-23", by="t", cfg={})
+        except ValueError:
+            refused = True
+        check("only a WaterGuru sample can be posted", refused, True)
+    finally:
+        tz.__exit__(None, None, None)
+        render.DATA = prev_data
+        if prev_env is None:
+            os.environ.pop("POOLHOUND_DATA", None)
+        else:
+            os.environ["POOLHOUND_DATA"] = prev_env
+        shutil.rmtree(d, ignore_errors=True)
