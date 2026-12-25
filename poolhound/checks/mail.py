@@ -22,7 +22,7 @@ Discovered by selftest.cases() because the file is named checks/*.py.
 import os
 import re
 
-from ..selftest import check, skipped
+from ..selftest import check, in_deploy_tz, skipped
 
 
 def _alert(**kw):
@@ -406,8 +406,12 @@ def _run_daily(files, state, outcome=True):
         watch.send_email = lambda cfg, a: (sent.append(a) or (outcome, None))
         watch.notifications_disabled = lambda: False
         cfg = {"notify": {"email": True}, "pool": {"sanitiser": "salt_cell"}}
-        tally = watch._daily_status(cfg, dt.datetime(2026, 10, 16, 17, 30),
-                                    state, True)
+        # The email dates a lab test by the day it was at the POOL: 21:23Z on
+        # 30 Sep is 1 Oct anywhere east of UTC+2:37, and the fixture's dates
+        # and its naive `now` are both the pool's wall clock.
+        with in_deploy_tz():
+            tally = watch._daily_status(cfg, dt.datetime(2026, 10, 16, 17, 30),
+                                        state, True)
     finally:
         for n, f in saved.items():
             setattr(watch, n, f)

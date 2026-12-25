@@ -80,8 +80,11 @@ def t_the_cassette_forecast_says_what_it_rests_on():
     print("\n  cassette — measured rate when there is one, the schedule until then")
     # Two days in: too little history, so the schedule's 1 a day. 180 pads
     # from 2 Dec 12:00 -> 180 days -> 31 May 2027.
+    # The date is the POOL's: 2 Dec 12:00 at -08:00 is already the 3rd at
+    # UTC+14, and when() answers in the process's zone, as the page does.
     young = [_row("2026-11-30T12:00:00-08:00", 182), _row("2026-12-02T12:00:00-08:00", 180)]
-    fc = C.forecast(young, None, when, num)
+    with in_deploy_tz():
+        fc = C.forecast(young, None, when, num)
     check("young cassette: the schedule's rate", (fc["basis"], fc["per_day"]), ("schedule", 1.0))
     check("and its date", fc["runs_out"].strftime("%Y-%m-%d"), "2027-05-31")
     # Ten days, 25 pads -> 2.5 a day; 100 left -> 40 days after 10 Dec.
