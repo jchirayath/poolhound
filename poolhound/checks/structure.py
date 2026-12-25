@@ -882,6 +882,7 @@ def _register_backup():
 
 def _register_mail():
     """Breakers for the alert-email detectors."""
+    import importlib
     from . import mail as M
     def _show_only_the_pod_readings():
         """The email as it shipped: free chlorine and pH, and nothing from
@@ -968,6 +969,13 @@ def _register_mail():
              '    facts = [("WaterGuru status", latest.get("status", ""))]\n'
              '    t = when(latest.get("measured"))'),
          "the pod's daily email carrying the vendor's RED again"),
+        (M.t_the_daily_email_takes_copper_from_the_newest_test_that_measured_it,
+         lambda: _patch(importlib.import_module("poolhound.watch"), "current_lab",
+                        lambda lab, les, man=(): importlib.import_module(
+                            "poolhound.render").best_lab(
+                                ((lab[-1] if lab else {}), "WaterGuru lab"),
+                                ((les[-1] if les else {}), "Leslie's"))),
+         "the email reading only the newest WaterGuru row again"),
         (M.t_an_out_of_range_email_says_what_to_add,
          lambda: _break_live_code(
              "poolhound/watch.py", "poolhound.watch",

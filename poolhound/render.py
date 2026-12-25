@@ -425,6 +425,23 @@ def best_lab(*sources, measures=None):
             out[m] = best
     return out
 
+
+def current_lab(lab_rows, les_rows, man_rows=()):
+    """The current lab value per measure: WaterGuru, Leslie's, by hand.
+
+    The one assembly of "which lab number is current". WaterGuru's rows go in
+    WHOLE: its newest row is usually the pod's cassette, which carries
+    alkalinity, calcium and stabiliser and nothing else, so handing best_lab()
+    only `newest(lab_rows)` dropped the mailed sample's copper, salt, iron and
+    phosphates and let an older Leslie's figure win. The daily email did
+    exactly that -- copper from Leslie's on 17 Dec, under a WaterGuru test of
+    18 Dec showing 0.1 -- while the page, which passed the list, was right.
+    Leslie's rows are each a complete test, so its newest is enough.
+    """
+    return best_lab((list(lab_rows), "WaterGuru lab"),
+                    (newest(list(les_rows)), "Leslie's"),
+                    (list(man_rows), "By hand"))
+
 # The smallest gap in each measure that would actually change what you do about
 # it. A percentage alone is not enough to call an instrument unreliable: copper
 # reading 0.1 against 0.2 is a 50% gap and also one significant digit on a number
@@ -839,7 +856,7 @@ def current_saturation(samples=None, now=None):
     """
     lab, les, man = rows("lab.csv"), rows("leslies.csv"), rows("manual.csv")
     ph_ = newest(les)
-    LAB = best_lab((lab, "WaterGuru lab"), (ph_, "Leslie's"), (man, "By hand"))
+    LAB = current_lab(lab, les, man)
     DAILY = best_lab((newest(rows("readings.csv")), "WaterGuru pod"),
                      (lab, "WaterGuru lab"), (ph_, "Leslie's"), (man, "By hand"),
                      measures=DAILY_MEASURES)
@@ -1733,8 +1750,7 @@ def _shared(src, public):
     latest    = newest(readings)
     wg_lab    = newest(lab)
     photo     = newest(leslies)
-    LAB       = best_lab((lab, "WaterGuru lab"), (photo, "Leslie's"),
-                         (manual, "By hand"))
+    LAB       = current_lab(lab, leslies, manual)
     # pH and free chlorine, reconciled across every source that reports them --
     # the pod included, so a pod reading daily still wins on recency. Without
     # this the only door for these two was readings.csv, and an install without

@@ -39,7 +39,8 @@ import datetime as dt, json, os, re, sys
 
 from . import config
 from . import locking
-from .render import rows, collector_health, ago, num, best_lab, targets, when, newest
+from .render import (rows, collector_health, ago, num, current_lab,
+                     targets, when, newest)
 
 # Sources worth waking someone for. Leslie's is deliberately absent: it only
 # updates when a sample is physically carried into a store, so its silence is
@@ -1159,8 +1160,7 @@ def _run(cfg, now, quiet, force):
         readings = rows("readings.csv")
         lab_rows, les_rows = rows("lab.csv"), rows("leslies.csv")
         latest = newest(readings)
-        LAB = best_lab((newest(lab_rows), "WaterGuru"),
-                       (newest(les_rows), "Leslie's"))
+        LAB = current_lab(lab_rows, les_rows, rows("manual.csv"))
         TG = targets(LAB, cfg.get("pool", {}).get("sanitiser"),
                      (newest(les_rows)).get("sanitizer", ""))
         alarms = {a[0]: a for a in chemistry_alarms(latest, LAB, TG)}
@@ -1413,7 +1413,7 @@ def _daily_status(cfg, now, st, quiet):
     day = t.date().isoformat()
     lab_rows, les_rows = rows("lab.csv"), rows("leslies.csv")
     wg_lab = newest(lab_rows)
-    LAB = best_lab((wg_lab, "WaterGuru"), (newest(les_rows), "Leslie's"))
+    LAB = current_lab(lab_rows, les_rows, rows("manual.csv"))
     TG = targets(LAB, cfg.get("pool", {}).get("sanitiser"),
                  newest(les_rows).get("sanitizer", ""))
     told = st.setdefault("daily", {})
@@ -1612,7 +1612,7 @@ def anomaly_inputs(cfg, samples=None, now=None):
     salt floor, the cleanings or what the household limit did."""
     from . import equipment as _eq, schedule as _sch
     les = rows("leslies.csv")
-    LAB = best_lab((rows("lab.csv"), "WaterGuru"), (newest(les), "Leslie's"))
+    LAB = current_lab(rows("lab.csv"), les, rows("manual.csv"))
     TG = targets(LAB, (cfg.get("pool") or {}).get("sanitiser"),
                  newest(les).get("sanitizer", ""))
     try:

@@ -38,7 +38,7 @@ from . import scenes_ui as _SCUI
 from . import drain_ui as _DUI
 from .queue_ import QUEUE
 from . import templates as TPL
-from .render import (rows, num, when, ago, best_lab, targets, newest,
+from .render import (rows, num, when, ago, best_lab, current_lab, targets, newest,
                      household_prices,
                      data_table, DAILY_MEASURES, MEASURE_NAMES, MATTERS)
 from .icons import icon
@@ -476,18 +476,16 @@ def targets_panel():
     # WaterGuru account compared vendor targets against a "current" column of
     # dashes -- and the two tabs could state different current alkalinities,
     # which is the one thing render.py owning the loaders exists to prevent.
-    LAB = best_lab((newest(lab_rows), "WaterGuru"),
-                   (newest(les_rows), "Leslie's"),
-                   (newest(man_rows), "By hand"))
+    LAB = current_lab(lab_rows, les_rows, man_rows)
     # pH and free chlorine come through the daily reconciliation, pod included,
     # rather than off the end of readings.csv. `rows[-1]` is the last row
     # APPENDED, not the newest MEASURED -- and a backfill or a --from-file
     # replay puts an older reading last, which is the defect render.build()
     # records for this same pair of measures.
     DAILY = best_lab((newest(pod_rows), "WaterGuru pod"),
-                     (newest(lab_rows), "WaterGuru"),
+                     (lab_rows, "WaterGuru lab"),
                      (newest(les_rows), "Leslie's"),
-                     (newest(man_rows), "By hand"),
+                     (man_rows, "By hand"),
                      measures=DAILY_MEASURES)
     ours = targets(LAB, POOL.get("sanitiser"),
                    (newest(les_rows)).get("sanitizer", ""))

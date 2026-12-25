@@ -322,11 +322,11 @@ def t_one_reading_is_one_email():
     files = {"readings.csv": [dict(latest, measured="2026-10-16T09:00:00-0700")],
              "lab.csv": [], "leslies.csv": [], "samples.csv": []}
     saved = {n: getattr(watch, n) for n in
-             ("rows", "best_lab", "collector_health", "notify", "load_state",
+             ("rows", "current_lab", "collector_health", "notify", "load_state",
               "save_state", "_watch_schedule", "_watch_anomalies")}
     try:
         watch.rows = lambda name: files.get(name, [])
-        watch.best_lab = lambda *a, **k: lab
+        watch.current_lab = lambda *a, **k: lab
         watch.collector_health = lambda *a: []
         watch.notify = lambda **k: sent.append(k) or True
         watch.load_state = lambda cfg: state
@@ -450,6 +450,30 @@ def t_the_daily_status_is_two_emails():
           "lab test of 30 Sep (alkalinity 45" in sent[1].detail, True)
     check("neither is SERIOUS when nothing is out of range",
           [a.severity for a in sent], ["info", "info"])
+
+
+def t_the_daily_email_takes_copper_from_the_newest_test_that_measured_it():
+    """The newest WaterGuru row is usually the pod's cassette, which carries
+    alkalinity, calcium and stabiliser and no copper. The email read only that
+    row, so copper fell through to an older Leslie's test: 0.5 from 17 Dec in
+    the mail, under a mailed WaterGuru result of 18 Dec reading 0.1 -- while
+    the page, which reads every row, said 0.1.
+    """
+    print("\n  watch — the lab email's copper is the newest test of copper")
+    files = _daily_files()
+    files["lab.csv"] = [
+        {"measured": "2026-10-12T21:11:18Z", "ta": "91", "ch": "306",
+         "cya": "35", "salt": "3829", "copper": "0.1"},
+        {"measured": "2026-10-14T19:49:00Z", "ta": "64", "ch": "331",
+         "cya": "45"}]
+    files["leslies.csv"][0]["copper"] = "0.5"
+    sent, _ = _run_daily(files, {})
+    lab = dict(sent[1].rows()) if len(sent) == 2 else {}
+    cu = lab.get("Copper", "")
+    check("copper is WaterGuru's 0.1", "0.1 ppm" in cu, True)
+    check("dated to its test, not Leslie's", "WaterGuru lab, 12 Oct" in cu, True)
+    check("and alkalinity is still the pod's newer 64",
+          "64 ppm" in lab.get("Alkalinity", ""), True)
 
 
 def t_an_out_of_range_email_says_what_to_add():
