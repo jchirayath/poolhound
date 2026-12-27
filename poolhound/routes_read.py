@@ -199,6 +199,12 @@ def health(h):
         # that nobody was waiting for is said.
         from . import renderer as _renderer
         body["render"] = _renderer.status()
+        # Whether Alexa is being told about changes (voice_events). Same
+        # reason as the scheduler's: the reporter is silent when it works and
+        # keeps its last failure in memory, so this process is the only one
+        # that can say. Counts, times and our own error words; no token.
+        from . import voice_events as _ve
+        body["alexa_events"] = _ve.health()
     return h._json(200, body)
 
 

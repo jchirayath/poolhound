@@ -2579,6 +2579,63 @@ def roster_is_whole(n_core):
     return n_core >= CORE_CASES
 
 
+def site_fingerprint(site):
+    """{name: sha256} for every file directly in `site`; {} if none.
+
+    BY CONTENT, NOT MTIME: a proof breaker may write a page and put the same
+    bytes back (structure's CDN breaker does), which changes the mtime and
+    nothing anybody is served."""
+    import hashlib
+    import os
+    out = {}
+    try:
+        names = os.listdir(site)
+    except OSError:
+        return out
+    for n in names:
+        f = os.path.join(site, n)
+        if os.path.isdir(f):
+            continue
+        try:
+            with open(f, "rb") as fh:
+                out[n] = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            continue
+    return out
+
+
+def site_writes(before, after):
+    """The names a run created or changed in the real site directory."""
+    return sorted(n for n, v in after.items() if before.get(n) != v)
+
+
+def t_a_case_that_writes_the_real_site_is_noticed():
+    """The comparison main() runs around the whole suite, proved to fire."""
+    print("\n  selftest — a case that renders into the real site is noticed")
+    import os
+    import tempfile
+    d = tempfile.mkdtemp(prefix="poolhound-site-")
+    try:
+        before = site_fingerprint(d)
+        with open(os.path.join(d, "index.html"), "w") as f:
+            f.write("<p>a page</p>")
+        check("a page that appeared is a write",
+              site_writes(before, site_fingerprint(d)), ["index.html"])
+        mid = site_fingerprint(d)
+        with open(os.path.join(d, "index.html"), "w") as f:
+            f.write("<p>another page</p>")
+        check("and so is a page rewritten in place",
+              site_writes(mid, site_fingerprint(d)), ["index.html"])
+        now = site_fingerprint(d)
+        with open(os.path.join(d, "index.html"), "w") as f:
+            f.write("<p>another page</p>")
+        check("but the same bytes put back are not",
+              site_writes(now, site_fingerprint(d)), [])
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     print("  poolhound self-test — the parts that need no browser")
     todo = cases()
@@ -2604,8 +2661,26 @@ def main():
               f"Restore it, or change CORE_CASES and say in the commit which "
               f"regression is no longer worth guarding.")
         return 1
+    # NO CASE MAY RENDER INTO THE REAL SITE. The image build runs this suite
+    # as root with POOLHOUND_SITE=/site, so a case that reaches a real render
+    # writes index.html and admin.html there, root-owned and 0600 -- and the
+    # server, which runs as poolhound, then answers 404 for both on every
+    # fresh install while this suite reports all green. A voice case did
+    # exactly that through voice.execute()'s render (2026-12-27; the public
+    # install job caught it, nothing here did). Every case isolates its data
+    # directory; nothing made it isolate the site, so this asks afterwards.
+    try:
+        from . import config as _config
+        _site = _config.site_dir(_config.load())
+    except Exception:                                    # noqa: BLE001
+        _site = None
+    _before = site_fingerprint(_site) if _site else {}
     for t in todo:
         t()
+    if _site:
+        print("\n  selftest — no case wrote into the real site directory")
+        check(f"nothing in {_site} was created or changed by a case",
+              site_writes(_before, site_fingerprint(_site)), [])
     print()
     if SKIPPED:
         print(f"  {len(SKIPPED)} case(s) could NOT be answered in this tree — "

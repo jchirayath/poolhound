@@ -61,8 +61,20 @@ _LAST = {}                             # link id -> endpoint id -> what was sent
 _LOCK = threading.Lock()
 _STOP = threading.Event()
 _THREAD = None
+# What /api/health says about the reporter (health(), below). Wall-clock
+# seconds, like the rest of this module. `configured` and `grants` are what
+# the last pass FOUND, so health never asks Key Vault itself: it is polled
+# every few seconds by every open page.
 STATUS = {"started": None, "last_tick": None, "sent": 0, "failed": 0,
-          "last_error": None}
+          "last_sent_at": None, "last_error": None, "last_error_at": None,
+          "configured": None, "grants": None}
+
+
+def _fail(why):
+    """Record a failure where health() reads it. The reason is our own words
+    and a status code -- never a token, and never Amazon's body."""
+    STATUS["last_error"] = str(why)[:200]
+    STATUS["last_error_at"] = time.time()
 
 
 # ------------------------------------------------------------ configuration
@@ -181,7 +193,7 @@ def _access(link_id, grant, cfg, now, force=False):
     status, answer = _lwa({"grant_type": "refresh_token", "refresh_token": refresh,
                            "client_id": cid, "client_secret": secret})
     if status != 200 or not answer.get("access_token"):
-        STATUS["last_error"] = f"token refresh answered {status}"
+        _fail(f"token refresh answered {status}")
         return None
     answer.setdefault("refresh_token", refresh)
     _store(link_id, _seal_grant(answer, now), cfg)
@@ -224,7 +236,7 @@ def _send(link_id, grant, eid, changed, unchanged, cfg, now):
             return "gone"
         if status == 401 and not force:
             continue                    # INVALID_ACCESS_TOKEN: refresh once
-        STATUS["last_error"] = f"events gateway answered {status} {kind}".strip()
+        _fail(f"events gateway answered {status} {kind}".strip())
         return "retry"
     return "retry"
 
@@ -236,7 +248,9 @@ def look(cfg=None, now=None, snap=None):
     not remembered as sent, so the next pass tries it again."""
     from . import config, voice_alexa as VA
     cfg = cfg if cfg is not None else config.load()
-    if not configured(cfg):
+    STATUS["configured"] = bool(configured(cfg))
+    if not STATUS["configured"]:
+        STATUS["grants"] = 0
         return 0
     now = now or time.time()
     # THE SAME TWO QUESTIONS A DIRECTIVE IS ASKED, before anything is sent: is
@@ -255,6 +269,7 @@ def look(cfg=None, now=None, snap=None):
                 _LAST.pop(lid, None)
             continue
         grants[lid] = v["events"]
+    STATUS["grants"] = len(grants)
     if not grants:
         return 0
     snap = snap if snap is not None else V.snapshot()
@@ -285,6 +300,7 @@ def look(cfg=None, now=None, snap=None):
                 last[eid] = vals
                 sent += 1
                 STATUS["sent"] += 1
+                STATUS["last_sent_at"] = now
             else:
                 STATUS["failed"] += 1
         else:
@@ -293,13 +309,46 @@ def look(cfg=None, now=None, snap=None):
     return sent
 
 
+# ------------------------------------------------------------------ health
+def _iso(t):
+    import datetime as dt
+    return (dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="seconds")
+            if t else None)
+
+
+def health(now=None):
+    """What /api/health says about the reporter, from THIS process -- the one
+    that owns the thread. A render or a `docker exec` has no thread and says
+    so, which is the reason this is asked of the server and not of a shell.
+
+    `stale` is the scheduler's rule: no thread, or no pass for three ticks.
+    `failing` is a failure newer than the last report that went through,
+    which is the case a quiet reporter otherwise hides."""
+    now = now or time.time()
+    running = bool(_THREAD and _THREAD.is_alive())
+    last = STATUS["last_tick"]
+    stale = not running or last is None or now - last > TICK_S * 3 + 30
+    err_at, sent_at = STATUS["last_error_at"], STATUS["last_sent_at"]
+    return {"running": running, "stale": stale, "tick_s": TICK_S,
+            "configured": STATUS["configured"], "grants": STATUS["grants"],
+            "started": _iso(STATUS["started"]), "last_tick": _iso(last),
+            "sent": STATUS["sent"], "failed": STATUS["failed"],
+            "last_sent_at": _iso(sent_at),
+            "last_error": STATUS["last_error"], "last_error_at": _iso(err_at),
+            "failing": bool(err_at and (sent_at is None or err_at > sent_at))}
+
+
 # ------------------------------------------------------------------ thread
 def _loop():
     while not _STOP.is_set():
         try:
             look()
         except Exception as e:                          # noqa: BLE001
-            STATUS["last_error"] = f"{type(e).__name__}: {e}"[:200]
+            # The CLASS only: health() hands this to every signed-in page,
+            # and an exception's text can hold whatever it was handed -- a
+            # token in a URL or a body. The detail goes to the server's own
+            # log, which is where an operator reads a traceback anyway.
+            _fail(f"reporter pass raised {type(e).__name__}")
             traceback.print_exc()
         finally:
             STATUS["last_tick"] = time.time()

@@ -321,6 +321,22 @@ twelve digits.
    full report after every restart. A skill outside North America sets
    `[voice] alexa_events_region` to `EU` or `FE`.
 
+   Re-enabling ends with Alexa saying it **could not find any new
+   devices**. That is the expected answer: discovery returned the devices it
+   already had. Check the grant arrived instead: the audit log has
+   `voice.events … proactive state granted`.
+
+   **Is it working?** The reporter is silent when it succeeds, so ask the
+   server: a signed-in `/api/health` carries `alexa_events` -- `running`,
+   `stale` (no pass for three ticks), `grants` (links with a grant),
+   `sent`, `failed`, `last_sent_at`, and `failing` with `last_error` when a
+   failure is newer than the last report that went through. It comes from
+   the serving process, the only one with the thread. **Do not test from a
+   `docker exec` shell**: that process cannot see the Pi's connection, so
+   every device it builds reads unreachable, and a report sent from there
+   tells Alexa so -- which the real reporter will not correct until the
+   device next changes, because it has already sent the right state.
+
 ### 3. Google Home
 
 1. In the [Google Home Developer Console](https://console.home.google.com/),

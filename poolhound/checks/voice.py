@@ -13,6 +13,7 @@ import base64
 import contextlib
 import datetime as dt
 import importlib.util
+import io
 import json
 import re
 import os
@@ -58,7 +59,7 @@ class _Queue:
 @contextlib.contextmanager
 def _world(cfg=None, agents=1, result=None, err=None, snap=None, pin="2468"):
     """A data directory, two clients, a panel, and a recorder for commands."""
-    from .. import config, render, server, voice as V, voice_oauth as O
+    from .. import config, render, renderer, server, voice as V, voice_oauth as O
     d = tempfile.mkdtemp(prefix="poolhound-voice-")
     prev = (os.environ.get("POOLHOUND_DATA"), render.DATA)
     os.environ["POOLHOUND_DATA"] = d
@@ -88,7 +89,13 @@ def _world(cfg=None, agents=1, result=None, err=None, snap=None, pin="2468"):
         with _patched(server, command=command, QUEUE=_Queue(agents),
                       rate_ok=lambda who="-": True), \
                 _patched(O, client_credentials=lambda c: creds.get(c, (None, None))), \
-                _patched(V, snapshot=lambda now=None: snap, _pin=lambda: pin):
+                _patched(V, snapshot=lambda now=None: snap, _pin=lambda: pin), \
+                _patched(renderer, request=lambda urgent=False: 0):
+            # NO REAL RENDER. execute() asks for one after every command, and
+            # the site directory is not isolated here, only the data: run in
+            # the image build, that render wrote root-owned 0600 pages into
+            # /site and every fresh install served 404 (selftest.main now
+            # checks that no case writes the real site).
             yield {"cfg": cfg if cfg is not None else _cfg(), "sent": sent, "dir": d}
     finally:
         render.DATA = prev[1]
@@ -1118,6 +1125,56 @@ def t_alexa_is_told_when_a_device_changes():
               ("ErrorResponse", "ACCEPT_GRANT_FAILED"))
 
 
+def t_health_says_whether_alexa_is_being_told():
+    print("\n  voice — /api/health says whether the reporter runs, what it sent, and its last failure")
+    from .. import voice_alexa as VA, voice_events as E
+    lwa = (200, {"access_token": "AT-one", "refresh_token": "RT-one", "expires_in": 3600})
+    grant = lambda tok: _directive("Alexa.Authorization", "AcceptGrant", tok, payload={
+        "grant": {"type": "OAuth2.AuthorizationCode", "code": "GRANT-1"},
+        "grantee": {"type": "BearerToken", "token": tok}})
+    saved = dict(E.STATUS)
+    try:
+        for k in E.STATUS:
+            E.STATUS[k] = 0 if k in ("sent", "failed") else None
+        with _patched(E, _THREAD=None):
+            h = E.health()
+            check("a process with no reporter thread says so, and is stale",
+                  (h["running"], h["stale"], h["failing"]), (False, True, False))
+        with _world() as w, _events([lwa, (500, {"message": "AT-one is not welcome"})]) as calls:
+            tok, _ = _link(w)
+            VA.handle(grant(tok), w["cfg"])
+            snap = __import__("poolhound.voice", fromlist=["x"]).snapshot()
+            n = E.look(w["cfg"], snap=snap)
+            h = E.health()
+            check("a pass with one refusal: the rest sent, the refusal counted and failing",
+                  (h["configured"], h["grants"], h["sent"], h["failed"], h["failing"],
+                   h["last_error"]),
+                  (True, 1, n, 1, True, "events gateway answered 500"))
+            check("health carries no token, nor the gateway's own words",
+                  [x for x in ("AT-one", "RT-one", "not welcome") if x in json.dumps(h)], [])
+            E.look(w["cfg"], snap=snap)
+            h = E.health()
+            check("the next pass sends the one it missed, and it is no longer failing",
+                  (h["sent"], h["failing"], h["last_sent_at"] is not None), (n + 1, False, True))
+        # A pass that RAISES: the loop records it, and an exception's own text
+        # (here a token) must not reach a page.
+        def boom(*a, **k):
+            E._STOP.set()                       # one pass, then the loop ends
+            raise ValueError("refresh_token=RT-secret was refused")
+        try:
+            with _patched(E, look=boom), contextlib.redirect_stderr(io.StringIO()):
+                E._loop()
+        finally:
+            E._STOP.clear()
+        h = E.health()
+        check("a pass that raised is named by its class, and its words stay in the log",
+              (h["last_error"], "RT-secret" in json.dumps(h)),
+              ("reporter pass raised ValueError", False))
+    finally:
+        E.STATUS.clear()
+        E.STATUS.update(saved)
+
+
 def t_the_interaction_model_and_the_code_agree():
     print("\n  voice — the Alexa interaction model: every intent, slot and reading id is one the code knows")
     from .. import config, voice_answers as A, voice_ask as K, commands as CMD
@@ -1347,6 +1404,15 @@ def _register():
                "        if O._expired(v, now, cfg) or not V.may_view(v.get(\"who\"), cfg):\n",
                "        if False:\n"),
          "the pool's state sent to the Alexa of somebody who lost access"),
+        (t_health_says_whether_alexa_is_being_told,
+         _live("poolhound/voice_events.py",
+               '                STATUS["last_sent_at"] = now\n', ""),
+         "a reporter that recovered still reported as failing"),
+        (t_health_says_whether_alexa_is_being_told,
+         _live("poolhound/voice_events.py",
+               '            _fail(f"reporter pass raised {type(e).__name__}")\n',
+               '            _fail(f"{type(e).__name__}: {e}")\n'),
+         "an exception's own words, token and all, handed to every page"),
     ])
 
 
