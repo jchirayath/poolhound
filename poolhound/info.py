@@ -381,6 +381,13 @@ CAN_DO = [
      "predicted against the change the labs saw, with drift and rain taken "
      "out. Fitted across all of them, it says how much water the chemistry "
      "actually landed in, and how sure that is."),
+    ("plug", "Ask Alexa",
+     "\"Alexa, ask Pool Hound what the chlorine is\" — or the pH, the water's "
+     "temperature, whether the pump or the spa is running, or how the pool is "
+     "overall. Circuits and scenes switch by name, through the same checks as "
+     "a button. Only people who may operate the pool can link a speaker, and "
+     "whether a voice may light a heater is a setting. Google Home can switch "
+     "things too, but cannot be asked about the water."),
     ("bell", "Alerts that reach a person",
      "A reading leaving safe limits, a source that has gone quiet, anything "
      "left running past the hours you set, an off that did not take, a stuck "

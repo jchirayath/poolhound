@@ -616,15 +616,20 @@ def t_the_drain_is_opened_only_after_its_timer_reads_back():
           (ok, [p for p in ha.posts if p[0] == "switch/turn_on"]), (False, []))
     ha = _HA(timer_takes=False)
     with _opener(ha):
-        ok, detail = _ctl().open_for(30)
+        ctl = _ctl()
+        ok, detail = ctl.open_for(30)
     check("a timer that did not take: not opened", ok, False)
     check("and the valve never asked to open",
           [p for p in ha.posts if p[0] == "switch/turn_on"], [])
+    check("which is the one failure that says the open was not sent",
+          ctl.sent_open, False)
     ha = _HA(valve_moves=False)
     with _opener(ha):
-        ok, detail = _ctl().open_for(30)
+        ctl = _ctl()
+        ok, detail = ctl.open_for(30)
     check("a 200 with the valve still shut is not an open", ok, False)
     check("and a close is sent to make sure", ha.posts[-1][0], "switch/turn_off")
+    check("but the open WAS sent, so its minutes stay charged", ctl.sent_open, True)
     ha = _HA()
     ha.valve = "on"
     with _opener(ha):
@@ -923,6 +928,188 @@ def _hv(needle, replacement):
                                     needle, replacement)
 
 
+def t_a_drain_runs_a_stopped_pump_and_puts_it_back():
+    """The drain is teed off the pump, so an open with the pump off moves no
+    water: 2026-12-25, fifty minutes of a 110-minute drain at midnight, the
+    meter counting nothing. An open starts a stopped pump BEFORE the valve,
+    and the drain's end stops it -- only a pump the drain started, and only
+    if nobody switched it since."""
+    from .. import drainpump as DP
+    print("\n  water — a drain runs the pump, and puts it back as it found it")
+
+    class Guard:
+        def __init__(self):
+            self.last, self.cooling = {}, False
+            self._t = 0.0
+
+        def check(self, cmd, heating=False):
+            from ..commands import Refused
+            if self.cooling and cmd["value"] == 1:
+                raise Refused("Filter pump changed 30s ago and has a 120s cooldown.")
+
+        def record(self, cmd):
+            self._t += 1
+            self.last[cmd["device"]] = self._t
+
+    def run(pump, valve_ok=True, cooling=False, panel_follows=True):
+        DP._reset()
+        g, presses, order, ends = Guard(), [], [], []
+        g.cooling = cooling
+        state = {"on": pump}
+
+        def set_pump(v):
+            presses.append(v)
+            order.append(f"pump {v}")
+            if panel_follows:
+                state["on"] = bool(v)
+            return 200, "Ok"
+
+        def valve(cmd, after_shut):
+            order.append("valve close" if cmd["value"] == 0 else "valve open")
+            ends.append(after_shut)
+            return {"ok": valve_ok, "detail": "open" if valve_ok else "refused"}
+        cmd = {"id": "d1", "action": "drain", "value": 10, "by": "owner"}
+        r = DP.open_drain(cmd, g, lambda: state["on"], set_pump, valve,
+                          sleep=lambda s: None, clock=iter(range(0, 999, 5)).__next__)
+        return r, presses, order, ends, g, state, set_pump, valve
+
+    r, presses, order, ends, g, state, set_pump, valve = run(pump=False)
+    check("a stopped pump is started before the valve opens",
+          order, ["pump 1", "valve open"])
+    check("and the answer says so", "pump was off" in (r.get("detail") or ""), True)
+    ends[0]()
+    check("the drain's end stops the pump it started", presses, [1, 0])
+
+    r, presses, order, ends, *_ = run(pump=True)
+    check("a running pump is not pressed", presses, [])
+    check("and nothing is left to stop it", ends, [None])
+
+    r, presses, order, ends, g, state, *_ = run(pump=False)
+    g.last.clear()                       # the Guard prunes a cooldown it no longer needs
+    ends[0]()
+    check("a drain longer than the pump's cooldown still stops its pump",
+          presses, [1, 0])
+
+    r, presses, order, ends, g, state, *_ = run(pump=False)
+    DP.switched({"action": "set", "device": "Filter_Pump", "value": 1})   # the app, since
+    ends[0]()
+    check("a pump switched by someone else since is theirs", presses, [1])
+
+    from ..commands import Refused
+    try:
+        run(pump=False, cooling=True)
+        refused = ""
+    except Refused as e:
+        refused = str(e)
+    check("a pump in its cooldown is not forced, and no drain opens",
+          "drain was not opened" in refused, True)
+
+    r, presses, order, *_ = run(pump=False, valve_ok=False)
+    check("a valve that would not open puts the pump back off", presses, [1, 0])
+
+    r, presses, order, *_ = run(pump=False, panel_follows=False)
+    check("a pump the panel never reports running opens no drain",
+          ("valve open" in order, r.get("ok")), (False, False))
+
+    r, presses, order, ends, g, state, set_pump, valve = run(pump=False)
+    DP.close_drain({"id": "d2", "action": "drain", "value": 0, "by": "owner"},
+                   g, lambda: state["on"], set_pump, valve)
+    check("closing the drain stops the pump it started", presses, [1, 0])
+    ends[0]()
+    check("and the old timer finds nothing left to stop", presses, [1, 0])
+    DP._reset()
+
+
+def t_poolhound_local_shows_and_opens_the_drain():
+    """The Pi's own page drains the pool with the internet down: the card
+    reads the valve and meter off the Pi, and an open is the app's own drain
+    command -- validated, the Guard's, the pump handled -- never a bare call.
+    What it serves the house network names no entity and no token."""
+    import json
+    from .. import agent, hameters, havalve, drainpump, pirunner
+    print("\n  water — poolhound local's Pool drain card")
+    saved = dict(hameters._LATEST)
+    try:
+        hameters._LATEST.clear()
+        check("a Pi with no meters offers no drain",
+              agent.local_drain_view()["control"], False)
+        hameters._LATEST.update(read_at="2026-12-25T01:00:00-0800", ha="ok", control=True,
+            readings=[{"role": "valve", "raw": "on", "ts": "t", "battery": "31", "unit": ""},
+                      {"role": "drain", "raw": "121.3", "ts": "t", "battery": "100", "unit": "L"}])
+        havalve._OPEN_UNTIL["at"] = 1000.0 + 600
+        v = agent.local_drain_view(now=1000.0)
+        check("open, with the minutes its own timer has left",
+              (v["valve"], v["left_s"]), ("open", 600))
+        check("this run's water in gallons", v["drain_run_gal"], 32.0)
+        check("no entity id or token in what the house network is served",
+              "switch." in json.dumps(v) or "number." in json.dumps(v), False)
+    finally:
+        hameters._LATEST.clear()
+        hameters._LATEST.update(saved)
+        havalve._OPEN_UNTIL["at"] = None
+    import datetime as dt
+    r = pirunner.Runner.__new__(pirunner.Runner)
+    # ITS OWN COUNT, NOT THE MACHINE'S. Without drain_state this runner used
+    # LOCAL_DRAIN_STATE -- /tmp/poolhound on a Mac, /run/poolhound on a Linux
+    # box -- so every run added 20 minutes to a real file, and the twelfth run
+    # of the day found the cap reached and failed this case.
+    import tempfile as _tf
+    _own = _tf.mkdtemp(prefix="poolhound-drain-")
+    r.guard, r.drain_state = None, _own + "/local-drain.json"
+    cmd, err = r.local_drain({"minutes": 20})
+    check("an open is the app's drain command, by the page's door",
+          (cmd and cmd["action"], cmd and cmd["value"], cmd and cmd["by"]),
+          ("drain", 20, pirunner.LOCAL_DOOR))
+    check("and a run past the cap is refused before anything moves",
+          r.local_drain({"minutes": 999})[0], None)
+    check("the agent takes it as one of the page's edits",
+          "drain" in agent.LOCAL_EDITS, True)
+    import os, tempfile
+    day = dt.datetime(2026, 12, 25, 9, 0)
+    with tempfile.TemporaryDirectory() as tmp:
+        state = os.path.join(tmp, "local-drain.json")
+
+        def runner():
+            x = pirunner.Runner.__new__(pirunner.Runner)
+            x.guard, x.drain_state = None, state
+            return x
+        r = runner()
+        got = [r.local_drain({"minutes": 110}, now=day)[0] is not None for _ in range(3)]
+        check("repeated opens stop at the day's cap", got, [True, True, False])
+        check("an agent restart does not hand the minutes back",
+              runner().local_drain({"minutes": 110}, now=day)[0], None)
+        c = runner().local_drain({"minutes": 20}, now=day)[0]
+        runner().local_drain_refund(c)
+        check("an open that was not carried out gives its minutes back",
+              runner().local_drain({"minutes": 20}, now=day)[0] is not None, True)
+        check("a close is never capped",
+              r.local_drain({"minutes": 0}, now=day)[0] is not None, True)
+        check("and the next day starts again",
+              r.local_drain({"minutes": 110}, now=day + dt.timedelta(days=1))[0] is not None, True)
+        with open(state, "w") as f:
+            f.write("{not json")
+        check("a count it cannot read refuses the open",
+              runner().local_drain({"minutes": 1}, now=day)[0], None)
+
+
+def _dp_cap():
+    from .structure import _break_live_code
+    return lambda: _break_live_code(
+        "poolhound/pirunner.py", "poolhound.pirunner",
+        "                if used + cmd[\"value\"] > LOCAL_DRAIN_DAY_MIN:",
+        "                if False:")
+
+def _dp_view():
+    from .structure import _break_live_code
+    return lambda: _break_live_code(
+        "poolhound/agent.py", "poolhound.agent",
+        '    until = havalve.open_until()', '    until = None')
+
+def _dp(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/drainpump.py", "poolhound.drainpump",
+                                    needle, replacement)
+
 def _ac(needle, replacement):
     from .structure import _break_live_code
     return lambda: _break_live_code("poolhound/access.py", "poolhound.access",
@@ -932,6 +1119,18 @@ def _ac(needle, replacement):
 def _register():
     from .structure import PROVES
     PROVES.extend([
+        (t_poolhound_local_shows_and_opens_the_drain,
+         _dp_cap(),
+         "poolhound local able to drain the pool all day, run after run"),
+        (t_poolhound_local_shows_and_opens_the_drain,
+         _dp_view(),
+         "poolhound local's card blind to a drain under way"),
+        (t_a_drain_runs_a_stopped_pump_and_puts_it_back,
+         _dp("    elif not pump_on():", "    elif False:"),
+         "a drain opened with the pump off, moving no water"),
+        (t_a_drain_runs_a_stopped_pump_and_puts_it_back,
+         _dp("        if seen != now_n:", "        if False:"),
+         "a pump somebody switched since stopped by the drain's end"),
         (t_a_drain_command_is_whole_minutes_and_bounded,
          _cm("        if m != int(m) or not 0 <= m <= DRAIN_MAX_MIN:", "        if False:"),
          "a drain longer than its cap, or a fraction of a minute, accepted"),
@@ -940,7 +1139,7 @@ def _register():
              '        state = self._wait(self.valve, lambda s: s == "on")'),
          "the valve's own answer to an open left out of the step timings"),
         (t_the_valve_closing_itself_is_reported_when_its_timer_ends,
-         _hv("        later(m * 60 - CLOSE_WATCH_EARLY_S, lambda: report_close(ctl, log))", "        pass"),
+         _hv("        later(m * 60 - CLOSE_WATCH_EARLY_S, at_end)", "        pass"),
          "the valve's own close left to the next five-minute read"),
         (t_the_valve_closing_itself_is_reported_when_its_timer_ends,
          _hv("    hameters.wake(at_once=shut)", "    hameters.wake()"),

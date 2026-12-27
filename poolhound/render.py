@@ -378,6 +378,19 @@ LAB_MEASURES = ["ta", "ch", "cya", "salt", "phosphates", "copper", "iron",
 # used instead of nothing.
 DAILY_MEASURES = ["ph", "free_cl", "total_cl"]
 
+# Measures read as the MEDIAN of one source's newest few readings, not its
+# newest alone. Stabiliser barely moves -- nothing but water leaving removes it,
+# and a dose is the only thing that adds it -- while the pod's cassette misreads
+# it: 11 on 24 Dec and 24 on 25 Dec, two days running, against 35-45 from the
+# pod, WaterGuru's lab and Leslie's alike. CYA sets the free-chlorine target, so
+# each misread dragged the target to 0.6-1.1 and then 1.2-2.4 on the email, the
+# Home and Chemistry tabs, the chart band and Ask AI, and called a correct 4.4
+# "over target". A median of five ignores two bad days and follows a real change
+# (a drain, a dose) by the third reading. It is ONE source's readings, never two
+# labs mixed: the most-recent-wins rule between sources is untouched, so a newer
+# Leslie's test still wins outright.
+STEADY_MEASURES = {"cya": 5}
+
 def best_lab(*sources, measures=None):
     """Reconcile the lab sources into one current value per measure.
 
@@ -402,6 +415,10 @@ def best_lab(*sources, measures=None):
         # the wrong question: it hid every measure the newest row left blank.
         candidates = [(row, name) for src, name in sources
                       for row in (src if isinstance(src, list) else [src])]
+        if m in STEADY_MEASURES:
+            candidates = [(_steady(src, m, STEADY_MEASURES[m]), name)
+                          if isinstance(src, list) else (src, name)
+                          for src, name in sources]
         for src, name in candidates:
             v = num(src.get(m)) if src else None
             if v is None: continue
@@ -420,10 +437,39 @@ def best_lab(*sources, measures=None):
             if best is None or (t is not None and
                                 (best["_t"] is None or t > best["_t"])):
                 best = {"value": v, "source": name, "measured": d, "_t": t}
+                if src.get("_raw") is not None:
+                    best["raw"], best["of"] = src["_raw"], src["_of"]
         if best:
             best.pop("_t", None)
             out[m] = best
     return out
+
+
+def _steady(rows_, m, n):
+    """One source's newest row for m, its value the median of the newest n.
+
+    The row returned is the newest (so its date is what the page says "tested"
+    against); only the value is steadied, and the newest reading rides along
+    as `raw` so a page can still say what the instrument said today.
+    """
+    got = sorted(((when(r.get("measured", "")), num(r.get(m)), r)
+                  for r in rows_ if r and num(r.get(m)) is not None),
+                 key=lambda x: (x[0] is not None, x[0] or 0))
+    if not got:
+        return None
+    if len(got) < 3:
+        # A median of two is their mean -- a number neither reading gave.
+        return got[-1][2]
+    last = got[-n:]
+    vals = sorted(v for _, v, _ in last)
+    k = len(vals)
+    med = vals[k // 2] if k % 2 else (vals[k // 2 - 1] + vals[k // 2]) / 2
+    row = dict(last[-1][2])
+    row[m] = med
+    if med != last[-1][1]:
+        row["_raw"] = last[-1][1]
+        row["_of"] = k
+    return row
 
 
 def current_lab(lab_rows, les_rows, man_rows=()):
@@ -844,6 +890,38 @@ def trajectory(readings, samples, measure="free_cl", min_points=4):
     for d in (2, 4, 7, 14):
         out["project"].append((d, eq_adj + (cur - eq_adj) * math.exp(-k_loss * d)))
     return out
+
+
+def current_chemistry():
+    """(daily, lab, targets) as of now: every measure reconciled, and the bands.
+
+    The AI assistant's context and the voice assistants' answers both read
+    this, so neither can say a different alkalinity from the other. `daily` is
+    pH and chlorine with the pod as one source; `lab` is everything a lab
+    measures; `targets` is the call the page makes. (It was targets(cfg) once,
+    which handed the CONFIG to a parameter that expects lab results: no CYA was
+    ever found in it, so the free-chlorine target was the generic 2-4 ppm while
+    the page scaled it to this pool's stabiliser.)
+    """
+    les = rows("leslies.csv")
+    lab = current_lab(rows("lab.csv"), les, rows("manual.csv"))
+    daily = current_daily()
+    tg = targets(lab, (CFG.get("pool") or {}).get("sanitiser"),
+                 (newest(les) or {}).get("sanitizer", ""))
+    return daily, lab, tg
+
+
+def current_daily():
+    """pH and free chlorine as of now, reconciled across every source.
+
+    The same call build() makes for the Home tiles, as a function, for a
+    reader outside a render -- the voice assistants -- that must say the
+    figure the page says. Same sources, same order, same rule.
+    """
+    lab, les = rows("lab.csv"), rows("leslies.csv")
+    return best_lab((newest(rows("readings.csv")), "WaterGuru pod"),
+                    (lab, "WaterGuru lab"), (newest(les), "Leslie's"),
+                    (rows("manual.csv"), "By hand"), measures=DAILY_MEASURES)
 
 
 def current_saturation(samples=None, now=None):

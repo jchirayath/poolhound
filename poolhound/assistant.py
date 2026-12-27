@@ -370,23 +370,9 @@ def context(build=None):
 
     # Current readings, each with where it came from and how old it is — the
     # two things that decide how much weight an answer may put on a number.
-    lab = render.best_lab((render.rows("lab.csv"), "WaterGuru lab"),
-                          (render.newest(render.rows("leslies.csv")), "Leslie's"),
-                          (render.rows("manual.csv"), "By hand"))
-    daily = render.best_lab(
-        (render.newest(render.rows("readings.csv")), "WaterGuru pod"),
-        (render.rows("lab.csv"), "WaterGuru lab"),
-        (render.newest(render.rows("leslies.csv")), "Leslie's"),
-        (render.rows("manual.csv"), "By hand"),
-        measures=render.DAILY_MEASURES)
-    # The same call the page makes. This was targets(cfg), which handed the
-    # CONFIG to a parameter that expects lab results: no CYA was ever found in
-    # it, so the free-chlorine target sent to the model was the generic 2-4 ppm
-    # while the page beside it scaled the target to this pool's stabiliser --
-    # and the sanitiser and Leslie's own salt range were never passed at all.
-    tg = render.targets(
-        lab, (cfg.get("pool") or {}).get("sanitiser"),
-        (render.newest(render.rows("leslies.csv")) or {}).get("sanitizer", ""))
+    # render.current_chemistry(): the one reconciliation this and the voice
+    # assistants read, so a spoken answer and a typed one cannot disagree.
+    daily, lab, tg = render.current_chemistry()
 
     a("")
     a("CURRENT READINGS (value, source, when measured):")
@@ -399,7 +385,9 @@ def context(build=None):
         aim = (f", target {_fmt(band[0])}-{_fmt(band[2])}" if band else "")
         a(f"  {render.MEASURE_NAMES.get(m, m)}: {_fmt(v)} "
           f"(from {e.get('source', 'unknown')}, {render.ago(e.get('measured'))}"
-          f"{aim})")
+          + (f", median of its last {e['of']} readings; the newest read "
+             f"{_fmt(e['raw'])}" if e.get("raw") is not None else "")
+          + f"{aim})")
 
     # THE SATURATION INDEX, added as a field on purpose. It is the one answer
     # here that depends on a measurement no lab sends -- the water temperature

@@ -1699,6 +1699,35 @@ def settings_panel():
         'version exists and sends nothing. <code>deploy/install.sh</code> sets '
         'this up when it is run from a public GitHub checkout.</p>')
 
+    # WHETHER A VOICE MAY LIGHT A HEATER (docs/VOICE.md). Shown only once
+    # [voice] is enabled: before that there is no speaker to say it to, and a
+    # choice for a feature that is off reads as if it were on.
+    from . import voice as _voice
+    _vlabels = {"refuse": "Refuse — use the Control tab",
+                "pin": "Ask for the voice PIN",
+                "allow": "Allow, with no PIN"}
+
+    def _vsel(p):
+        cur = _voice.heater_on_policy(CFG, p)
+        return (f'<select name="voice_heater_{p}">' + "".join(
+            f'<option value="{o}"{" selected" if o == cur else ""}>{esc(_vlabels[o])}</option>'
+            for o in _voice.PLATFORM_POLICIES[p]) + '</select>')
+    VOICE_SECTION = (
+        f'<p class="sub" style="margin:0 0 10px">Lighting a heater includes '
+        f'turning on the pump or spa mode while a heater is enabled, and raising '
+        f'a heater’s temperature. Turning anything off always works. The '
+        f'PIN is the <b>Voice PIN</b> under Logins on this tab: four to twelve digits.</p>'
+        f'<div class="frow">'
+        f'<label class="f"><span>Alexa</span>{_vsel("alexa")}</label>'
+        f'<label class="f"><span>Google Home</span>{_vsel("google")}</label>'
+        f'</div>'
+        f'<p class="sub" style="margin:0 0 4px">Alexa has no PIN prompt for a '
+        f'switch or a thermostat, so it can only refuse or allow.</p>'
+        if _voice.enabled(CFG) else
+        '<p class="sub" style="margin:0 0 4px">Alexa and Google Home are off on '
+        'this install. <code>docs/VOICE.md</code> says how to turn them on; the '
+        'choice of whether a voice may light a heater appears here then.</p>')
+
     # Reported, not editable here. A form that can grant admin is a form that
     # can be used to grant admin, and the one identity that must never depend on
     # the policy is the one editing it — so the policy lives in config.toml,
@@ -1846,6 +1875,9 @@ the addresses and volumes in it are never part of the code.</p>
 
       <h3 class="fh">Newer versions</h3>
       {UPD_SECTION}
+
+      <h3 class="fh">Voice assistants: lighting a heater</h3>
+      {VOICE_SECTION}
 
       <h3 class="fh">Pool controller</h3>
       {AQ_NOTE}

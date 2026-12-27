@@ -1,0 +1,347 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "pool hound",
+      "intents": [
+        {
+          "name": "ReadingIntent",
+          "slots": [
+            {
+              "name": "reading",
+              "type": "READING"
+            }
+          ],
+          "samples": [
+            "what is the {reading}",
+            "what's the {reading}",
+            "what the {reading} is",
+            "what is the {reading} level",
+            "what the {reading} level is",
+            "tell me the {reading}",
+            "for the {reading}",
+            "the {reading}",
+            "what is the pool {reading}",
+            "how much {reading} is in the pool",
+            "check the {reading}",
+            "what is {reading}",
+            "what's {reading}",
+            "what is my {reading}",
+            "what's my {reading}",
+            "what is the {reading} at",
+            "what's the {reading} at",
+            "what is the {reading} reading",
+            "what is the pool's {reading}",
+            "how much {reading} is there",
+            "how much {reading} is in the water",
+            "{reading}",
+            "{reading} level",
+            "tell me {reading}"
+          ]
+        },
+        {
+          "name": "StatusIntent",
+          "slots": [
+            {
+              "name": "device",
+              "type": "DEVICE"
+            }
+          ],
+          "samples": [
+            "is the {device} on",
+            "is the {device} running",
+            "is the {device} off",
+            "whether the {device} is on",
+            "whether the {device} is running",
+            "if the {device} is on",
+            "if the {device} is running",
+            "what the {device} is doing",
+            "is {device} on",
+            "is {device} running",
+            "is my {device} on",
+            "is my {device} running"
+          ]
+        },
+        {
+          "name": "SummaryIntent",
+          "slots": [],
+          "samples": [
+            "how is the pool",
+            "how's the pool",
+            "how the pool is doing",
+            "how is the pool doing",
+            "for a summary",
+            "for the status",
+            "pool status",
+            "status",
+            "give me a summary"
+          ]
+        },
+        {
+          "name": "SceneIntent",
+          "slots": [
+            {
+              "name": "scene",
+              "type": "SCENE"
+            }
+          ],
+          "samples": [
+            "start {scene}",
+            "start the {scene} theme",
+            "start the {scene} scene",
+            "run {scene}",
+            "turn on {scene}",
+            "turn on the {scene} theme",
+            "activate {scene}",
+            "to start {scene}",
+            "to start the {scene} theme",
+            "to run {scene}",
+            "to turn on {scene}",
+            "to turn on the {scene} theme",
+            "{scene} on"
+          ]
+        },
+        {
+          "name": "StopSceneIntent",
+          "slots": [
+            {
+              "name": "scene",
+              "type": "SCENE"
+            }
+          ],
+          "samples": [
+            "stop {scene}",
+            "stop the {scene} theme",
+            "end {scene}",
+            "turn off {scene}",
+            "turn off the {scene} theme",
+            "to stop {scene}",
+            "to turn off {scene}",
+            "to stop the {scene} theme",
+            "{scene} off"
+          ]
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NavigateHomeIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        }
+      ],
+      "types": [
+        {
+          "name": "READING",
+          "values": [
+            {
+              "id": "pool_temp",
+              "name": {
+                "value": "temperature",
+                "synonyms": [
+                  "pool temperature",
+                  "water temperature",
+                  "temp",
+                  "pool temp"
+                ]
+              }
+            },
+            {
+              "id": "spa_temp",
+              "name": {
+                "value": "spa temperature",
+                "synonyms": [
+                  "hot tub temperature",
+                  "spa temp"
+                ]
+              }
+            },
+            {
+              "id": "free_cl",
+              "name": {
+                "value": "free chlorine",
+                "synonyms": [
+                  "chlorine",
+                  "f c",
+                  "FC",
+                  "chlorine level"
+                ]
+              }
+            },
+            {
+              "id": "ph",
+              "name": {
+                "value": "p h",
+                "synonyms": [
+                  "pH",
+                  "P.H."
+                ]
+              }
+            },
+            {
+              "id": "salt",
+              "name": {
+                "value": "salt",
+                "synonyms": [
+                  "salinity",
+                  "salt level"
+                ]
+              }
+            },
+            {
+              "id": "ta",
+              "name": {
+                "value": "alkalinity",
+                "synonyms": [
+                  "total alkalinity",
+                  "t a",
+                  "TA"
+                ]
+              }
+            },
+            {
+              "id": "cya",
+              "name": {
+                "value": "stabilizer",
+                "synonyms": [
+                  "stabiliser",
+                  "cyanuric acid",
+                  "c y a",
+                  "conditioner"
+                ]
+              }
+            },
+            {
+              "id": "ch",
+              "name": {
+                "value": "calcium",
+                "synonyms": [
+                  "calcium hardness",
+                  "hardness"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "DEVICE",
+          "values": [
+            {
+              "id": "Filter_Pump",
+              "name": {
+                "value": "pool pump",
+                "synonyms": [
+                  "pump",
+                  "filter pump",
+                  "filter"
+                ]
+              }
+            },
+            {
+              "id": "Spa",
+              "name": {
+                "value": "spa",
+                "synonyms": [
+                  "hot tub",
+                  "spa mode"
+                ]
+              }
+            },
+            {
+              "id": "Pool_Heater",
+              "name": {
+                "value": "pool heater",
+                "synonyms": [
+                  "heater"
+                ]
+              }
+            },
+            {
+              "id": "Spa_Heater",
+              "name": {
+                "value": "spa heater",
+                "synonyms": [
+                  "hot tub heater"
+                ]
+              }
+            },
+            {
+              "id": "pool-light",
+              "name": {
+                "value": "pool light",
+                "synonyms": [
+                  "pool lights"
+                ]
+              }
+            },
+            {
+              "id": "spa-light",
+              "name": {
+                "value": "spa light",
+                "synonyms": [
+                  "spa lights"
+                ]
+              }
+            },
+            {
+              "id": "waterfall",
+              "name": {
+                "value": "waterfall",
+                "synonyms": [
+                  "sheer descent",
+                  "sheer"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "SCENE",
+          "values": [
+            {
+              "id": "party",
+              "name": {
+                "value": "party"
+              }
+            },
+            {
+              "id": "spa-session",
+              "name": {
+                "value": "spa session",
+                "synonyms": [
+                  "spa time"
+                ]
+              }
+            },
+            {
+              "id": "night-swim",
+              "name": {
+                "value": "night swim"
+              }
+            },
+            {
+              "id": "pool-shutdown",
+              "name": {
+                "value": "pool shutdown",
+                "synonyms": [
+                  "everything off"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

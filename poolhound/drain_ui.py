@@ -41,7 +41,10 @@ def section(cfg=None):
   <h2>Pool drain</h2>
   <p class="sub">Opens the drain valve for a number of minutes. The valve's own timer
   is set to that length first and read back, so the valve shuts itself on time even
-  if the Pi, Home Assistant or this server goes away. At most {mx} minutes a run,
+  if the Pi, Home Assistant or this server goes away. The drain moves water only
+  while the filter pump runs, so a pump that is off is started first and switched
+  off again when the drain ends; a pump already running is left as it is. At most
+  {mx} minutes a run,
   under the two-hour alert for a drain left open. Only an
   {esc(access.ACTION_NEEDS["drain"])} can open it.</p>
   <div class="card" id="drain-card" data-max="{mx}" data-drain-device="{esc(CMD.DRAIN_DEVICE)}"

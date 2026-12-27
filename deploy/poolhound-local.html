@@ -284,6 +284,29 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   <div class="acts alloff"><button type="button" class="danger" id="all-off">Everything off</button></div>
   <p class="note" id="all-off-note" role="status"></p>
 
+  <!-- Pool drain: through poolhound's agent, which sets and reads back the
+       valve's own timer and starts the filter pump first when it is off (the
+       drain moves no water without it), then stops it when the drain ends.
+       Hidden until the agent says this Pi can open the drain. -->
+  <section id="drain" hidden>
+  <h2>Pool drain</h2>
+  <div class="sub2">the valve shuts itself on its own timer · a stopped pump is started, and stopped again after · at most 240 min a day from this page</div>
+  <div class="readouts">
+    <div class="ro"><div class="k">Valve</div><div class="v" id="drain-valve">—</div></div>
+    <div class="ro"><div class="k">This run</div><div class="v" id="drain-run">—</div></div>
+  </div>
+  <div class="frm">
+    <div class="row">
+      <label>Minutes, 1–<span id="drain-max">110</span>
+        <input type="number" id="drain-min" min="1" step="1" inputmode="numeric"
+               aria-label="Pool drain: minutes to stay open"></label>
+      <label>&nbsp;<button type="button" class="primary" id="drain-open">Open the drain</button></label>
+      <label>&nbsp;<button type="button" id="drain-close">Close it now</button></label>
+    </div>
+    <p class="note" id="drain-note" role="status"></p>
+  </div>
+  </section>
+
   <h2>Scenes</h2>
   <div class="sub2">several controls in one tap · the same scenes as the poolhound app</div>
   <div class="cards" id="scenes"><span class="sub2">loading…</span></div>
@@ -1405,6 +1428,60 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
 
   loadActivity();
   setInterval(loadActivity, 20000);
+
+  // ------------------------------------------------------------ pool drain
+  var drainBusy = false;
+  function loadDrain() {
+    return fetchJSON(LOCAL + '/drain').then(function (d) {
+      var box = document.getElementById('drain');
+      box.hidden = !d.control;
+      if (!d.control) return d;
+      document.getElementById('drain-max').textContent = d.max_min;
+      document.getElementById('drain-min').max = d.max_min;
+      var v = d.valve === 'open' ? 'Open' : d.valve === 'closed' ? 'Closed' : 'Unknown';
+      if (d.valve === 'open' && d.left_s != null)
+        v += ' · ' + Math.ceil(d.left_s / 60) + ' min left';
+      document.getElementById('drain-valve').textContent = v;
+      document.getElementById('drain-run').textContent =
+        d.drain_run_gal != null ? d.drain_run_gal + ' gal' : '—';
+      if (!drainBusy) {
+        var n = [];
+        if (d.valve === 'open' && d.pump_started)
+          n.push('the pump was started for this drain and goes off when it ends');
+        if (d.ha && d.ha !== 'ok') n.push('the Pi cannot read Home Assistant (' + d.ha + ')');
+        if (d.read_at) n.push('read ' + clock(d.read_at));
+        note('drain-note', n.join(' · '), d.ha && d.ha !== 'ok' ? 'bad' : null);
+      }
+      return d;
+    }).catch(function () { document.getElementById('drain').hidden = true; });
+  }
+  function drainSend(minutes, said) {
+    drainBusy = true;
+    note('drain-note', said + '…', null);
+    post('drain', {minutes: minutes}).then(function () {
+      note('drain-note', said + ': started — the Pi starts the pump if it is off, '
+        + 'sets the valve’s timer and reads it back; about half a minute', 'ok');
+      var n = 0, t = setInterval(function () {
+        loadDrain(); loadActivity(); read();
+        if (++n > 8) { clearInterval(t); drainBusy = false; }
+      }, 5000);
+    }).catch(function (e) { drainBusy = false; note('drain-note', 'not sent: ' + e.message, 'bad'); });
+  }
+  document.getElementById('drain-open').addEventListener('click', function () {
+    var m = Number(document.getElementById('drain-min').value);
+    var mx = Number(document.getElementById('drain-min').max) || 110;
+    if (!(m >= 1 && m <= mx && Math.floor(m) === m)) {
+      note('drain-note', 'give a whole number of minutes, 1 to ' + mx, 'bad'); return;
+    }
+    if (!window.confirm('Open the pool drain for ' + m + ' min?\n\nIf the filter pump is off '
+        + 'it is started first, and switched off again when the drain ends.')) return;
+    drainSend(m, 'opening for ' + m + ' min');
+  });
+  document.getElementById('drain-close').addEventListener('click', function () {
+    drainSend(0, 'closing');
+  });
+  loadDrain();
+  setInterval(loadDrain, 15000);
 
   // Resync. AqualinkD's model drifts from the panel — seen reporting lights ON
   // while the panel screen and the lights themselves read OFF — and the periodic

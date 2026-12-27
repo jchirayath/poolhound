@@ -440,6 +440,10 @@ DURABLE_FILES = HISTORY_FILES + (
     # Assistant (water.py). Nothing re-measures a drain, and Home Assistant's
     # own history goes back only to when its integration was added.
     "meters.csv",
+    # Who has linked Alexa or Google, as digests of their tokens only
+    # (voice_oauth). Kept, so a restored share does not unlink the household:
+    # a digest cannot be presented as a token, so the copy grants nothing.
+    "voice-links.json",
 )
 
 # EVERY OTHER FILE A WRITER NAMES, AND WHY A BACKUP LEAVES IT OUT. Decided one
@@ -458,6 +462,7 @@ NOT_BACKED_UP = {
     "pi_settings.json": "on the Pi, not in this data directory",
     "pi_on_since.json": "on the Pi, not in this data directory",
     "guard.json": "the Pi agent's interlocks, on tmpfs by design",
+    "local-drain.json": "the Pi's count of today's drain minutes from poolhound local, on tmpfs",
     "activity.json": "the Pi agent's activity list, on tmpfs by design",
     "config.example.toml": "the shipped template, in the image",
     "pda-program-screens.json": "a fixture in the package, not data",

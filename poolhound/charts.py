@@ -709,6 +709,11 @@ def tile(label, value, unit, band, note="", fmt="{:.1f}", src="", help="", measu
     v = value["value"] if isinstance(value, dict) else num(value)
     if isinstance(value, dict) and not src:
         src = f"{value['source']} · {ago(value['measured'])}"
+        if value.get("raw") is not None:
+            # A steadied figure (render.STEADY_MEASURES) says so, and says
+            # what the instrument read, rather than disagreeing silently.
+            src += (f" · median of its last {value['of']} readings;"
+                    f" the newest read {fmt.format(value['raw'])}")
     state, arrow = verdict(v, band, measure)
     shown = fmt.format(v) if v is not None else "—"
     tgt = f"{fmt.format(band[0])}–{fmt.format(band[2])}" if band else ""

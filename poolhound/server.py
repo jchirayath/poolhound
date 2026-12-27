@@ -96,7 +96,7 @@ from .export import (  # noqa: F401
 # the order they run in; these modules keep the routes, each in a function of
 # its own, found through a table. They reach this module's names at call time,
 # so swapping `server.NAME` in a test still reaches them.
-from . import routes_agent, routes_read, routes_write
+from . import routes_agent, routes_read, routes_voice, routes_write
 
 # The page retries a write once, with a fresh token, when a refusal says this;
 # checks/review_integration holds the page's pattern to the wording here.
@@ -592,6 +592,14 @@ def save_credential(data, cfg):
         return None, f"unknown service {svc!r}"
     user = _s(data.get("username")).strip()
     pw = _s(data.get("password"))
+    # A VOICE PIN IS SPOKEN, so it is digits. Stored as anything else it would
+    # be read as no PIN at all (voice.pin_ok) and every PIN-gated command
+    # refused, after a save that said it had worked.
+    if svc == "voicepin" and not data.get("forget"):
+        from . import voice
+        if not voice.pin_ok(pw.strip()):
+            return None, "a voice PIN is four to twelve digits"
+        pw = pw.strip()
     # Where it goes is the caller's choice, and both are real answers: the vault
     # for anything that can use it, a plain file for a deployment that cannot —
     # a collector running as another user, a host with no managed identity. The page states the trade rather than hiding the option.
@@ -1462,6 +1470,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     # True while answering a HEAD. See do_HEAD.
     _head_only = False
+    _csp_override = None     # routes_voice's own page; see _csp()
 
     # ------------------------------------------- connection-level bounds
     # See HEADER_DEADLINE_S and RESERVED_CONNECTIONS, beside the Server.
@@ -1879,6 +1888,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         a 421 — gets `script-src 'none'`, because nothing in those executes and
         a response that does not need a permission does not get one.
         """
+        # A page a route built for itself (routes_voice's consent page) says
+        # its own policy, taken from the bytes it is sending. Once only: a
+        # keep-alive connection's next response must not inherit it.
+        own = getattr(self, "_csp_override", None)
+        if own:
+            self._csp_override = None
+            return own
         path = self.path.split("?")[0].split("#")[0]
         if not path.endswith(".html") and not path.endswith("/"):
             return HDR.BASELINE_CSP
@@ -1914,6 +1930,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self.stream_commands()
         if self.path.split("?")[0] == "/api/agent/pod":
             return self.agent_pod()
+        # Account linking for the voice assistants: its own sign-in test and
+        # its own page (routes_voice), and a 404 unless [voice] is enabled.
+        voice = routes_voice.GET_ROUTES.get(self.path.split("?")[0])
+        if voice is not None:
+            return self._voice(voice)
         # The authenticated page is never served without an identity, whatever
         # the proxy did with the path — including how it spelled it.
         #
@@ -2067,6 +2088,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         # token and origin pair, because a daemon has no page to load one from.
         if route.startswith("/api/agent/"):
             return self._post_agent(route)
+        # THE VOICE ASSISTANTS' ROUTES, each with a credential of its own --
+        # a client secret, a person's link token, or (for the consent form)
+        # a signed-in person and a nonce -- and none with the session token,
+        # which Amazon's and Google's servers are never issued. The consent
+        # form makes its own Origin test: a form post under no-referrer
+        # carries `Origin: null`. See routes_voice.
+        voice = routes_voice.POST_ROUTES.get(route)
+        if voice is not None:
+            if route not in routes_voice.SIGNED_IN and not self.origin_ok():
+                return self._json(403, {"error": "cross-origin request refused"})
+            return self._voice(voice)
         if not self.origin_ok():
             return self._json(403, {"error": "cross-origin request refused"})
 
@@ -2206,6 +2238,16 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._json(404, {"error": "no such endpoint"})
         r, e = handle(self, body)
         return self._json(400, {"error": e}) if e else self._json(200, r)
+
+    def _voice(self, answer):
+        """Run one routes_voice handler. A failure answers 500 WITHOUT its
+        text: Amazon's and Google's servers are not the operator, and the
+        exception's words name the code. The traceback goes to the log."""
+        try:
+            return answer(self)
+        except Exception:                                 # noqa: BLE001
+            traceback.print_exc()
+            return self._json(500, {"error": "poolhound could not handle that"})
 
     def _post_photo(self):
         """POST /api/photo: the public tracer. Its own bounds, all of them.
@@ -2485,6 +2527,11 @@ def main():
         # here, in the serving process: anywhere else a write renders in place.
         from . import renderer
         renderer.start()
+        # Alexa's proactive state: here for the same reason as the scheduler
+        # -- it reads whether the agent is connected, which only this process
+        # knows -- and it does nothing until voice_events.configured().
+        from . import voice_events
+        voice_events.start()
         print(f"  poolhound  http://{HOST}:{PORT}/")
         print(f"  schedule   every {schedule.TICK_S}s, in {config.DEPLOY_TZ}")
         print(f"  serving    {site}")

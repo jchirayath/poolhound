@@ -1219,6 +1219,133 @@ left alone.</figcaption>
 """
 
 
+# WHERE THE WATER IS COUNTED, AND WHAT EACH GALLON IS FOR. Three bands: the
+# plumbing (where each meter and the valve sit, and the two flows nothing
+# here meters), the route a reading takes to the server, and what the stored
+# counters feed. The architecture drawings already show the meters as one box
+# beside the Pi; this is the drawing of the water itself.
+#
+# BUILT AND PLANNED ARE SAID IN WORDS, and the planned box is dashed as well:
+# docs/WATER-METERS.md's Phases 2 to 4 are design, and a drawing that showed
+# them as solid as the drain card would be claiming the product does what it
+# does not yet. No figures from this pool: the Guide is served to anonymous
+# visitors, and the drain rate is a measurement, not a fact about meters.
+def _water_svg():
+    p = []
+    a = p.append
+    a('<figure class="arch wide">')
+    a('<svg viewBox="0 0 1240 560" role="img" aria-labelledby="wm-t wm-d">')
+    a('<title id="wm-t">Where the water is counted, and what the counts are for</title>')
+    a('<desc id="wm-d">Top band, the plumbing: mains water passes an autofill '
+      'valve and a fill meter into the pool. Out of the pool, the drain is teed '
+      'off the filter pump, through a self-timed drain valve and a drain meter, '
+      'to waste. Rain is added from the weather data and evaporation is inferred; '
+      'neither is metered. Middle band: both meters and the valve speak '
+      'Bluetooth to a gateway on the house Wi-Fi, which reports to the vendor '
+      'cloud; Home Assistant on the Pi reads that through the xtend_tuya '
+      'integration, and the poolhound agent reads Home Assistant and pushes '
+      'each reading out to the server, which stores the raw counters. Bottom '
+      'band, what the counters are for: every drain in gallons and the '
+      "line's measured rate, how long to drain after rain, and alerts, all "
+      'built; and dilution in gallons for the chemistry, the volume from a '
+      'drain, and a water balance that infers evaporation, planned and not '
+      'built yet.</desc>')
+    a('<defs><marker id="wm-ar" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6"'
+      ' markerHeight="6" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="var(--ink3)"/>'
+      '</marker></defs>')
+
+    def box(x, y, w, h, title, *subs, cls="a-box"):
+        a(f'<rect class="{cls}" x="{x}" y="{y}" width="{w}" height="{h}" rx="9"/>')
+        a(f'<text class="a-t" x="{x + 14}" y="{y + 21}">{title}</text>')
+        for i, s in enumerate(subs):
+            a(f'<text class="a-s" x="{x + 14}" y="{y + 38 + 15 * i}">{s}</text>')
+
+    def arrow(d):
+        a(f'<path class="a-l" d="{d}" marker-end="url(#wm-ar)"/>')
+
+    # -- the plumbing
+    a('<text class="a-glbl" x="20" y="40">WHERE THE WATER IS COUNTED</text>')
+    box(20, 70, 110, 50, "Mains water", "the house supply")
+    arrow("M130 95 L156 95")
+    box(160, 70, 150, 50, "Autofill valve", "opens when the level drops")
+    arrow("M310 95 L336 95")
+    box(340, 70, 150, 50, "RESTMO meter", "fill line, counts each run")
+    arrow("M490 95 L516 95")
+    box(520, 60, 160, 170, "The pool", "and the spa, at the level",
+        "the autofill holds")
+    arrow("M570 18 L570 56")
+    a('<text class="a-e" x="562" y="30" text-anchor="end">rain, from the weather</text>')
+    a('<text class="a-s" x="562" y="45" text-anchor="end">not metered</text>')
+    arrow("M630 56 L630 18")
+    a('<text class="a-e" x="638" y="30">evaporation and splash</text>')
+    a('<text class="a-s" x="638" y="45">never measured, only inferred</text>')
+    arrow("M680 195 L706 195")
+    box(710, 170, 125, 50, "Filter pump", "the drain is teed off it")
+    arrow("M835 195 L856 195")
+    box(860, 170, 145, 50, "Drain valve", "shuts on its own timer")
+    arrow("M1005 195 L1026 195")
+    box(1030, 170, 150, 50, "RESTMO meter", "drain line, counts each run")
+    arrow("M1180 195 L1196 195")
+    a('<text class="a-e" x="1200" y="199">waste</text>')
+
+    # -- the route a reading takes
+    a('<path class="a-bd" d="M415 120 V270 M932 220 V270 M1105 220 V270 M210 270 H1105"/>')
+    a('<path class="a-bd" d="M210 270 V311" marker-end="url(#wm-ar)"/>')
+    a('<text class="a-e" x="660" y="262" text-anchor="middle">Bluetooth, from both '
+      'meters and the valve, all on batteries</text>')
+    a('<text class="a-glbl" x="20" y="300">WHERE THE READINGS GO</text>')
+    box(20, 315, 200, 60, "Bluetooth gateway", "on the house Wi-Fi")
+    arrow("M220 345 L256 345")
+    box(260, 315, 170, 60, "The vendor cloud", "the Smart Life account")
+    arrow("M430 345 L466 345")
+    box(470, 315, 230, 60, "Home Assistant", "on the Pi, with xtend_tuya",
+        "a non-admin token")
+    arrow("M700 345 L736 345")
+    a('<text class="a-e" x="718" y="337" text-anchor="middle">GET</text>')
+    box(740, 315, 200, 60, "poolhound agent", "reads every five minutes",
+        "opens the valve, admin only")
+    arrow("M940 345 L996 345")
+    a('<text class="a-e" x="968" y="337" text-anchor="middle">pushes</text>')
+    box(1000, 315, 220, 60, "poolhound server", "meters.csv: the raw counters,",
+        "the unit, the battery")
+
+    # -- what the counters are for
+    a('<path class="a-l" d="M1110 375 V410 H155"/>')
+    for x in (155, 465, 775, 1085):
+        arrow(f"M{x} 410 V426")
+    a('<text class="a-glbl" x="20" y="400">WHAT THE GALLONS ARE FOR</text>')
+    box(20, 430, 270, 110, "Every drain, in gallons",
+        "from the meter, whatever the depth,",
+        "and the line’s rate, measured again",
+        "on every finished drain")
+    box(330, 430, 270, 110, "How long to drain after rain",
+        "the rain since the last drain, less",
+        "evaporation, over the surface, at",
+        "the measured rate")
+    box(640, 430, 270, 110, "Alerts",
+        "a valve open too long, or open with",
+        "no water counted; a low battery;",
+        "a reader that has stopped")
+    box(950, 430, 270, 110, "Chemistry, volume, the balance",
+        "dilution in gallons, not inches",
+        "volume from a drain’s gallons and inches",
+        "evaporation = fill + rain − drain",
+        cls="a-grp-d")
+    for x in (34, 344, 654):
+        a(f'<text class="a-k" x="{x}" y="530">BUILT</text>')
+    a('<text class="a-k" x="964" y="530">PLANNED, NOT BUILT YET</text>')
+
+    a('</svg>')
+    a('<figcaption>Two meters and a valve, and everything they say arrives by '
+      'the Pi: the server never reaches into the house for a figure the Pi can '
+      'already see. A meter counts each run from zero and holds the figure '
+      'until the next one starts, so what is stored is the counter, and every '
+      'gallon is derived from it. The dashed box is design, not yet '
+      'built.</figcaption>')
+    a('</figure>')
+    return "".join(p)
+
+
 # THE PANEL'S PROGRAM MENUS, AS THEY WERE READ OFF THIS PANEL. Mapped on
 # 2026-10-09 by driving AqualinkD's PDA simulator one key at a time and reading
 # the screen back after each, viewing only. Every screen below is the panel's
@@ -1477,7 +1604,8 @@ def help_panel(public=False):
          "settings": (_tablink("settings", "Settings", public),
           "<b>Only what you change.</b> The pool's volume and targets, how "
           "often each lab is checked, the logins (kept encrypted, never "
-          "displayed back), notifications, and a copy of everything to "
+          "displayed back), notifications, whether Alexa or Google may light "
+          "a heater once voice is turned on, and a copy of everything to "
           "download. It held the status and the logs as well until those moved "
           "to Collection, which is where the record belongs — this tab had "
           "grown to four things you change and four you only read.",
@@ -2085,15 +2213,19 @@ def help_panel(public=False):
 
     # THE FOURTH GROUP, and it is not more of the third: these measure where
     # the WATER went, not what is in it, and one of them is a valve poolhound
-    # can open. No links: the meters and the valve are whatever Home Assistant
-    # can already see, and naming one retailer's listing would be a
-    # recommendation this install has not earned with one season of use.
+    # can open. LINKED, AS WHAT THIS INSTALL USES RATHER THAN AS A
+    # RECOMMENDATION: the meters and the valve are whatever Home Assistant can
+    # already see, and the wording says so. RESTMO has no site of its own, so
+    # the meter is linked at its listing and its manual; the two integrations
+    # are linked at their own repositories, because which one reads a device
+    # is the part somebody copying this has to get right.
     a("<h3>To meter the water, and drain after rain</h3>")
     a("<p>Optional, and only worth it for a pool that has to be drained after "
       "heavy rain. The agent reads these through Home Assistant running beside "
       "it on the Pi, so whatever Home Assistant can see is enough, and nothing "
       "here talks to the server directly. The design, and what one real drain "
       "measured, are in " + _c("docs/WATER-METERS.md") + ".</p>")
+    a(_water_svg())
     a(_table(
         "Optional, together. A meter without the valve still counts every "
         "drain; the valve without a meter can be opened, but its rate is then "
@@ -2101,9 +2233,12 @@ def help_panel(public=False):
         ("Part", "What it gives", "Notes"),
         [("<b>A water meter on the drain line</b>",
           "Each drain in gallons, and the drain's rate measured from them.",
-          "This install uses battery Bluetooth meters that count each run "
-          "from zero. Their unit is set on the Pi, because the one Home "
-          "Assistant shows for them was ten times wrong."),
+          "This install uses RESTMO's battery Bluetooth meter, "
+          + _link("https://www.amazon.com/dp/B0DS28CJGR", "the listing") + " and "
+          + _link("https://manuals.plus/restmo/o-wm-2-bt-smart-water-flow-meter-manual",
+                  "its manual") + ", which counts each run from zero. Its unit is "
+          "set on the Pi, because the one Home Assistant shows for it was ten "
+          "times wrong."),
          ("<b>A water meter on the fill line</b>",
           "What the autofill or a hose put back.",
           "Read and stored; not yet used by any fit."),
@@ -2112,8 +2247,14 @@ def help_panel(public=False):
           "It must have a run timer of its own: poolhound sets that timer and "
           "reads it back before every open, so the valve shuts itself on "
           "time with the Pi, Home Assistant and the server all gone."),
-         ("<b>The devices' gateway</b>, and <b>Home Assistant</b> on the Pi",
+         ("<b>The devices' gateway</b>, and <b>Home Assistant</b> on the Pi "
+          + _link("https://www.home-assistant.io/", "home-assistant.io"),
           "The route from the meters to the agent.",
+          "The official Tuya integration lists these meters with no readings "
+          "at all; " + _link("https://github.com/azerty9971/xtend_tuya", "xtend_tuya")
+          + " reads them, and " + _link("https://github.com/make-all/tuya-local",
+                                        "tuya-local") + " is the route to try "
+          "with no cloud in it. "
           "Make a non-admin Home Assistant user for poolhound; its token stays "
           "on the Pi in a mode-600 file. " + _c("deploy/install-pi.sh") +
           " asks for the entities."),

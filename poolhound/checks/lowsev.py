@@ -630,6 +630,10 @@ def t_the_tree_names_no_real_deployment():
         "ftdichip.com", "www.ftdichip.com", "taylortechnologies.com",
         "www.taylortechnologies.com", "www.digikey.com", "www.mouser.com",
         "www.amazon.com",
+        # THE WATER METERS (docs/WATER-METERS.md): RESTMO has no site of its
+        # own, so the Guide links its meter's manual, and Home Assistant's,
+        # which is what reads the meters on the Pi.
+        "manuals.plus", "home-assistant.io", "www.home-assistant.io",
         # Where Help sends somebody to make a Gmail app password.
         "myaccount.google.com",
         # THE PLIST DOCTYPE, and nothing fetches it. Every launchd property
@@ -639,6 +643,22 @@ def t_the_tree_names_no_real_deployment():
         # listed rather than pattern-matched for the same reason the shopping
         # list is: the exemption should be the thing somebody reads.
         "www.apple.com",
+        # THE VOICE ASSISTANTS (docs/VOICE.md). The return addresses Amazon and
+        # Google link an account through -- voice_oauth.redirect_uris() builds
+        # the only ones it will accept from these, and `alexa.amazon.co` is
+        # how the TLD match reads alexa.amazon.co.jp -- and the two consoles
+        # the setup sends somebody to. Listed because linking makes both
+        # companies a party to every spoken command, and THREAT_MODEL.md says so.
+        "pitangui.amazon.com", "layla.amazon.com", "alexa.amazon.co",
+        "oauth-redirect.googleusercontent.com",
+        "oauth-redirect-sandbox.googleusercontent.com",
+        "developer.amazon.com", "console.home.google.com",
+        # ALEXA PROACTIVE STATE (voice_events.py): Login with Amazon, which
+        # trades the grant for a token, and the regional events gateways the
+        # ChangeReports go to. The first OUTBOUND calls to Amazon this product
+        # makes -- everything above is a return address or a console.
+        "api.amazon.com", "api.amazonalexa.com", "api.eu.amazonalexa.com",
+        "api.fe.amazonalexa.com",
     }
     # Whole suffixes, because these name a SERVICE and the label in front of
     # them is a tenant or a region rather than an identity — and one of them

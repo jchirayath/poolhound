@@ -26,7 +26,12 @@ import json
 import re
 import sys
 
-_ANY_API = re.compile(r'"(/api/[A-Za-z0-9/*-]*)"')
+# /oauth/ AS WELL AS /api/. The voice assistants' consent page is
+# /oauth/authorize and is private (access.NEEDS); read for /api/ alone, it
+# would be reported as a gap on every deploy while Caddy gated it correctly --
+# the literal-matching defect described above, one prefix over.
+GATED_PREFIXES = ("/api/", "/oauth/")
+_ANY_API = re.compile(r'"(/(?:api|oauth)/[A-Za-z0-9/*-]*)"')
 
 
 def private_routes():
@@ -47,7 +52,7 @@ def _paths_in(match):
             if k == "not":
                 continue
             if k == "path" and isinstance(v, list):
-                out |= {p for p in v if isinstance(p, str) and p.startswith("/api/")}
+                out |= {p for p in v if isinstance(p, str) and p.startswith(GATED_PREFIXES)}
             else:
                 out |= _paths_in(v)
     elif isinstance(match, list):

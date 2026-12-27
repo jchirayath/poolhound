@@ -155,6 +155,17 @@ def read_all(ha, roles, unit):
     return out, "ok"
 
 
+# THE LAST READ, kept for poolhound local's Pool drain card: the page asks the
+# Pi, not the server, so it works with the internet down. In memory only.
+_LATEST = {}
+_LATEST_LOCK = threading.Lock()
+
+
+def latest():
+    with _LATEST_LOCK:
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in _LATEST.items()}
+
+
 class Reader:
     """Decides when a read is worth a push. Separate from the loop for testing."""
 
@@ -170,6 +181,9 @@ class Reader:
 
     def once(self):
         readings, ha = read_all(self.ha, self.roles, self.unit)
+        with _LATEST_LOCK:
+            _LATEST.update(read_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), ha=ha,
+                           readings=readings, control=self.control)
         if ha != "ok" and ha != self.failed:
             self.log(f"meters: could not read Home Assistant ({ha})")
         elif ha == "ok" and self.failed:

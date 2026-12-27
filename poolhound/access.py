@@ -126,6 +126,17 @@ NEEDS = {
     # Whether the drain valve is open and how much has gone: what the Control
     # tab's drain card shows, to anybody who can see the card.
     "/api/drain":            "view",
+    # LINKING A VOICE ASSISTANT (routes_voice). A person approves Alexa or
+    # Google speaking for them; the link carries no level of its own, and
+    # every spoken command asks role() again. OPERATE, not view: a speaker in
+    # somebody's kitchen speaks for whoever is in the room, so only the people
+    # trusted to switch the pool may put one there -- the household's owner
+    # and its operators. A viewer who could link would add nothing they could
+    # not read on Home, and one more microphone.
+    # Its other routes are token-authenticated and are not a person's, so they
+    # are not in this table, exactly as /api/agent/* is not -- and nor is
+    # /oauth/authorize, which only hands the request on to this one.
+    "/oauth/link":           "operate",
 
     "/api/settings":         "admin",
     "/api/credential":       "admin",
@@ -195,6 +206,9 @@ ROLE_UI = {
     "/api/scenes":           "",
     "/api/panel-schedules":  "",
     "/api/drain":            "",
+    # A page of its own, reached from the Alexa or Google Home app; nothing on
+    # either build calls it.
+    "/oauth/link":           "",
     # The download links are anchors, and an anchor has no .disabled -- setting
     # it is a silent no-op, which is how a view-only reader kept a working
     # "download the whole history" link. They are hidden instead, by the page
@@ -516,6 +530,31 @@ def role(who, cfg=None, roles=None):
     if granted and _RANK[granted] > _RANK[listed]:
         return granted
     return listed
+
+
+def standing(who, cfg=None):
+    """role(), for a person who is NOT HERE -- or None if nothing names them.
+
+    A voice link speaks for somebody long after they approved it, from a
+    company's server rather than a signed-in page. role() gives an unlisted
+    person the policy's `default`, which is right for somebody standing in
+    front of the page (the proxy just admitted them) and wrong for a link:
+    somebody deleted from the directory but never from a long-lived link
+    would keep that default for as long as the link lasts. So under a policy,
+    a link stands only for a person the policy NAMES or who holds a mapped
+    role they presented within remembered_days(). With no policy at all the
+    product's rule is unchanged: everyone the proxy admits is an admin.
+    """
+    who = (who or "").strip()
+    if not who or who in (CONSOLE, ANONYMOUS) or who in MACHINES:
+        return None
+    if not configured(cfg):
+        return role(who, cfg)
+    a = _cfg_section(cfg)
+    named = any(_listed(a, k, who) for k in ("admins", "operators", "viewers"))
+    if not named and not _role_level(remembered(who, cfg), cfg):
+        return None
+    return role(who, cfg)
 
 
 def allows(have, need):

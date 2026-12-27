@@ -162,6 +162,15 @@ and each line goes away once it is done:
   The first role you give also lists you (the first person set up) as an
   admin, so you cannot lock yourself out. Run `--add-user` again with the same
   name to change that person's password.
+- **Alexa or Google Home, optional:** off until `[voice] enabled = true` in
+  the data directory's `config.toml`. Each needs a client id and secret you
+  choose, stored under **Logins**, plus a skill or project you make in that
+  company's console. [docs/VOICE.md](docs/VOICE.md) lists every field. A
+  heater lit by voice is refused until you choose otherwise on the
+  **Settings** tab, and only the owner and operators can link a speaker.
+  For Alexa, also store the skill's **Alexa events** pair (its Permissions
+  page, *Send Alexa Events*) so Alexa is told when a device changes; without
+  it Alexa answers "is the pump on" from a stale copy.
 
 ## Updating
 

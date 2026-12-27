@@ -7,6 +7,39 @@ the chemistry fits (dilution in gallons instead of inches), the pool's volume
 (two measurements that do not depend on any dose), and a water balance that
 finally says where the water went.
 
+The parts, as this install has them: RESTMO's battery Bluetooth meter on each
+line ([listing](https://www.amazon.com/dp/B0DS28CJGR),
+[manual](https://manuals.plus/restmo/o-wm-2-bt-smart-water-flow-meter-manual);
+RESTMO has no site of its own), a Diivoo valve controller on the drain, a
+Tuya Bluetooth gateway on the house Wi-Fi, and
+[Home Assistant](https://www.home-assistant.io/) on the Pi reading them
+through [xtend_tuya](https://github.com/azerty9971/xtend_tuya).
+[tuya-local](https://github.com/make-all/tuya-local) is the route with no
+cloud in it, and is untried here.
+
+```mermaid
+flowchart LR
+    MAINS["Mains water"] --> AUTO["Autofill valve<br/><i>opens when the level drops</i>"]
+    AUTO --> FM["<b>RESTMO meter</b><br/>role fill"]
+    FM --> POOL[("<b>The pool</b><br/>and the spa")]
+    RAIN["Rain<br/><i>weather.csv, inches a day</i>"] -.-> POOL
+    POOL -.-> EVAP["Evaporation, splash, leaks<br/><i>inferred from the balance</i>"]
+    POOL --> PUMP["Filter pump<br/><i>the drain is teed off it;<br/>drainpump.py starts it</i>"]
+    PUMP --> VALVE["<b>Diivoo drain valve</b><br/>role valve<br/><i>shuts on its own timer</i>"]
+    VALVE --> DM["<b>RESTMO meter</b><br/>role drain"]
+    DM --> WASTE["Waste"]
+    POOL -.-> BW["Backwash<br/><i>another outlet, not metered</i>"]
+
+    classDef metered fill:#eef4fb,stroke:#2a78d6,color:#16202b
+    classDef unmetered fill:#fdf3e7,stroke:#c98a2e,color:#16202b,stroke-dasharray:4 3
+    class FM,VALVE,DM metered
+    class RAIN,EVAP,BW unmetered
+```
+
+Solid: what a device in `meters.csv` counts, under the role it is stored as.
+Dashed: what no device here counts, and where each is accounted for instead —
+the table below.
+
 **Status, 2026-12-24.** Phase 0 is done and Phase 1 is built: the agent's
 meter reader, `/api/agent/meter`, `meters.csv`, the alerts, the Collection
 card and the installer step. So is opening the drain from the Control tab, with
@@ -136,17 +169,23 @@ a guess, and a guess is what this design exists to replace.
 
 ## The path a reading takes
 
-```
-meter ──(Tuya cloud, or Bluetooth gateway)──▶ Home Assistant, on the Pi
-                                                   │  GET /api/states/<entity>
-                                                   ▼
-                                     poolhound agent, on the Pi
-                                                   │  POST /api/agent/meter (agent token)
-                                                   ▼
-                              server: append to meters.csv (locking.append_row)
-                                                   │
-                                                   ▼
-             render.py loaders ─▶ water.py (pure) ─▶ calcium.py, volume_fit.py, Home, watch
+```mermaid
+flowchart TB
+    subgraph house["The house"]
+        DEV["fill meter · drain meter · drain valve<br/><i>battery, Bluetooth</i>"]
+        GW["Tuya Bluetooth gateway<br/><i>house Wi-Fi</i>"]
+        HA["Home Assistant on the Pi<br/><i>xtend_tuya</i>"]
+        AG["poolhound agent<br/><i>meter_reader (hameters.py), GET only<br/>havalve.py, opt-in, three calls</i>"]
+        DEV -.->|"Bluetooth"| GW
+        HA -->|"GET /api/states/entity<br/>loopback, non-admin token"| AG
+        AG -.->|"set timer · read back · open"| HA
+    end
+    CLOUD["Tuya's cloud<br/><i>Smart Life account</i>"]
+    GW --> CLOUD --> HA
+    AG ==>|"POST /api/agent/meter<br/>agent token, outward"| SRV["server: validate,<br/>append to meters.csv<br/><i>locking.append_row</i>"]
+    SRV --> R["render.py loaders"] --> W["water.py, pure"]
+    W --> USE["Control tab's drain card · Collection ·<br/>bin/watch alerts<br/><i>built</i>"]
+    W -.-> LATER["calcium.py · volume_fit.py · Home water card ·<br/>the balance<br/><i>Phases 2 to 4</i>"]
 ```
 
 **The agent reads, the server never reaches in.** That is the rule in
@@ -608,7 +647,10 @@ Each rule gets a selftest case and a breaker that proves it fires
 
 ## Open questions
 
-- The exact RESTMO model on each line, and whether it is Wi-Fi or Bluetooth.
+- The exact RESTMO model on each line. Bluetooth is settled (below), and the
+  entities call both `restmo_bt_water_meter`; the listing linked at the top
+  is RESTMO's Bluetooth meter, but the model number has not been read off
+  either device.
 - Settled 2026-12-22, by the ten-minute drain: entity ids, the unit
   (litres, not the label's `0.1L`), counter rather than running total,
   cadence (every five seconds while flowing), battery (its own entity) and

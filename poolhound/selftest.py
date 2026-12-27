@@ -356,6 +356,9 @@ def t_access():
             # Whether the drain valve is open: what the drain card shows, to
             # everybody who can see the card. Opening it is /api/control.
             "/api/drain": "view",
+            # Linking a voice assistant: the link carries no level, and every
+            # spoken command asks for operate again (voice.execute).
+            "/oauth/link": "operate",
             "/api/settings": "admin", "/api/credential": "admin",
             "/api/credential/import": "admin", "/api/notify-test": "admin",
             # Pausing email silences every household member's alerts, so it

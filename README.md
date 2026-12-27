@@ -469,6 +469,19 @@ contributor's orientation and the rules the gates enforce.
 <tr>
 <td colspan="2" valign="top">
 
+**Alexa**
+
+- **Ask it about the water**: *"Alexa, ask Pool Hound what the chlorine
+  is"* — or the pH, the temperature, whether the pump or spa is running,
+  or *how the pool is*.
+- **Switch circuits and start scenes by name**: *"Alexa, turn on the pool
+  light"*, *"Alexa, turn on Spa session"*. Every command goes through the
+  same checks as a button and is recorded as the person who linked.
+- **Only people who may operate the pool can link a speaker**, and whether a
+  voice may light a heater is chosen per platform on the Settings tab.
+  Google Home's device controls are built too, but cannot be asked about
+  chemistry. Setup: [docs/VOICE.md](docs/VOICE.md).
+
 **Water in, water out**
 
 - **Open the pool drain from the Control tab**, for a set number of
@@ -733,7 +746,11 @@ token, kept in `/etc/poolhound/ha.token`, mode 600, and never in
 `agent.env`; a failure is logged and retried and never stops the sampler.
 
 **Opening the drain** is a separate client, `poolhound/havalve.py`, and it
-exists only when the installer is given the valve's own run timer. See
+exists only when the installer is given the valve's own run timer. The drain
+is teed off the filter pump and moves no water without it, so
+`poolhound/drainpump.py` starts a stopped pump before the valve opens and
+stops it when the drain ends -- only a pump the drain started, and only if
+nobody has switched it since. See
 [Water in, water out](#water-in-water-out) for what it does and why it reads
 everything back. [DEPLOY.md](DEPLOY.md) has the questions the installer asks,
 including making a non-administrator Home Assistant user for the token, and
@@ -2603,6 +2620,78 @@ server never reaches into the house, and holds no cloud credential for a
 figure the Pi can already see. [docs/WATER-METERS.md](docs/WATER-METERS.md)
 owns the design, the measurements it rests on, and the phases still to come.
 
+| Part | What this install uses | Links |
+|---|---|---|
+| Fill meter and drain meter | RESTMO's battery Bluetooth meter, one on each line. RESTMO has no site of its own | [listing](https://www.amazon.com/dp/B0DS28CJGR) · [manual](https://manuals.plus/restmo/o-wm-2-bt-smart-water-flow-meter-manual) |
+| Drain valve | A Diivoo battery valve controller, which shuts itself on its own timer | — |
+| Gateway | Tuya's Bluetooth-to-Wi-Fi gateway, on the same Smart Life account | — |
+| Home Assistant, on the Pi | Reads the gateway's devices through `xtend_tuya`; the official Tuya integration lists these meters with no readings at all. `tuya-local` is the route to try with no cloud in it | [Home Assistant](https://www.home-assistant.io/) · [xtend_tuya](https://github.com/azerty9971/xtend_tuya) · [tuya-local](https://github.com/make-all/tuya-local) |
+
+Where each one sits, and the two flows nothing here meters:
+
+```mermaid
+flowchart LR
+    MAINS["Mains water"] --> AUTO["Autofill valve<br/><i>opens when the level drops</i>"]
+    AUTO --> FM["<b>RESTMO meter</b><br/>fill line"]
+    FM --> POOL[("<b>The pool</b><br/>and the spa")]
+    RAIN["Rain<br/><i>Open-Meteo, inches a day</i>"] -.-> POOL
+    POOL -.-> EVAP["Evaporation, splash<br/><i>never measured, only inferred</i>"]
+    POOL --> PUMP["Filter pump<br/><i>the drain is teed off it</i>"]
+    PUMP --> VALVE["<b>Drain valve</b><br/><i>shuts on its own timer</i>"]
+    VALVE --> DM["<b>RESTMO meter</b><br/>drain line"]
+    DM --> WASTE["Waste"]
+
+    classDef metered fill:#eef4fb,stroke:#2a78d6,color:#16202b
+    classDef unmetered fill:#fdf3e7,stroke:#c98a2e,color:#16202b,stroke-dasharray:4 3
+    class FM,VALVE,DM metered
+    class RAIN,EVAP unmetered
+```
+
+And the route every reading takes, which is the agent's route and no other:
+
+```mermaid
+flowchart LR
+    subgraph house["The house"]
+        direction LR
+        DEV["Fill meter · drain meter ·<br/>drain valve<br/><i>battery, Bluetooth</i>"]
+        GW["Bluetooth gateway<br/><i>house Wi-Fi</i>"]
+        HA["Home Assistant<br/><i>on the Pi, xtend_tuya,<br/>a non-admin token</i>"]
+        AG["poolhound agent<br/><i>meter_reader, every 5 min;<br/>havalve, opens the drain</i>"]
+        DEV -.->|"Bluetooth"| GW
+        HA -->|"GET, loopback"| AG
+        AG -.->|"open for N min,<br/>admin only"| HA
+    end
+    CLOUD["Tuya's cloud<br/><i>the Smart Life account</i>"]
+    GW --> CLOUD --> HA
+    AG ==>|"POST /api/agent/meter<br/>agent token, outward"| SRV["poolhound server<br/><i>meters.csv: raw counter,<br/>unit, battery</i>"]
+```
+
+**What the counters are for.** A stored row is a meter's run counter or the
+valve's state, and every gallon is derived from those by `water.py`, so a
+rule changed tomorrow re-applies to the whole history. Solid boxes are built;
+dashed are [Phases 2 to 4](docs/WATER-METERS.md#phases), designed and not yet
+built:
+
+```mermaid
+flowchart LR
+    CSV[("meters.csv")] --> RUNS["water.drain_runs()<br/><i>the valve's open and close,<br/>the meter's gallons</i>"]
+    RUNS --> GAL["Every drain in gallons,<br/>whatever the depth"]
+    RUNS --> RATE["The drain's rate, the median<br/>of finished drains"]
+    RATE --> SUG["How long to drain after rain<br/><i>rain − evaporation, × surface,<br/>÷ rate</i>"]
+    CSV --> ALERT["Alerts<br/><i>valve open too long · no water counted ·<br/>battery low · reader stopped</i>"]
+    CSV -.-> DIL["Dilution in gallons<br/>in the calcium and volume fits"]
+    RUNS -.-> VOL["Pool volume, twice more<br/><i>gallons ÷ inches · salt dilution</i>"]
+    CSV -.-> BAL["The water balance<br/><i>evaporation = fill + rain − drain</i>"]
+
+    classDef built fill:#eafaf3,stroke:#1baf7a,color:#16202b
+    classDef planned fill:#ffffff,stroke:#8a96a3,color:#16202b,stroke-dasharray:4 3
+    class RUNS,GAL,RATE,SUG,ALERT built
+    class DIL,VOL,BAL planned
+```
+
+The site's Guide tab draws all three together, under *To meter the water,
+and drain after rain*.
+
 **What a meter sends is a run counter, not a running total.** Measured on the
 first timed drain (2026-12-22): the entity counts up from zero while water
 flows, holds its last figure after the flow stops, and starts from zero at
@@ -3193,6 +3282,7 @@ writing needs `bin/serve`* — Host, Origin, and the per-process token from
 | `/api/notify-pause` | GET, POST | `admin` | Whether email is paused; pause it for 1, 8, 24 or 168 hours or until resumed, or resume it and send the summary of what was held. |
 | `/api/export` | GET | `admin` | The whole history as a zip. |
 | `/api/export/<name>` | GET | `admin` | One file from it — the list is `server.EXPORTABLE`. |
+| `/oauth/link` | GET, POST | `operate` | The consent page for linking Alexa or Google to you, and your answer to it (a nonce, not the session token, is its CSRF defence). Only the owner and operators may link a speaker. The link carries no level: each spoken command asks for `operate` again, and a question needs `view`. 404 unless `[voice] enabled`. The platforms send the person to `/oauth/authorize`, which only repacks their request into one parameter and redirects here, because the sign-in's hand-off cannot carry a query string. That route and its three siblings — `/oauth/token`, `/api/voice/alexa`, `/api/voice/google` — are called with no person, or with a credential of their own, so like `/api/agent/*` they are not in this table. See `docs/VOICE.md`. |
 
 Two POSTs are **public on purpose**, because the volume calculator is useful to
 anybody with a pool and there is no reason to put a login in front of
@@ -3403,6 +3493,8 @@ poolhound/
                         Home Assistant with a GET-only client, and pushes
   havalve.py            runs on the Pi, opt-in: opens and closes the drain
                         valve, its own timer set and read back first
+  drainpump.py          runs on the Pi: a drain starts a stopped filter
+                        pump first and stops it again when the drain ends
   drain_ui.py           the Control tab's Pool drain card: the rain's
                         suggestion, and the buttons that open the valve
   updates.py            is a newer poolhound published: the release it asks
@@ -3487,6 +3579,20 @@ poolhound/
   routes_write.py       what each admitted write does: the routes that re-render
                         (WRITES) and the ones that answer for themselves (ANSWERS)
   routes_agent.py       what each POST from the Pi's agent does with its body
+  routes_voice.py       the voice assistants' routes: the consent page, the
+                        token exchange, and Alexa's and Google's fulfillment
+  voice.py              THE voice model: what Alexa and Google may reach, its
+                        state, the heater policy, and every command through
+                        server.command() (docs/VOICE.md)
+  voice_oauth.py        account linking: poolhound as their OAuth server;
+                        codes once, tokens hashed, one link per person
+  voice_alexa.py        Alexa Smart Home directives, translated
+  voice_events.py       Alexa proactive state: the grant traded and sealed, and
+                        a ChangeReport whenever a device moves (serving process)
+  voice_ask.py          Alexa's custom skill: "ask Pool Hound what the pH is"
+  voice_answers.py      spoken answers: a reading, a device's state, a
+                        summary, a scene by name -- the page's figures
+  voice_google.py       Google Home intents, translated (in Celsius)
   settings_write.py     what each setting accepts, and the line-at-a-time
                         TOML editor that keeps the rest of config.toml
   doses.py              the dose and stock logs: log, find, edit, delete
@@ -3577,6 +3683,8 @@ poolhound/
                         wins — against the synthetic responses in fixtures/
   checks/water.py       a meter figure in its configured unit, a held counter
                         that is not a drain, a push stored once
+  checks/voice.py       Alexa and Google: what a voice may reach, a heater lit
+                        only if allowed, one code once, the one command path
   checks/review_server.py  the exposed edges: public routes, body caps,
                         secrets, budgets, exports
   checks/review_integration.py  where the review's streams met: an OFF never

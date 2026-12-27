@@ -336,3 +336,44 @@ def t_a_posted_sample_dates_the_result_it_becomes():
         else:
             os.environ["POOLHOUND_DATA"] = prev_env
         shutil.rmtree(d, ignore_errors=True)
+
+
+def t_a_pod_misread_does_not_move_the_stabiliser():
+    """The pod misread CYA two days running (11, then 24, against 35-45 from
+    every test before) and each misread set the free-chlorine target: 0.6-1.1,
+    then 1.2-2.4, calling a correct 4.4 "over target" on the email, both tabs,
+    the chart and Ask AI. Stabiliser is read as the median of one source's
+    newest five, so two bad days move nothing, and a real change (a drain)
+    shows by the third reading. Sources are never mixed: a newer Leslie's test
+    still wins outright."""
+    from .. import render as R
+    with in_deploy_tz():
+        def pod(day, cya):
+            return {"measured": f"2026-12-{day:02d}T19:49:00.000Z", "cya": str(cya), "ta": "60"}
+        hist = [pod(19, 40), pod(20, 41), pod(21, 39), pod(22, 41), pod(23, 45)]
+        bad = hist + [pod(24, 11), pod(25, 24)]
+        got = R.current_lab(bad, [])["cya"]
+        check("two misread days leave stabiliser where the tests put it",
+              got["value"], 39.0)
+        check("and the page can still say what the pod read today",
+              (got.get("raw"), got.get("of")), (24.0, 5))
+        check("it is dated by the newest reading", got["measured"], bad[-1]["measured"])
+        check("and the tile says it is a median, and what the pod read",
+              "median of its last 5 readings; the newest read 24" in
+              R.tile("Cyanuric acid", got, " ppm", (30, 50, 80), fmt="{:.0f}"), True)
+        check("alkalinity is still the newest reading, not a median",
+              R.current_lab(bad, [])["ta"]["value"], 60.0)
+        tg = R.targets(R.current_lab(bad, []), "salt_cell", "")
+        check("so the chlorine target is not dragged down by them",
+              tg["free_cl"][0] >= 1.8, True)
+        drained = hist + [pod(24, 30), pod(25, 31), pod(26, 30)]
+        check("a real fall shows by the third reading",
+              R.current_lab(drained, [])["cya"]["value"], 31.0)
+        les = [{"measured": "2026-12-26", "cya": "33"}]
+        g = R.current_lab(bad, les)["cya"]
+        check("a newer Leslie's test still wins outright, unmixed",
+              (g["source"], g["value"]), ("Leslie's", 33.0))
+        check("a steady reading carries no raw figure",
+              "raw" in R.current_lab([pod(21, 40), pod(22, 40), pod(23, 40)], [])["cya"], False)
+        check("fewer than three readings are read as they are",
+              R.current_lab([pod(22, 40), pod(23, 11)], [])["cya"]["value"], 11.0)

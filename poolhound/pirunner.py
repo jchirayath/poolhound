@@ -62,6 +62,38 @@ SYNC_RETRY_S = (30, 60, 120, 300, 600)
 # second press inside one would be refused under a reason that hides the real
 # one. Both presses are recorded; the scene still stops if the second fails.
 WAKE_S = 5
+# POOLHOUND LOCAL'S DRAIN IS CAPPED PER DAY. The page needs no sign-in -- the
+# house network is trusted with every circuit, the spa heater included -- but
+# the server lets only an admin drain, and one run is at most DRAIN_MAX_MIN.
+# Repeated opens from the house network stop at this many minutes in a day
+# (the Pi's local day). Kept in /run beside the Guard's state, so the agent
+# restarting -- every deploy, every watchdog kill -- does not hand the day's
+# minutes back; tmpfs, because nothing writes to this Pi's card. A file that
+# is there and cannot be read refuses the open: a cap read as zero is no cap.
+LOCAL_DRAIN_DAY_MIN = 240
+_LOCAL_DRAIN_DAY_LOCK = threading.Lock()
+LOCAL_DRAIN_STATE = os.path.join("/run/poolhound" if os.path.isdir("/run") else "/tmp/poolhound",
+                                 "local-drain.json")
+
+
+def _drain_day_read(path):
+    """(day, minutes); ("", 0) when there is no file. Raises if it is unreadable."""
+    if not os.path.exists(path):
+        return "", 0
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)
+    day, used = str(d["day"]), int(d["minutes"])
+    if used < 0:
+        raise ValueError("negative minutes")
+    return day, used
+
+
+def _drain_day_write(path, day, used):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"day": day, "minutes": used}, f)
+    os.replace(tmp, path)
 SETTLE_S = 14
 SETTLE_SLOW_S = 45
 SETPOINT_SETTLE_S = 20
@@ -553,6 +585,59 @@ class Runner:
         cmd = C.validate(C.new_command("all_off", None, None, LOCAL_DOOR))
         self.everything_off()
         return cmd
+
+    def local_drain(self, body, now=None):
+        """poolhound local's Pool drain: open for N minutes, or 0 to close.
+        (cmd, None) or (None, why), checked here so a refusal is said at once.
+        The press is run_command() on a thread, so it is execute()'s drain --
+        the valve's own timer set and read back, the pump started first when
+        it is off (drainpump.py) -- exactly as a drain from the app."""
+        try:
+            m = body.get("minutes")
+            cmd = C.validate(C.new_command("drain", C.DRAIN_DEVICE, m, LOCAL_DOOR))
+            if self.guard is not None:
+                self.guard.check(cmd)
+        except C.Refused as e:
+            return None, str(e)
+        if cmd["value"]:
+            today = (now or dt.datetime.now()).date().isoformat()
+            path = getattr(self, "drain_state", LOCAL_DRAIN_STATE)
+            # Not self.lock: that one is held through a whole press.
+            with _LOCAL_DRAIN_DAY_LOCK:
+                try:
+                    day, used = _drain_day_read(path)
+                except Exception as e:                        # noqa: BLE001
+                    return None, (f"the Pi cannot read today's drain minutes "
+                                  f"({type(e).__name__}), so poolhound local will not open "
+                                  "the drain. The poolhound app can, signed in as an admin.")
+                used = used if day == today else 0
+                if used + cmd["value"] > LOCAL_DRAIN_DAY_MIN:
+                    left = max(0, LOCAL_DRAIN_DAY_MIN - used)
+                    return None, (f"poolhound local drains at most {LOCAL_DRAIN_DAY_MIN} "
+                                  f"minutes a day, and {used} have been asked for today"
+                                  + (f": at most {left} more" if left else "")
+                                  + ". The poolhound app can open it, signed in as an admin.")
+                try:
+                    _drain_day_write(path, today, used + cmd["value"])
+                except Exception as e:                        # noqa: BLE001
+                    return None, (f"the Pi cannot record today's drain minutes "
+                                  f"({type(e).__name__}), so poolhound local will not open "
+                                  "the drain.")
+                cmd["_day"] = today
+        return cmd, None
+
+    def local_drain_refund(self, cmd):
+        """An open that was not carried out gives its minutes back."""
+        if not cmd.get("value") or not cmd.get("_day"):
+            return
+        path = getattr(self, "drain_state", LOCAL_DRAIN_STATE)
+        with _LOCAL_DRAIN_DAY_LOCK:
+            try:
+                day, used = _drain_day_read(path)
+                if day == cmd["_day"]:
+                    _drain_day_write(path, day, max(0, used - cmd["value"]))
+            except Exception:                                 # noqa: BLE001
+                pass                  # kept charged: the cautious direction
 
     def edit(self, what, body):
         """A change from poolhound local. (answer, None) or (None, why)."""

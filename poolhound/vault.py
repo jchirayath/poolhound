@@ -99,6 +99,43 @@ SERVICES = {
                   "note": "Gmail needs an app password, not the account password.",
                   "legacy": "~/.poolhound_smtp",
                   "config": ("notify", "smtp_credentials")},
+    # THE VOICE ASSISTANTS' ACCOUNT LINKING (docs/VOICE.md). poolhound is the
+    # OAuth server Amazon and Google link to, so each is a CLIENT of ours with
+    # an id and a secret we choose and type into their console. The secret is
+    # what /oauth/token checks before it hands out a token that can switch the
+    # pool, so it lives here and never in config.toml. No legacy files: none of
+    # these existed before the vault. Key Vault names are the service key, so
+    # these are alphanumeric -- Key Vault refuses an underscore.
+    "alexa":     {"label": "Alexa account linking", "user": "Client ID",
+                  "secret": "Client secret",
+                  "note": "The pair typed into the Alexa skill's Account Linking "
+                          "page. Choose both; Amazon does not issue them.",
+                  "config": ("voice", "alexa_credentials")},
+    "google":    {"label": "Google Home account linking", "user": "Client ID",
+                  "secret": "Client secret",
+                  "note": "The pair typed into the Google Home project's Account "
+                          "linking page. Choose both; Google does not issue them.",
+                  "config": ("voice", "google_credentials")},
+    # PROACTIVE STATE (docs/VOICE.md). Unlike the two above, Amazon ISSUES
+    # this pair: the skill's Permissions page, "Send Alexa Events", shows an
+    # "Alexa Skill Messaging" client id and secret. With them poolhound trades
+    # the grant Alexa hands it when the skill is enabled for a token that lets
+    # it tell Alexa a device changed -- without which Alexa answers "is the
+    # pump on" from whatever it last stored, and that was wrong.
+    "alexaevents": {"label": "Alexa events (proactive state)", "user": "Client ID",
+                    "secret": "Client secret",
+                    "note": "The Alexa Skill Messaging pair from the skill's "
+                            "Permissions page, under Send Alexa Events. Amazon "
+                            "issues these.",
+                    "config": ("voice", "alexa_events_credentials")},
+    # Asked by Google before a voice command that [voice] marks "pin" -- a
+    # heater lit by voice, by default. Alexa has no PIN for a switch or a
+    # thermostat, so there the same command is refused. The username is a
+    # label only, because every service here is a pair.
+    "voicepin":  {"label": "Voice PIN", "user": "Label", "secret": "PIN",
+                  "note": "Digits Google Assistant asks for before a command "
+                          "[voice] marks \"pin\". Not used by Alexa.",
+                  "config": ("voice", "pin_credentials")},
 }
 
 def _implicit_legacy(service):
@@ -389,6 +426,35 @@ def drop(service):
             _save_raw(data)
             return True
         return False
+
+def seal(text, purpose):
+    """`text` encrypted under the vault's key, as one base64 string.
+
+    For a credential that has to live in the DATA directory beside the record
+    it belongs to -- the share, mounted 0660 -- rather than in this store: the
+    key stays in the vault's own volume, so a copy of the share (or a backup
+    tarball of it) holds ciphertext. `purpose` is bound in as associated data,
+    so a blob sealed for one use cannot be opened as another."""
+    key, _ = _get_or_make_key()
+    nonce = secrets.token_bytes(12)
+    ct = _aead(key).encrypt(nonce, str(text).encode(), f"poolhound-{purpose}".encode())
+    return base64.b64encode(nonce + ct).decode()
+
+
+def unseal(blob, purpose):
+    """seal()'s inverse, or None for anything that does not open: a different
+    key, a different purpose, or not a sealed blob at all."""
+    try:
+        raw = base64.b64decode(str(blob or ""), validate=True)
+        if len(raw) < 13:
+            return None
+        key = _key_from_file()
+        if key is None:
+            return None
+        return _aead(key).decrypt(raw[:12], raw[12:], f"poolhound-{purpose}".encode()).decode()
+    except Exception:                                   # noqa: BLE001
+        return None
+
 
 def get(service):
     """Username and password, or None. Never logged, never returned to a page."""

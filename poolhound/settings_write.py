@@ -116,6 +116,12 @@ def _cadence_hour(v):
     return n if 0 <= n <= 23 else None
 
 
+def _voice_policy(platform, v):
+    from . import voice
+    v = str(v or "").strip().lower()
+    return v if v in voice.PLATFORM_POLICIES[platform] else None
+
+
 SETTABLE = {
     # Refused outside the range, not clamped into it. max(100.0, float(v)) meant
     # a typed 0 or a pasted -5000 was WRITTEN AS 100 and reported as saved: the
@@ -174,6 +180,14 @@ SETTABLE = {
     # checkout's origin, never through this endpoint, because a page that could
     # set it could point the daily request anywhere.
     "updates_check":    ("updates", "check", _bool),
+    # WHETHER A VOICE MAY LIGHT A HEATER, per platform (voice.heater_on_policy).
+    # Only the choices that platform can honour: "pin" on Alexa would be read
+    # as refuse, so offering it would be a setting that saves and does not do
+    # what it says. The PIN itself is a credential (vault "voicepin"), never a
+    # setting.
+    **{f"voice_heater_{p}": ("voice", f"heater_on_{p}",
+                             lambda v, p=p: _voice_policy(p, v))
+       for p in ("alexa", "google")},
     "kwh_cost":         ("power", "kwh_cost",
                          lambda v: CLEAR if str(v).strip() == "" else
                          (float(v) if 0 < float(v) < 100 else None)),
@@ -280,6 +294,10 @@ def _port(v):
 # right — and because a save is all-or-nothing, the rest of their edits went
 # with it, so they could not even find the offending one by elimination.
 WHY = {
+    "voice_heater_alexa": "Alexa can refuse or allow lighting a heater; it has "
+                          "no PIN prompt for a switch or a thermostat",
+    "voice_heater_google": "Google can refuse, ask for the voice PIN, or allow "
+                           "lighting a heater",
     "volume_gallons": "the pool volume must be between 100 and 500,000 gallons "
                       "(leave it empty if you do not know it)",
     "sanitiser": "the sanitiser must be one of salt_cell, liquid or tablet, and "

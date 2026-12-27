@@ -635,6 +635,10 @@ def execute(cmd, guard):
     heating = (cmd.get("action") == "set" and cmd.get("device") in C.HEATER_FLOW
                and not C.is_off(cmd) and heater_enabled())
     guard.check(cmd, heating=heating)
+    # Counted for drainpump.py: a pump a drain started and somebody else has
+    # switched since is theirs, and the drain's end leaves it alone.
+    from . import drainpump
+    drainpump.switched(cmd)
     a = cmd["action"]
     if a == "all_off":
         # Every circuit is attempted even after one fails — a half-off pool is
@@ -677,9 +681,20 @@ def execute(cmd, guard):
         return change_cron(cmd, guard)
     if a == "drain":
         # Not the panel: the drain valve, through Home Assistant. havalve sets
-        # and reads back the valve's own timer before it opens anything.
-        from . import havalve
-        return havalve.execute(cmd, guard, log=log)
+        # and reads back the valve's own timer before it opens anything. The
+        # drain is teed off the pump, so drainpump starts a stopped pump first
+        # and stops it again when the drain ends.
+        from . import havalve, drainpump
+        def pump_on():
+            return any(d.get("id") == drainpump.PUMP and d.get("state") == "on"
+                       for d in aq_get("/api/devices", fresh=True).get("devices", []))
+        def valve(c, after_shut):
+            return havalve.execute(c, guard, log=log, after_shut=after_shut)
+        set_pump = lambda v: aq_set(drainpump.PUMP, v)
+        if cmd["value"] == 0:
+            return drainpump.close_drain(cmd, guard, pump_on, set_pump, valve, log=log)
+        return drainpump.open_drain(cmd, guard, pump_on, set_pump, valve, log=log,
+                                    heating=heater_enabled)
     if a == "setpoint":
         # A temperature goes to its own route; the device id stays the
         # vocabulary's, so the audit and the page are unchanged.
@@ -1378,7 +1393,7 @@ def record_change(activity, changes, door):
 # poolhound local's edits: POST /local/<one of these>. See claim_server.
 LOCAL_EDITS = ("scene/save", "scene/delete", "scene/run", "scene/stop",
                "schedule/create", "schedule/cancel",
-               "setpoint", "all_off", "press")
+               "setpoint", "all_off", "press", "drain")
 LOCAL_HEADER = "X-Poolhound-Local"
 
 
@@ -1417,6 +1432,39 @@ _LOCAL_SCENE = threading.Lock()
 # for the scene it is meant to stop would be the defect pirunner's epoch
 # exists to prevent. One at a time, so the page cannot pile up threads.
 _LOCAL_ALL_OFF = threading.Lock()
+# One drain open or close at a time from poolhound local.
+_LOCAL_DRAIN = threading.Lock()
+
+
+def local_drain_view(now=None):
+    """What poolhound local's Pool drain card shows, from the Pi alone.
+
+    The valve and the drain meter as the meter thread last read them off Home
+    Assistant (hameters.latest()), when the open valve's own timer shuts it if
+    this Pi opened it, and whether this Pi can open it at all. No address, no
+    token, no entity id: served to the house network unauthenticated."""
+    from . import hameters, havalve, drainpump, water
+    last = hameters.latest()
+    roles = {r.get("role"): r for r in last.get("readings") or []}
+    valve, drain = roles.get("valve") or {}, roles.get("drain") or {}
+    until = havalve.open_until()
+    now = time.time() if now is None else now
+    gal = None
+    try:
+        gal = float(drain.get("raw")) * water.UNITS.get(drain.get("unit") or "", 1.0)
+    except (TypeError, ValueError):
+        pass
+    return {"configured": bool(last), "control": bool(last.get("control")),
+            "ha": last.get("ha"), "read_at": last.get("read_at"),
+            "valve": water.VALVE_STATES.get(valve.get("raw"), valve.get("raw")),
+            "valve_at": valve.get("ts"),
+            "battery": valve.get("battery"),
+            "drain_run_gal": None if gal is None else round(gal, 1),
+            "drain_at": drain.get("ts"),
+            "left_s": (max(0, int(until - now)) if until and until > now
+                       and valve.get("raw") == "on" else None),
+            "pump_started": drainpump.owner().get("drain") is not None,
+            "max_min": C.DRAIN_MAX_MIN}
 # A CIRCUIT'S PRESS takes neither slot: an Off must never wait behind a scene.
 # One in flight per circuit, so the page cannot queue presses of the heater.
 _LOCAL_PRESSING = set()
@@ -1466,6 +1514,10 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                     return self._reply(200, runner.view())
                 except Exception as e:                        # noqa: BLE001
                     return self._reply(500, {"error": f"{type(e).__name__}"})
+            # The Pool drain card: the valve and the drain meter as the Pi last
+            # read them off Home Assistant, and whether this Pi can open it.
+            if self.path.split("?")[0] == "/local/drain":
+                return self._reply(200, local_drain_view())
             # The older page's list: the scenes in running order.
             if self.path.split("?")[0] == "/scenes":
                 if runner is None:
@@ -1570,6 +1622,31 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                 threading.Thread(target=press_one, daemon=True, name="poolhound-local-press").start()
                 return self._reply(202, {"started": True, "what": C.describe(cmd),
                                          "off_after_h": cmd.get("off_after_h")})
+            if what == "drain":
+                # Open for N minutes or close: about half a minute with the
+                # pump started first and the valve's timer read back, so
+                # started, not waited on, and one at a time.
+                cmd, err = runner.local_drain(body)
+                if err:
+                    return self._reply(400, {"error": err})
+                if not _LOCAL_DRAIN.acquire(blocking=False):
+                    runner.local_drain_refund(cmd)
+                    return self._reply(409, {"error": "the drain is already being opened or closed"})
+
+                def drain():
+                    result = {}
+                    try:
+                        result = runner.run_command(cmd, cmd["by"]) or {}
+                    finally:
+                        # ONLY AN OPEN CERTAINLY NOT SENT is refunded: refused
+                        # before anything moved, or stopped before the valve
+                        # was told to open. A failure after that, or one that
+                        # cannot say, keeps its minutes.
+                        if result.get("refused") or result.get("not_opened"):
+                            runner.local_drain_refund(cmd)
+                        _LOCAL_DRAIN.release()
+                threading.Thread(target=drain, daemon=True, name="poolhound-local-drain").start()
+                return self._reply(202, {"started": True, "what": C.describe(cmd)})
             if what == "all_off":
                 # Marked at once (a scene under way sends no further ON), then
                 # pressed on a thread, since execute() walks every circuit.

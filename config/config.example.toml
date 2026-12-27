@@ -440,3 +440,25 @@ site = "site"             # generated dashboard; never committed
 #                              # unset: the outline saved on the Volume tab
 # drain_gpm = 3.17             # used only until a drain has been measured
 # heavy_rain_in = 1.0          # net rain since the last drain that is emailed
+
+# Alexa and Google Home (docs/VOICE.md). Off unless `enabled = true`: with it
+# unset every voice route answers 404 and nothing new is reachable. The client
+# ids and secrets are credentials, set on the Settings tab (or in Key Vault on
+# the server), never here.
+# [voice]
+# enabled = true
+# alexa_vendor_id = ""         # the Alexa console's Vendor ID; forms the only
+#                              # return addresses Amazon may link through
+# google_project_id = ""       # the Google Home project id; the same, for Google
+# heater_on_alexa = "refuse"   # set on the Settings tab: "refuse" or "allow"
+# heater_on_google = "refuse"  # set on the Settings tab: "refuse", "pin", "allow"
+# heater_on = "refuse"         # the fallback for both: "refuse", "pin" (Google
+#                              # asks for the voice PIN; Alexa refuses), "allow"
+# link_days = 180              # a link ends after this many days (1 to 365);
+#                              # the speaker then asks to link again
+# alexa_events_region = "NA"  # where Alexa's proactive state is sent: "NA",
+#                              # "EU" or "FE" (the skill's region; docs/VOICE.md)
+# all_off_name = "Pool shutdown"   # the scene that turns everything off
+# water_name = "Pool water"    # the read-only temperature/chlorine/pH device
+# readings = true              # offer that device at all
+# devices = []                 # only these endpoint ids; empty offers them all

@@ -126,14 +126,27 @@ class ValveControl:
         """(ok, detail). Sets and reads back the valve's timer, then opens."""
         secs = int(minutes) * 60
         self.steps = []
+        # Whether the open was ever sent. poolhound local refunds a day's
+        # minutes only for an open that certainly was not.
+        self.sent_open = False
         self._timed("set timer", self._call, "number", "set_value", self.timer, value=secs)
         took = lambda s: _seconds(s) is not None and abs(_seconds(s) - secs) <= TIMER_SLACK_S
         got = self._timed("timer read back", self._wait, self.timer, took)
         if not took(got):
             return False, (f"the valve's timer did not take {minutes} min "
                            f"(it reads {got or 'nothing'}), so it was not opened")
+        self.sent_open = True
         self._timed("open", self._call, "switch", "turn_on", self.valve)
-        state = self._timed("valve reports on", self._wait, self.valve, lambda s: s == "on")
+        try:
+            state = self._timed("valve reports on", self._wait, self.valve, lambda s: s == "on")
+        except Exception:                                  # noqa: BLE001
+            # The open went out and its answer cannot be read: shut it, so a
+            # valve in an unknown state is not left to its timer alone.
+            try:
+                self._call("switch", "turn_off", self.valve)
+            except Exception:                              # noqa: BLE001
+                pass
+            raise
         if state != "on":
             try:
                 self._call("switch", "turn_off", self.valve)
@@ -188,6 +201,13 @@ def enabled(env=None):
 
 
 _CLIENT = None
+# When the valve's own timer shuts it, as epoch seconds, while a drain this Pi
+# opened is under way; for poolhound local's card. Cleared by a close.
+_OPEN_UNTIL = {"at": None}
+
+
+def open_until():
+    return _OPEN_UNTIL["at"]
 
 
 def client(env=None, token_file=hameters.TOKEN_FILE):
@@ -242,8 +262,9 @@ def report_close(ctl, log=None, tick=time.monotonic):
                else f"it still reads {state or 'nothing'}, left to the next read"))
 
 
-def execute(cmd, guard, control=None, later=_later, log=None):
-    """Carry out a validated `drain` command. The Guard has already checked it."""
+def execute(cmd, guard, control=None, later=_later, log=None, after_shut=None):
+    """Carry out a validated `drain` command. The Guard has already checked it.
+    `after_shut` runs once the valve's own timer has run out (drainpump.py)."""
     arrived = _delivery(cmd)
     ctl = control or client()
     m = cmd["value"]
@@ -262,10 +283,18 @@ def execute(cmd, guard, control=None, later=_later, log=None):
                else "issue time unknown")
             + (f"; {steps}" if steps else ""))
     guard.record(cmd)
+    not_opened = bool(m) and not ok and not getattr(ctl, "sent_open", True)
+    if ok:
+        _OPEN_UNTIL["at"] = time.time() + m * 60 if m else None
     # Tell the server now rather than at the next five-minute read, so the
     # page and the drain-open alert see the valve move when it moved.
     hameters.wake()
     if ok and m:
         # And again the moment its own timer shuts it: see CLOSE_WATCH_EARLY_S.
-        later(m * 60 - CLOSE_WATCH_EARLY_S, lambda: report_close(ctl, log))
-    return {"ok": ok, "detail": detail, "error": None if ok else detail}
+        def at_end():
+            report_close(ctl, log)
+            if after_shut:
+                after_shut()
+        later(m * 60 - CLOSE_WATCH_EARLY_S, at_end)
+    return {"ok": ok, "detail": detail, "error": None if ok else detail,
+            "not_opened": not_opened}

@@ -136,6 +136,23 @@
 			}
 		}
 
+		# ---- 3b. The voice assistants' servers, before any auth -------------
+		# Amazon's and Google's servers trade codes for tokens at /oauth/token
+		# (with the client secret) and send each spoken command to
+		# /api/voice/* (with a person's link token). Neither has a sign-in
+		# session to present, so these pass the sign-in exactly as the agent
+		# does, and poolhound checks the credential each carries
+		# (routes_voice). With [voice] unset they answer 404. The CONSENT page
+		# a person approves the link on, /oauth/link, is behind the sign-in,
+		# in the private list below. /oauth/authorize, where both platforms
+		# send the person, passes too: it only repacks the request into one
+		# parameter and redirects to /oauth/link, because the sign-in's own
+		# hand-off cannot carry a query string with more than one parameter.
+		@voice_servers path /oauth/token /api/voice/alexa /api/voice/google /oauth/authorize
+		handle @voice_servers {
+			reverse_proxy poolhound:8787
+		}
+
 		# ---- 4. Identity WITHOUT requiring it --------------------------------
 		# Two paths need to KNOW who you are without REQUIRING it.
 		#
@@ -244,6 +261,9 @@
 			# /api/pool-shape: every path under /api/export is a download of
 			# this household's own data and none of them is public.
 			path /api/export /api/export/*
+			# Linking Alexa or Google to a person: the person must be signed
+			# in to say who the link speaks for (routes_voice).
+			path /oauth/link
 		}
 		handle @private {
 			# HOW you sign in is a snippet; WHAT is behind the sign-in is the

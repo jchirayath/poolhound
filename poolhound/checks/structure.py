@@ -2927,9 +2927,9 @@ def _register_upkeep():
     PROVES.extend([
         (A.t_the_targets_it_sends_are_this_pools,
          lambda: _break_live_code(
-             "poolhound/assistant.py", "poolhound.assistant",
-             'tg = render.targets(\n        lab, (cfg.get("pool")',
-             'tg = render.targets(\n        cfg, (cfg.get("pool")'),
+             "poolhound/render.py", "poolhound.render",
+             'tg = targets(lab, (CFG.get("pool")',
+             'tg = targets(CFG, (CFG.get("pool")'),
          "the config handed to targets() as if it were lab results"),
         (K.t_the_ledger_hands_the_page_numbers_it_only_has_to_add,
          _upkeep('qty = base / 128.0 if unit == "gal" else base', "qty = base"),
@@ -4128,7 +4128,23 @@ def _register_lab_times():
                           for s, n in sources], measures=measures)
         return _patch(render, "best_lab", newest_only)
 
+    def no_steady_measures():
+        render = importlib.import_module("poolhound.render")
+        return _patch(render, "STEADY_MEASURES", {})
+
+    def steady_across_sources():
+        render = importlib.import_module("poolhound.render")
+        real = render._steady
+
+        def pooled(rows_, m, n):
+            return real(rows_ + [{"measured": "2026-12-27", m: "90"}] * 3, m, n)
+        return _patch(render, "_steady", pooled)
+
     PROVES.extend([
+        (K.t_a_pod_misread_does_not_move_the_stabiliser, no_steady_measures,
+         "stabiliser read from the newest reading alone, so a misread sets the target"),
+        (K.t_a_pod_misread_does_not_move_the_stabiliser, steady_across_sources,
+         "a median that pools readings it was not given"),
         (K.t_a_lab_result_is_kept_under_its_own_time, stamp_everything_with_the_lab_time,
          "new pod-tested results dated by the old lab time, and so dropped"),
         (K.t_a_lab_result_is_kept_under_its_own_time, read_only_the_newest_row,
