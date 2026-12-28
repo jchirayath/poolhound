@@ -82,7 +82,7 @@ def _log(name, intent):
     person, and NEVER THE WORDS: they are whatever was said near the speaker
     and arrive in the request body. An intent the code does not know is
     `other`; a slot is its resolved id only if that id is plain identifier
-    characters, else `unmatched` -- for a reading, the id `reading_id()`
+    characters (device ids carry capitals: `Filter_Pump`), else `unmatched` -- for a reading, the id `reading_id()`
     found from the words, which is one of eight names the code wrote."""
     import re
     import sys
@@ -98,7 +98,7 @@ def _log(name, intent):
         got = slot(intent, sl[0]) if matched else ""
         if not matched and known == "ReadingIntent":
             got = A.reading_id(slot(intent, sl[0]))
-        got = got if re.fullmatch(r"[a-z0-9_-]{1,40}", got or "") else ""
+        got = got if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", got or "") else ""
         res = f" {sl[0]}={got or '-'} ({'matched' if matched else 'unmatched'})"
     print(f"voice: alexa question {known}{res}", file=sys.stderr, flush=True)
 

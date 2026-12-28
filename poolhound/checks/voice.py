@@ -481,7 +481,7 @@ def t_account_linking_hands_one_code_to_the_return_address_configured():
 
 def t_alexa_directives_translate_both_ways():
     print("\n  voice — Alexa: discovery, power, temperature, scenes, errors in Amazon's words")
-    from .. import voice_alexa as A
+    from .. import voice as V, voice_alexa as A
     with _world() as w:
         c = w["cfg"]
         tok, _ = _link(w, "alexa")
@@ -526,9 +526,14 @@ def t_alexa_directives_translate_both_ways():
               ("ActivationStarted", {"action": "all_off"}))
         out = A.handle(_directive("Alexa", "ReportState", tok, "water"), c)
         props = {(p["name"], p.get("instance")): p["value"] for p in out["context"]["properties"]}
-        check("the water reports its chlorine and pH",
-              (props.get(("rangeValue", "Water.FreeChlorine")),
-               props.get(("rangeValue", "Water.pH"))), (3.4, 7.6))
+        # Alexa asked for these and then said nothing (2026-12-27), so the
+        # water is a temperature sensor and the chemistry is the skill's.
+        check("the water reports no chlorine or pH",
+              [k for k in props if k[0] == "rangeValue"], [])
+        disc = [c["interface"] for c in A.endpoint(
+            next(e for e in V.endpoints() if e["kind"] == "water"))["capabilities"]]
+        check("the water is discovered as a temperature sensor and nothing more",
+              disc, ["Alexa", "Alexa.EndpointHealth", "Alexa.TemperatureSensor"])
         check("a bad token is INVALID_AUTHORIZATION_CREDENTIAL",
               A.handle(_directive("Alexa.PowerController", "TurnOn", "nope", "switch-Spa"),
                        c)["event"]["payload"]["type"], "INVALID_AUTHORIZATION_CREDENTIAL")
@@ -930,12 +935,16 @@ def t_the_custom_skill_answers_and_runs_scenes_as_the_person():
             K._log("StatusIntent", {"slots": {"device": {"value": "x", "resolutions": {
                 "resolutionsPerAuthority": [{"status": {"code": "ER_SUCCESS_MATCH"},
                                              "values": [{"value": {"id": "pump\nvoice: forged"}}]}]}}}})
+            K._log("StatusIntent", {"slots": {"device": {"value": "filter pump", "resolutions": {
+                "resolutionsPerAuthority": [{"status": {"code": "ER_SUCCESS_MATCH"},
+                                             "values": [{"value": {"id": "Filter_Pump"}}]}]}}}})
         check("the question log holds no spoken words and no forged line",
               err.getvalue().splitlines(),
               ["voice: alexa question ReadingIntent reading=- (unmatched)",
                "voice: alexa question other",
                "voice: alexa question ReadingIntent reading=free_cl (unmatched)",
-               "voice: alexa question StatusIntent device=- (matched)"])
+               "voice: alexa question StatusIntent device=- (matched)",
+               "voice: alexa question StatusIntent device=Filter_Pump (matched)"])
         out = VA.handle(_ask("ReadingIntent", tok, slots={"reading": ("p h", "ph")}), c)
         check("a question resolved by the model is answered and the session ends",
               (_spoken(out).startswith("pH is 7.6"), out["response"]["shouldEndSession"]),
@@ -1245,6 +1254,13 @@ def _live(rel, needle, replacement):
 def _register():
     from .structure import PROVES
     PROVES.extend([
+        (t_alexa_directives_translate_both_ways,
+         _live("poolhound/voice_alexa.py",
+               '        caps.append(_cap("Alexa.TemperatureSensor", ["temperature"]))\n',
+               '        caps.append(_cap("Alexa.TemperatureSensor", ["temperature"]))\n'
+               '        caps.append(_cap("Alexa.RangeController", ["rangeValue"],'
+               ' instance="Water.FreeChlorine"))\n'),
+         "the pool water offered to Alexa as chlorine it will not say"),
         (t_a_heater_lit_by_voice_needs_the_households_say_so,
          _live("poolhound/voice.py", "    if lights_a_heater(cmd, cfg, snap):\n",
                "    if False:\n"),
@@ -1377,7 +1393,7 @@ def _register():
          "a reading asked for in words answered with the help list"),
         (t_the_custom_skill_answers_and_runs_scenes_as_the_person,
          _live("poolhound/voice_ask.py",
-               "        got = got if re.fullmatch(r\"[a-z0-9_-]{1,40}\", got or \"\") else \"\"\n", ""),
+               "        got = got if re.fullmatch(r\"[A-Za-z0-9_-]{1,40}\", got or \"\") else \"\"\n", ""),
          "words said near a speaker written into the log"),
         (t_the_voice_routes_are_shut_until_enabled_and_each_checks_its_own_credential,
          _live("poolhound/routes_voice.py",

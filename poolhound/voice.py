@@ -286,11 +286,8 @@ def state(ep, snap):
         out["water"] = _num(CMD.flow_reading(snap.get("row") or {}, ep["water"])) \
             if ep.get("water") else None
     elif k == "water":
+        # The temperature only: chlorine and pH are not a device's (voice_alexa).
         out["water"] = _num(CMD.flow_reading(snap.get("row") or {}, "pool_temp"))
-        for m in ("free_cl", "ph"):
-            e = (snap.get("daily") or {}).get(m) or {}
-            out[m] = _num(e.get("value"))
-            out[m + "_at"] = e.get("measured")
     return out
 
 

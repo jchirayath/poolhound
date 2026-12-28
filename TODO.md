@@ -43,7 +43,7 @@ Do not set it up until asked.
 **Still to be done, in order:**
 
 1. **The rest of the unverified list in `docs/VOICE.md`**, on a real Echo:
-   how it phrases the chlorine and pH, what it says when it refuses, and
+   what it says when it refuses, and
    how it hears "p h", "FC" and "c y a".
 2. **Proactive state is built** (`voice_events.py`, 2026-12-27), because
    asking did not work: Alexa+ answered "is the pump on" from a stale copy

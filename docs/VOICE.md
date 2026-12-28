@@ -1,7 +1,7 @@
 # Alexa and Google Home
 
 "Alexa, turn on the spa." "Hey Google, set the spa heater to 102." "Alexa,
-what's the pool water's chlorine?" This page is the design, the setup, and what
+is the filter pump on?" This page is the design, the setup, and what
 has and has not yet been seen to work on a real speaker.
 
 **Status:** built and tested against both platforms' published formats
@@ -65,11 +65,19 @@ link is for. poolhound is the pool.
 | `heater-Pool_Heater`, `heater-Spa_Heater` | THERMOSTAT: PowerController, ThermostatController (HEAT/OFF), TemperatureSensor | THERMOSTAT, TemperatureSetting (off/heat) | on, off, set to N °F, warmer or cooler by N |
 | `scene-<id>`, one per saved scene | SCENE_TRIGGER, SceneController | SCENE, Scene | run; stop, when it switches something on |
 | `all-off`, named "Pool shutdown" by default | SCENE_TRIGGER | SCENE | run: the Control tab's Everything off |
-| `water`, named "Pool water" by default | TEMPERATURE_SENSOR, plus read-only RangeController for chlorine and pH | SENSOR, TemperatureControl (query only) | its temperature; on Alexa also free chlorine and pH |
+| `water`, named "Pool water" by default | TEMPERATURE_SENSOR | SENSOR, TemperatureControl (query only) | its temperature |
 
 Names come from `commands.label_for()`, so `[circuits]` names a voice device
-the same way it names a card. Chlorine and pH come from
-`render.current_daily()`, the call the Home tiles make. State comes from the
+the same way it names a card.
+
+**Chlorine and pH are not offered as a device.** Until 2026-12-27 they were
+two read-only RangeController instances on "Pool water". On a real Echo,
+"Alexa, what's the pool water's free chlorine?" made Alexa ask for them twice
+(poolhound answered 3.5 and 7.6) and then say nothing; in the simulator,
+Alexa+ answered four wordings with generic pool advice and asked poolhound
+nothing. A device that is asked and then not read out only invites a
+non-answer, so the chemistry is the custom skill's ("Alexa, ask Pool Hound
+what the pH is") and the Home tab's. State comes from the
 newest sample and the queue, as `/api/health` takes it, never from a render.
 A sample older than 30 minutes, or no agent connected, reports the device as
 unreachable.
@@ -396,8 +404,6 @@ and then the question is the form that cannot be taken for anything else.
 The rest is built from Amazon's and Google's published references and checked
 by `checks/voice.py`, and has not yet been seen on a device:
 
-- that Alexa answers "what's the pool water's chlorine?" from a
-  non-controllable RangeController, and how it phrases the reading
 - that Google accepts a SENSOR with query-only TemperatureControl as the
   water's temperature
 - what each platform *says* for a refusal, for example

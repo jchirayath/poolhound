@@ -17,10 +17,13 @@ checked.
                        SetThermostatMode             heaters
   Alexa.SceneController Activate / Deactivate        scenes and "everything off"
 
-The water's free chlorine and pH are offered as two read-only RangeController
-instances on the "Pool water" endpoint beside its TemperatureSensor, so "Alexa,
-what is the pool water's chlorine" can be answered. Neither is a unit Alexa
-knows, so no unitOfMeasure is claimed.
+The "Pool water" endpoint is a TemperatureSensor and nothing more. Free
+chlorine and pH were offered beside it as two read-only RangeController
+instances until 2026-12-27: Alexa asked for them (ReportState, answered with
+3.5 and 7.6) and then said nothing, and Alexa+ answered every wording tried in
+the simulator with generic advice instead. A figure Alexa will not say is a
+question that invites a non-answer, so the chemistry is the custom skill's
+("ask Pool Hound…") and the Home tab's, not a device's.
 """
 import datetime as dt
 import uuid
@@ -29,7 +32,6 @@ from . import voice as V, voice_oauth as O
 
 PAYLOAD_VERSION = "3"
 MANUFACTURER = "poolhound"
-FC_INSTANCE, PH_INSTANCE = "Water.FreeChlorine", "Water.pH"
 
 
 def _iso(t=None):
@@ -60,11 +62,6 @@ def _cap_(interface, props=None, proactive=False, **extra):
 _cap = _cap_
 
 
-def _friendly(*names):
-    return {"friendlyNames": [{"@type": "text", "value": {"text": n, "locale": "en-US"}}
-                              for n in names]}
-
-
 def endpoint(ep, proactive=False):
     """One Discover.Response endpoint."""
     def _cap(interface, props=None, **extra):
@@ -89,15 +86,6 @@ def endpoint(ep, proactive=False):
     else:                                                # water
         cats = ["TEMPERATURE_SENSOR"]
         caps.append(_cap("Alexa.TemperatureSensor", ["temperature"]))
-        for inst, names, hi in ((FC_INSTANCE, ("chlorine", "free chlorine"), 20),
-                                (PH_INSTANCE, ("pH", "P H"), 14)):
-            c = _cap("Alexa.RangeController", ["rangeValue"], instance=inst,
-                     capabilityResources=_friendly(*names),
-                     configuration={"supportedRange": {"minimumValue": 0,
-                                                       "maximumValue": hi,
-                                                       "precision": 0.1}})
-            c["properties"]["nonControllable"] = True
-            caps.append(c)
     return {"endpointId": ep["id"], "manufacturerName": MANUFACTURER,
             "friendlyName": ep["name"],
             "description": f"{ep['name']}, through poolhound",
@@ -141,11 +129,6 @@ def properties(ep, st, want=None):
                              _temp(sp), 60 if "setpoint" in want else age))
     if k in ("heater", "water") and st.get("water") is not None:
         out.append(_prop("Alexa.TemperatureSensor", "temperature", _temp(st["water"]), age))
-    if k == "water":
-        for inst, key in ((FC_INSTANCE, "free_cl"), (PH_INSTANCE, "ph")):
-            if st.get(key) is not None:
-                out.append(_prop("Alexa.RangeController", "rangeValue", st[key], age,
-                                 instance=inst))
     return out
 
 

@@ -1273,7 +1273,7 @@ MAX_PIXELS = 40_000_000
 # t_every_format_decodes_within_the_budget at exactly that ceiling. The
 # budget leaves the server process its own share of mem_limit, and
 # server._PHOTO_SLOTS is one so that only one budget is ever spent at once.
-PHOTO_DECODE_BUDGET = 334 * 1024 * 1024
+PHOTO_DECODE_BUDGET = 318 * 1024 * 1024
 # The largest upload taken, on the wire and here. 30 MB: a phone's HEIC or
 # JPEG is under 15, a screenshot's PNG under 20. It was 60, and 60 MB in
 # flight plus 60 MB staged in /tmp did not leave a decode room in 512 MB.
@@ -1285,9 +1285,12 @@ MAX_PHOTO_BYTES = 30 * 1024 * 1024
 # calcium fit), so `bootstrap-server.sh --check` failed. 112 leaves room for the
 # history to grow, and the 16 MB came out of PHOTO_DECODE_BUDGET, where every
 # format still decodes at its ceiling (t_every_format_decodes_within_the_budget).
-SERVER_SHARE = 112 * 1024 * 1024
+# On 2026-12-27 a freshly started server peaked at 116 MB after its first
+# render (9,996 samples, the voice routes added), so it is 128 now and the 16 MB
+# came out of the decode budget again, 334 to 318.
+SERVER_SHARE = 128 * 1024 * 1024
 PIXEL_CEILINGS = {"jpeg": 40_000_000, "gif": 40_000_000, "png": 30_000_000,
-                  "bmp": 20_000_000, "heic": 25_000_000, "webp": 13_000_000}
+                  "bmp": 20_000_000, "heic": 25_000_000, "webp": 12_000_000}
 
 try:                                                        # pragma: no cover
     from PIL import Image as _PILImage

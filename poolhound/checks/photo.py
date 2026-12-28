@@ -864,11 +864,11 @@ def t_the_decode_child_asks_to_be_the_one_killed():
 
 
 def _break_the_webp_ceiling():
-    """Let a WebP three times the measured ceiling through: on disk, for the
+    """Let a WebP over three times the measured ceiling through: on disk, for the
     child that decodes it, and here, where the fixture is sized."""
     from .. import pool_shape as ps
     from .structure import _break_source_file
-    undo = _break_source_file("poolhound/pool_shape.py", '"webp": 13_000_000}',
+    undo = _break_source_file("poolhound/pool_shape.py", '"webp": 12_000_000}',
                               '"webp": 40_000_000}')
     if undo is None:
         return None
