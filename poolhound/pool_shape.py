@@ -1287,9 +1287,11 @@ MAX_PHOTO_BYTES = 30 * 1024 * 1024
 # format still decodes at its ceiling (t_every_format_decodes_within_the_budget).
 # On 2026-12-27 a freshly started server peaked at 116 MB after its first
 # render (9,996 samples, the voice routes added), so it is 128 now and the 16 MB
-# came out of the decode budget again, 334 to 318.
+# came out of the decode budget again, 334 to 318. WebP went to 12 Mpx (it was
+# 325 MB at 13) and PNG to 28: 294 MB at 30 on real arm64, but over 318 in CI's
+# arm64 build under QEMU, which counts the emulator's own memory too.
 SERVER_SHARE = 128 * 1024 * 1024
-PIXEL_CEILINGS = {"jpeg": 40_000_000, "gif": 40_000_000, "png": 30_000_000,
+PIXEL_CEILINGS = {"jpeg": 40_000_000, "gif": 40_000_000, "png": 28_000_000,
                   "bmp": 20_000_000, "heic": 25_000_000, "webp": 12_000_000}
 
 try:                                                        # pragma: no cover
