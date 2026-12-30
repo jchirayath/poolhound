@@ -33,7 +33,7 @@ def section(cfg=None):
     sg = water.suggestion(weather, meters, cfg, pool_shape.load(cfg))
     words = water.drain_words(sg)
     mx = CMD.DRAIN_MAX_MIN
-    pre = min(sg["minutes"], mx) if sg.get("minutes") else ""
+    pre = min(sg["minutes"], mx) if sg.get("minutes") else CMD.DRAIN_DEFAULT_MIN
     rate = (f"The drain runs at about {sg['gpm']:.2f} gal/min ({esc(sg['gpm_from'])})."
             if sg.get("gpm") else f"The drain's rate is not known: {esc(sg['gpm_from'])}.")
     return f'''
@@ -43,7 +43,9 @@ def section(cfg=None):
   is set to that length first and read back, so the valve shuts itself on time even
   if the Pi, Home Assistant or this server goes away. The drain moves water only
   while the filter pump runs, so a pump that is off is started first and switched
-  off again when the drain ends; a pump already running is left as it is. At most
+  off again when the drain ends; a pump already running is left as it is. If
+  the panel's own program stops the pump during a drain, it is started again for
+  the rest of the drain; stopped again, or from poolhound, the drain closes. At most
   {mx} minutes a run,
   under the two-hour alert for a drain left open. Only an
   {esc(access.ACTION_NEEDS["drain"])} can open it.</p>

@@ -685,12 +685,9 @@ def execute(cmd, guard):
         # drain is teed off the pump, so drainpump starts a stopped pump first
         # and stops it again when the drain ends.
         from . import havalve, drainpump
-        def pump_on():
-            return any(d.get("id") == drainpump.PUMP and d.get("state") == "on"
-                       for d in aq_get("/api/devices", fresh=True).get("devices", []))
         def valve(c, after_shut):
             return havalve.execute(c, guard, log=log, after_shut=after_shut)
-        set_pump = lambda v: aq_set(drainpump.PUMP, v)
+        pump_on, set_pump = drain_pump_on, lambda v: aq_set(drainpump.PUMP, v)
         if cmd["value"] == 0:
             return drainpump.close_drain(cmd, guard, pump_on, set_pump, valve, log=log)
         return drainpump.open_drain(cmd, guard, pump_on, set_pump, valve, log=log,
@@ -1464,7 +1461,7 @@ def local_drain_view(now=None):
             "left_s": (max(0, int(until - now)) if until and until > now
                        and valve.get("raw") == "on" else None),
             "pump_started": drainpump.owner().get("drain") is not None,
-            "max_min": C.DRAIN_MAX_MIN}
+            "max_min": C.DRAIN_MAX_MIN, "default_min": C.DRAIN_DEFAULT_MIN}
 # A CIRCUIT'S PRESS takes neither slot: an Off must never wait behind a scene.
 # One in flight per circuit, so the page cannot queue presses of the heater.
 _LOCAL_PRESSING = set()
@@ -1724,7 +1721,57 @@ def claim_server(claims, clock=None, activity=None, runner=None):
     return http.server.HTTPServer((CLAIM_HOST, CLAIM_PORT), Handler)
 
 
-def watcher(server, stop, read=None, clock=None, claims=None, activity=None):
+def drain_pump_on():
+    """Is the filter pump running, as the panel says now? For drainpump."""
+    from . import drainpump
+    return any(d.get("id") == drainpump.PUMP and d.get("state") == "on"
+               for d in aq_get("/api/devices", fresh=True).get("devices", []))
+
+
+DRAIN_STATE = os.path.join(STATE_DIR, "drain.json")
+
+
+def restore_drain(guard, path=DRAIN_STATE, later=None):
+    """At start, before any command runs: a drain open when the agent stopped
+    has its end re-armed (drainpump.restore). Never raises."""
+    from . import drainpump, havalve
+    drainpump.STATE = path
+    try:
+        until = drainpump.restore(guard, drain_pump_on,
+                                  lambda v: aq_set(drainpump.PUMP, v),
+                                  later or havalve._later, log=log)
+        if until:
+            havalve.restored(until)
+        return until
+    except Exception as e:                               # noqa: BLE001
+        log(f"drain not restored ({type(e).__name__})")
+        return None
+
+
+def drain_watch(runner, guard, start=None):
+    """The watcher's hook for a drain: the panel reporting the pump stopped,
+    while a drain is open, goes to drainpump.pump_went_off() on its own thread
+    (a press and a read-back take seconds; the watch must not wait). Closing
+    the drain is a command through the runner, so it is recorded and audited
+    like any other close."""
+    from . import drainpump
+    start = start or (lambda f: threading.Thread(target=f, daemon=True,
+                                                 name="poolhound-drain-pump").start())
+
+    def close(by):
+        runner.run_command(C.new_command("drain", C.DRAIN_DEVICE, 0, by))
+
+    def hook(pairs):
+        if ("pump", "0") not in pairs or not drainpump.active().get("drain"):
+            return
+        start(lambda: drainpump.pump_went_off(
+            guard, lambda v: aq_set(drainpump.PUMP, v), close, log=log,
+            heating=heater_enabled))
+    return hook
+
+
+def watcher(server, stop, read=None, clock=None, claims=None, activity=None,
+            on_change=None):
     """Push a sample the moment the panel's state changes, on its own thread.
 
     A SECOND THREAD, for the reason sampler() has a docstring about: the two
@@ -1746,6 +1793,8 @@ def watcher(server, stop, read=None, clock=None, claims=None, activity=None):
     no new loader and no new route.
 
     `read` and `clock` are injectable so the loop is testable without a panel.
+    `on_change(pairs)` hears every settled change, after it is recorded
+    (drain_watch, below), and cannot fail the watch.
     """
     read = read or read_sample
     clock = clock or time.monotonic
@@ -1772,8 +1821,13 @@ def watcher(server, stop, read=None, clock=None, claims=None, activity=None):
                     log(f"change note failed: {type(e).__name__}: {e}")
                 # AND POOLHOUND LOCAL'S LIST, which is local and cannot fail the
                 # watch: Activity swallows its own errors.
-                record_change(activity, [(k, v) for k, v in state_of(sample)
-                                         if k in changed], door)
+                pairs = [(k, v) for k, v in state_of(sample) if k in changed]
+                record_change(activity, pairs, door)
+                if on_change:
+                    try:
+                        on_change(pairs)
+                    except Exception as e:                # noqa: BLE001
+                        log(f"change hook failed: {type(e).__name__}: {e}")
                 log("panel changed — pushed a sample"
                     + (f" ({door})" if door else ""))
         except Exception as e:
@@ -1870,6 +1924,9 @@ def main():
         return 0
 
     guard = Guard()
+    # Before the runner starts, so no command can count a pump press the
+    # restored drain then takes for its own (drainpump.restore).
+    restore_drain(guard)
     link = {"backoff": 1.0, "odd_warned": False}
     log(f"agent up; panel {AQUALINK}, server {a.server}")
     # AqualinkD's own schedules are cron lines, and cron runs them in THIS
@@ -1934,7 +1991,8 @@ def main():
             f"/etc/poolhound/agent.env if something else holds it")
         log(f"  changes are still captured from every door; none will be named")
     threading.Thread(target=watcher, args=(server, stop),
-                     kwargs={"claims": claims, "activity": activity},
+                     kwargs={"claims": claims, "activity": activity,
+                             "on_change": drain_watch(runner, guard)},
                      daemon=True, name="poolhound-watcher").start()
     # THE WATER METERS AND THE DRAIN VALVE, if this Pi has them
     # (docs/WATER-METERS.md). Read off Home Assistant; nothing set, nothing

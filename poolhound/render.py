@@ -1491,6 +1491,9 @@ def data_table(name, data, cols, note="", show=DEFAULT_SHOW, cap=MAX_RENDER,
 </div>'''
 
 
+_TOKEN = re.compile(r"@@([A-Za-z0-9_]+)@@")
+
+
 def fill(template, **values):
     """Substitute @@name@@ tokens.
 
@@ -1501,16 +1504,25 @@ def fill(template, **values):
     only appears at render time, so the placeholders were made unambiguous
     instead. A missing key raises rather than leaving @@name@@ visible on the
     page.
+
+    ONE PASS, NOT A COPY OF THE PAGE PER TOKEN. This was a str.replace per
+    value: about a hundred, each copying the whole ~900 KB page into a new
+    string a little longer than the last. Measured on the real history: on
+    macOS the process held 61 MB more after this call, because the allocator
+    could not reuse each freed copy for the larger one after it; on the
+    server's glibc, which hands large blocks back, it was about 3 MB of a
+    render's peak. re.sub walks the template once and joins once. Same page,
+    byte for byte: no value holds a token (one that did would be left for the
+    unfilled check below, as the old loop did for every value filled after it).
     """
-    out = template
-    for k, v in values.items():
-        out = out.replace("@@" + k + "@@", str(v))
+    vals = {k: str(v) for k, v in values.items()}
+    out = _TOKEN.sub(lambda m: vals.get(m[1], m[0]), template)
     # [a-z_] only would have let @@homeTab@@ or @@tab2@@ through unfilled, to be
     # rendered as literal text on the page. CLAUDE.md sells this seam on exactly
     # one property -- "render.fill() raises on an unfilled one" -- so the pattern
     # has to match every token spelling the template can hold, not the subset
     # that happened to be in use.
-    missing = re.findall(r"@@([A-Za-z0-9_]+)@@", out)
+    missing = _TOKEN.findall(out)
     if missing:
         raise KeyError(f"unfilled template tokens: {sorted(set(missing))}")
     return out

@@ -557,9 +557,17 @@ logged `filter` task is left out unless the filter is a cartridge.
     the reader stopped.
   - **The Pi cannot read Home Assistant**, for an hour.
   - **Home Assistant cannot see a meter or the valve**, for six hours.
-  - **The drain valve is open and the drain meter counts nothing**, ten
-    minutes after it opened. Counting is a change in the figure: the counter
-    holds the last run, and a reload re-reports it.
+  - **The last drain has no count from the drain meter**, half an hour
+    after the valve SHUT with no figure for that run. Never while it is
+    open: MEASURED 2026-12-28/29, the meter's reports can stop reaching Home
+    Assistant and then arrive hours late carrying the whole run -- one
+    drain's total two hours after the close, when Home Assistant restarted;
+    the next drain's first report 45 minutes in, already at 373.7 L, when the
+    meter was opened in the Smart Life app. Opening it there is what makes
+    the gateway send the total, so that is what the alert says to do. A
+    figure that arrives any time before the next opening is that run's
+    (`drain_runs`); counting is still a change in the figure, because the
+    counter holds the last run and a reload re-reports it.
 - **A battery below 20%**: critical for the valve, a notice for a meter.
 - **The drain valve has been open too long**: open longer than `DRAIN_OPEN_H` (2 hours, about 380 gallons).
   This is the alert that matters most, because an open drain empties the pool.

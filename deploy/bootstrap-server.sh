@@ -1221,6 +1221,13 @@ elif (( mem_peak > mem_share )); then
 else
   ok "the server process has peaked at $((mem_peak >> 20)) MB, within the $((mem_share >> 20)) MB it is budgeted"
 fi
+# And what it was doing when it got there: memwatch's thread in the serving
+# process writes down every thread each time the peak rises. Printed, not
+# graded -- it is the answer to "which part of the server is the peak".
+if [[ "${mem_peak:-0}" =~ ^[0-9]+$ && "${mem_peak:-0}" -gt 0 ]]; then
+  "${SSH[@]}" "$HOST_IP" "timeout 45 sudo docker exec $PH_CTR python -m poolhound.memwatch --why --last" 2>/dev/null \
+    | tr -d '\r' | head -40 | sed 's/^/      /' || true
+fi
 
 # CAN THE CREDENTIAL STORE ACTUALLY BE WRITTEN?
 #

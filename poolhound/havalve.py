@@ -210,6 +210,11 @@ def open_until():
     return _OPEN_UNTIL["at"]
 
 
+def restored(at):
+    """drainpump.restore() found a drain still open after an agent restart."""
+    _OPEN_UNTIL["at"] = at
+
+
 def client(env=None, token_file=hameters.TOKEN_FILE):
     """The control client, built once, or raise Refused saying why there is none."""
     global _CLIENT

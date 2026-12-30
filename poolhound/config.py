@@ -453,6 +453,8 @@ NOT_BACKED_UP = {
     "panel_schedules.json": "a snapshot of the panel's own programs; the Pi "
                             "sends it again on every change and reconnect",
     "ask-budget.json": "an hour's spending window; unreadable state fails open",
+    "mem-peaks.json": "when the serving process set each new memory high; a "
+                      "diagnostic the next process starts again",
     "meters-status.json": "the agent's last meter push; it is rewritten on "
                           "every push, hourly at the least",
     "sync_state.json": "a runtime fingerprint the next sync recomputes",
@@ -464,6 +466,7 @@ NOT_BACKED_UP = {
     "guard.json": "the Pi agent's interlocks, on tmpfs by design",
     "local-drain.json": "the Pi's count of today's drain minutes from poolhound local, on tmpfs",
     "activity.json": "the Pi agent's activity list, on tmpfs by design",
+    "drain.json": "the Pi agent's open drain, across a restart; on tmpfs by design",
     "config.example.toml": "the shipped template, in the image",
     "pda-program-screens.json": "a fixture in the package, not data",
     "updates.json": "the newest release GitHub named; the next daily check "

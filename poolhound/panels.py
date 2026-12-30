@@ -907,6 +907,8 @@ def control_panel():
         except ValueError:
             shown = cur
         shown_val = shown[:-len(unit)] if unit and shown.endswith(unit) else shown
+        if shown_val == "" and spec.get("default") is not None:
+            shown_val = str(spec["default"])      # nothing reported: start from the default
         # READ-ONLY: the reading stays, the box and the button go, and the card
         # says why -- a Set that the panel ignores while AqualinkD answers 200 is
         # worse than no Set at all. commands.validate() refuses it regardless.

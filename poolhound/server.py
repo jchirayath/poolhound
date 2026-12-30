@@ -59,6 +59,7 @@ from . import chemicals as CH
 from . import stock as STOCK
 from . import config
 from . import pool_shape
+from . import memwatch
 from . import vault
 from . import access
 from . import commands as CMD
@@ -1924,6 +1925,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         then the private build's sign-in gate and the signed-in redirect, and
         only then a route. What each route answers is in routes_read.
         """
+        memwatch.doing(f"GET {self.path.split('?')[0]}")
         if not self.host_ok():
             return self._json(421, {"error": "unrecognised Host"})
         if self.path.split("?")[0] == "/api/agent/commands":
@@ -2081,6 +2083,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         write budget. routes_write says what each route then does.
         """
         route = self.path.split("?")[0]
+        memwatch.doing(f"POST {route}")
         if not self.host_ok():
             return self._json(421, {"error": "unrecognised Host"})
 
@@ -2504,6 +2507,9 @@ STARTED = dt.datetime.now().isoformat(timespec="seconds")
 def main():
     cfg = config.load()
     site = config.site_dir(cfg)
+    # Before the first render, so the record says what that render cost.
+    memwatch.start()
+    memwatch.doing("startup")
     # BOTH builds, the way bin/render does it. This called render.build() with
     # no argument, which defaults to public=False and writes admin.html -- so a
     # server starting on an empty site volume tested for index.html, failed to
@@ -2545,6 +2551,7 @@ def main():
         else:
             print("  loopback only, Host+Origin checked, writes need the session token")
         print("  ctrl-c to stop")
+        memwatch.doing("accepting connections")
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

@@ -264,6 +264,39 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   <h2>Setpoints</h2>
   <div class="sub2">targets held by the panel</div>
   <div class="readouts" id="setpoints"></div>
+  <!-- The heaters' temperatures and freeze protection: through the agent, as
+       the pump speed below is, so they get the app's range, the heater's
+       five-minute cooldown, the wake and read-back, and an Activity row. -->
+  <div class="frm" id="pool_heat-form" hidden>
+    <div class="row">
+      <label>Pool heater, °F
+        <input type="number" id="pool_heat-val" step="1" inputmode="numeric"
+               aria-label="New pool heater temperature, °F"></label>
+      <label>&nbsp;<button type="button" class="primary" id="pool_heat-set">Set pool heater</button></label>
+    </div>
+    <p class="note" id="pool_heat-note" role="status"></p>
+  </div>
+  <p class="note" id="pool_heat-ro" hidden></p>
+  <div class="frm" id="spa_heat-form" hidden>
+    <div class="row">
+      <label>Spa heater, °F
+        <input type="number" id="spa_heat-val" step="1" inputmode="numeric"
+               aria-label="New spa heater temperature, °F"></label>
+      <label>&nbsp;<button type="button" class="primary" id="spa_heat-set">Set spa heater</button></label>
+    </div>
+    <p class="note" id="spa_heat-note" role="status"></p>
+  </div>
+  <p class="note" id="spa_heat-ro" hidden></p>
+  <div class="frm" id="freeze-form" hidden>
+    <div class="row">
+      <label>Freeze protection, °F
+        <input type="number" id="freeze-val" step="1" inputmode="numeric"
+               aria-label="New freeze protection temperature, °F"></label>
+      <label>&nbsp;<button type="button" class="primary" id="freeze-set">Set freeze protection</button></label>
+    </div>
+    <p class="note" id="freeze-note" role="status"></p>
+  </div>
+  <p class="note" id="freeze-ro" hidden></p>
   <!-- Pump speed: set through poolhound's agent, under the app's rules (range,
        cooldown, wake and read-back), and listed under Activity. Hidden until
        the agent says it offers it. -->
@@ -370,9 +403,12 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   var NAMES = {
     Filter_Pump: { name: 'Filter Pump',   note: 'required for most circuits' },
     Spa:         { name: 'Spa',           note: 'switches off slowly' },
-    Aux_1:       { name: 'Pool Light',    note: null },
-    Aux_2:       { name: 'Sheer Descent', note: 'water feature' },
-    Aux_3:       { name: 'Spa Light',     note: null },
+    // Aux 1-5 are named in the poolhound app's settings ([circuits]), which
+    // the agent sends with the scenes (circuitName); these are the panel's
+    // own names, for when it has not.
+    Aux_1:       { name: 'Aux 1',         note: null },
+    Aux_2:       { name: 'Aux 2',         note: null },
+    Aux_3:       { name: 'Aux 3',         note: null },
     Aux_4:       { name: 'Aux 4',         note: null },
     Aux_5:       { name: 'Aux 5',         note: null },
     Pool_Heater: { name: 'Pool Heat',     note: null },
@@ -540,13 +576,14 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
 
     paintSWG();
     paintSetpoints();
+    paintSettables();        // the boxes start from the reading just taken
 
     var host = document.getElementById('circuits');
     host.textContent = '';
     ORDER.forEach(function (id) {
       var dev = state[id];
       if (!dev) return;
-      var meta = NAMES[id] || { name: dev.name };
+      var meta = circuitName(id, dev);
       var on = dev.state === 'on';
 
       var tile = document.createElement('div');
@@ -621,6 +658,40 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   // here gets the app's range, cooldown, wake, read-back and Activity row.
   // One setter for both; each entry says only what differs.
   var SETTABLE = {
+    pool_heat: {
+      device: 'Pool_Heater', noun: 'pool heater', unit: '°F',
+      // Rides on the heater device as spvalue.
+      now: function () {
+        var h = state['Pool_Heater'];
+        return h && h.spvalue ? Number(h.spvalue) : null;
+      },
+      // As the app asks, every time: gas is what this pool spends most on.
+      confirm: function (want) {
+        return window.confirm('Gas heating is the most expensive thing this pool does.\n\nSet the ' +
+                              'pool heater to ' + want + '°F?');
+      }
+    },
+    spa_heat: {
+      device: 'Spa_Heater', noun: 'spa heater', unit: '°F',
+      // Rides on the heater device as spvalue.
+      now: function () {
+        var h = state['Spa_Heater'];
+        return h && h.spvalue ? Number(h.spvalue) : null;
+      },
+      // As the app asks, every time: gas is what this pool spends most on.
+      confirm: function (want) {
+        return window.confirm('Gas heating is the most expensive thing this pool does.\n\nSet the ' +
+                              'spa heater to ' + want + '°F?');
+      }
+    },
+    freeze: {
+      device: 'Freeze_Protect', noun: 'freeze protection', unit: '°F',
+      now: function () {
+        return st.frz_protect_set_pnt ? Number(st.frz_protect_set_pnt) : null;
+      },
+      // A safety setting, which the app does not second-guess either.
+      confirm: function () { return true; }
+    },
     speed: {
       device: 'Filter_Pump/RPM', noun: 'pump speed', unit: ' RPM',
       // AqualinkD keeps the last speed while the pump is off; 0 is stopped.
@@ -663,7 +734,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var want = Math.round(Number(inp.value));
     if (!sp) return;
     if (inp.value === '' || !(want >= sp.min && want <= sp.max)) {
-      note(k + '-note', 'type a ' + o.noun + ' from ' + sp.min + ' to ' + sp.max + o.unit, 'bad');
+      note(k + '-note', 'the ' + o.noun + ' can be set from ' + sp.min + ' to ' + sp.max + o.unit, 'bad');
       inp.focus();
       return;
     }
@@ -713,6 +784,13 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
     var inp = document.getElementById(k + '-val');
     inp.min = sp.min; inp.max = sp.max;
     inp.placeholder = sp.min + '–' + sp.max;
+    // Start from what the panel says now, or the agent's default when it says
+    // nothing -- but never over a number somebody is typing or has just sent.
+    if (document.activeElement !== inp && !setting) {
+      var cur = o.now();
+      if (cur !== null) inp.value = cur;
+      else if (inp.value === '' && sp['default'] != null) inp.value = sp['default'];
+    }
   }
   Object.keys(SETTABLE).forEach(function (k) {
     document.getElementById(k + '-set').addEventListener('click', function () { setSettable(k); });
@@ -725,7 +803,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   // still turning things on, and a sequence that died with the tab.
   function toggle(id, want) {
     if (busy[id]) return;
-    var meta = NAMES[id] || { name: id };
+    var meta = circuitName(id, state[id]);
     var wait = SLOW[id] ? SETTLE_SLOW : SETTLE;
 
     busy[id] = true; paint();
@@ -964,6 +1042,16 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       headers: {'Content-Type': 'application/json', 'X-Poolhound-Local': '1'}})
       .then(function (r) { return r.json().catch(function () { return {}; })
         .then(function (j) { if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status)); return j; }); });
+  }
+  // A circuit tile's name: what the app calls it ([circuits], through the
+  // agent's catalogue), then this page's own, then the panel's. The note stays
+  // this page's, since it is about how the circuit behaves, not what it is.
+  function circuitName(id, dev) {
+    var own = NAMES[id] || {};
+    var c = local && local.devices || {};
+    var s = (c.switches || {})[id] || (c.setpoints || {})[id];   // a heater is both
+    return { name: s && s.label ? s.label : (own.name || (dev && dev.name) || id),
+             note: own.note || null };
   }
   function label(dev) {
     var c = local && local.devices || {};
@@ -1408,7 +1496,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   function load() {
     return fetchJSON(LOCAL).then(function (j) {
       local = j;
-      paintSettables();
+      paint();
       paintScenes();
       paintSchedules();
       quickOffs();
@@ -1437,7 +1525,9 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       box.hidden = !d.control;
       if (!d.control) return d;
       document.getElementById('drain-max').textContent = d.max_min;
-      document.getElementById('drain-min').max = d.max_min;
+      var dm = document.getElementById('drain-min');
+      dm.max = d.max_min;
+      if (dm.value === '' && document.activeElement !== dm && d.default_min) dm.value = d.default_min;
       var v = d.valve === 'open' ? 'Open' : d.valve === 'closed' ? 'Closed' : 'Unknown';
       if (d.valve === 'open' && d.left_s != null)
         v += ' · ' + Math.ceil(d.left_s / 60) + ' min left';

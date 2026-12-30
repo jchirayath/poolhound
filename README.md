@@ -527,9 +527,11 @@ contributor's orientation and the rules the gates enforce.
   does not take is emailed and tried again; and spa mode left on at the
   wall is switched off after five hours. A stuck air sensor, which blinds
   the freeze alarm, is emailed too.
-- **Salt cell output from poolhound local** — set it from the page on the
-  house network, under the app's range, cooldown and read-back, and asked
-  about first at 0%.
+- **Every setpoint from poolhound local** — the salt cell's output, both
+  heaters' temperatures and freeze protection, set from the page on the
+  house network under the app's range, cooldown and read-back; a heater is
+  asked about first, and so is a salt cell at 0%. Its circuits carry the
+  names given in the app's settings.
 - **Scenes and schedules run by the Pi itself**, kept in step with the
   server, so they carry on with the internet down.
 - **The panel's own programs**, read at a glance and their times changed in
@@ -750,7 +752,15 @@ exists only when the installer is given the valve's own run timer. The drain
 is teed off the filter pump and moves no water without it, so
 `poolhound/drainpump.py` starts a stopped pump before the valve opens and
 stops it when the drain ends -- only a pump the drain started, and only if
-nobody has switched it since. See
+nobody has switched it since. A pump the panel stops part-way through a drain
+(its program, at its hour) is started again once and stopped when the drain
+ends; stopped a second time at the panel, or by poolhound itself, the drain is
+closed instead, since it moves nothing without the pump. A drain open when
+the agent restarts (every `update-pi.sh` restarts it) is read back from
+`/run/poolhound/drain.json` and its end re-armed; one that ended while the
+agent was down is finished at once, or, more than five minutes after, its pump
+is left as it is. A reboot clears `/run`, and the valve still shuts on its own
+timer. See
 [Water in, water out](#water-in-water-out) for what it does and why it reads
 everything back. [DEPLOY.md](DEPLOY.md) has the questions the installer asks,
 including making a non-administrator Home Assistant user for the token, and

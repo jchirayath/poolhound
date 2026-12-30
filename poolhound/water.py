@@ -283,37 +283,6 @@ def valve_open_since(rows):
     return since
 
 
-def counted_since(rows, role, t):
-    """Did `role`'s meter count water at or after `t`?
-
-    COUNTING IS A CHANGE IN THE FIGURE, NOT A FIGURE. The counter holds the
-    last run's volume until the next run starts, and Home Assistant re-reports
-    it with a fresh time whenever the integration reloads: 121.3, again, at
-    19:23 on 2026-12-22, with no water moving. Reading "a figure above zero
-    since the valve opened" would call that held value a drain in progress.
-    """
-    figs = []
-    for r in rows:
-        if r.get("role") != role:
-            continue
-        rt = when(r.get("ts"))
-        try:
-            g = float(r.get("counter_gal") or "nan")
-        except ValueError:
-            continue
-        if rt and math.isfinite(g):
-            figs.append((rt, g))
-    figs.sort(key=lambda p: p[0])
-    prev = None
-    for rt, g in figs:
-        # A meter's first figure has nothing before it, and is counted
-        # against zero: it is a run that has started.
-        if rt >= t and g != (0.0 if prev is None else prev) and g > 0:
-            return True
-        prev = g
-    return False
-
-
 # ------------------------------------------------------------------ alerts
 #
 # What bin/watch says about the water, decided here and sent there. Each
@@ -326,9 +295,13 @@ def counted_since(rows, role, t):
 # an inch or so off the top. Past that, somebody should know: the household
 # asked for two hours on 2026-12-22. `[meters] drain_open_h` changes it.
 DRAIN_OPEN_H = 2.0
-# The meter reported within four seconds of the valve opening, every five
-# seconds after. Ten minutes open and nothing counted is not a slow meter.
-NO_COUNT_MIN = 10
+# A drain is judged once it has SHUT, never while it is open. MEASURED
+# 2026-12-28/29: the meter's reports can reach Home Assistant hours late --
+# after a restart of it, or when somebody opens the meter in the Smart Life
+# app -- and arrive carrying the whole run, so silence during a drain is not
+# a drain nothing counted. Half an hour after the close with no figure for
+# the run is worth a word, because opening the app is what fetches it.
+NO_COUNT_AFTER_CLOSE_MIN = 30
 # The agent pushes the meters hourly at the least, so three hours without a
 # push is the reader stopped, not a quiet pool.
 READER_STALE_H = 3.0
@@ -363,18 +336,24 @@ def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True):
                             "itself after its own set duration, so one open this long "
                             "is either set for a long drain or not shutting."),
 }
-        if open_for >= dt.timedelta(minutes=NO_COUNT_MIN) and \
-                not counted_since(rows, "drain", since):
-            out["drain_not_counting"] = {
+    runs = drain_runs(rows)
+    if runs:
+        o, c, gal = runs[-1]
+        if gal is None and now - c >= dt.timedelta(minutes=NO_COUNT_AFTER_CLOSE_MIN):
+            mins = (c - o).total_seconds() / 60
+            out["drain_not_counted"] = {
                 "after": dt.timedelta(0), "remind": 24 * H, "severity": "serious",
                 "urgent": False, "group": None,
-                "title": "The drain valve is open and the drain meter counts nothing",
-                "subtitle": f"Open since {since.strftime('%-d %b %H:%M')}",
-                "message": ("Either no water is flowing (a hand valve shut, the pump "
-                            "off), or the meter or its gateway has stopped reporting. "
-                            "A drain nothing counted is one the chemistry cannot "
-                            "account for. The Smart Life app shows whether the meter "
-                            "is counting.")}
+                "title": "The last drain has no count from the drain meter",
+                "subtitle": (f"Open {o.strftime('%-d %b %H:%M')} for "
+                             f"{mins:.0f} minutes"),
+                "message": ("Open the drain meter in the Smart Life app: its "
+                            "reports can stop reaching Home Assistant, and opening "
+                            "it there makes the gateway send the run's total. If "
+                            "the app shows nothing for this drain either, no water "
+                            "flowed -- a hand valve shut, or the pump off. A drain "
+                            "nothing counted is one the chemistry cannot account "
+                            "for.")}
     if not st:
         return out
     got = when(str(st.get("received_at") or ""))
@@ -438,6 +417,8 @@ def recovered(key):
     role = key.split("_", 1)[1] if "_" in key else ""
     name = LABEL.get(role, role)
     return {"drain_open": "The drain valve is shut",
+            "drain_not_counted": "The drain meter has reported the last drain",
+            # Retired 2026-12-29; kept so an alert already told ends in words.
             "drain_not_counting": "The drain meter is counting, or the valve is shut",
             "meter_reader": "The water meters are being read again",
             "home_assistant": "The Pi is reading Home Assistant again",
@@ -489,6 +470,14 @@ def drain_runs(rows):
     run counter. The counter holds the last run's figure until the next run
     starts and is re-reported with fresh times, so a figure equal to the one
     held from before the opening is not this run's water.
+
+    A RUN'S FIGURE MAY ARRIVE HOURS AFTER IT CLOSED, and it is still this
+    run's. MEASURED 2026-12-28/29: the gateway stopped relaying the meter's
+    live reports; a 60-minute drain's 555.5 L reached Home Assistant two hours
+    after the valve shut, when Home Assistant restarted, and the next drain's
+    first report came 45 minutes into it, already at 373.7 L, when somebody
+    opened the meter in the Smart Life app. The counter holds a run until the
+    next one starts, so everything up to the next opening is this run's.
     """
     vs = sorted(((when(r.get("ts")), r.get("raw")) for r in rows
                  if r.get("role") == "valve" and when(r.get("ts"))),
@@ -501,13 +490,16 @@ def drain_runs(rows):
             spans.append((opened, t))
             opened = None
     figs = _figures(rows, "drain")
+    # The next opening, finished or not, bounds what a run can claim.
+    opens = [o for o, _ in spans] + ([opened] if opened else [])
     out = []
-    for o, c in spans:
+    for i, (o, c) in enumerate(spans):
+        nxt = opens[i + 1] if i + 1 < len(opens) else None
         held = None
         for t, g in figs:
             if t < o:
                 held = g
-        run = [g for t, g in figs if o <= t <= c + dt.timedelta(minutes=10)]
+        run = [g for t, g in figs if o <= t and (nxt is None or t < nxt)]
         while run and held is not None and run[0] == held:
             run.pop(0)
         out.append((o, c, max(run) if run else None))

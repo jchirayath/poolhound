@@ -41,6 +41,26 @@ def t_poolhound_local_sets_the_salt_cell_through_the_agent():
           "paintSettables();" in page and "f.hidden = !sp || !!sp.read_only;" in page, True)
 
 
+def t_poolhound_local_offers_every_setpoint_and_the_apps_names():
+    print("\n  poolhound local — every setpoint the app has, and the app's circuit names")
+    from .. import commands as C
+    page = _local_page()
+    if page is None:
+        skipped("poolhound local's setpoints and names", "deploy/ is not in this tree")
+        return
+    block = page.split("var SETTABLE = {", 1)[-1].split("\n  };", 1)[0]
+    on_page = set(re.findall(r"device: '([^']+)'", block))
+    # Read-only ones too: the page says why there is no Set, as the app does.
+    check("a box for every setpoint in the shared vocabulary, and nothing else",
+          sorted(on_page), sorted(C.SETPOINTS))
+    check("each with its form, box and Set",
+          [k for k in re.findall(r"^    (\w+): \{?", block, re.M)
+           if not all(f'id="{k}-{p}"' in page for p in ("form", "val", "set"))], [])
+    check("circuit tiles take the app's names ([circuits]) through the agent's catalogue",
+          ("function circuitName(" in page, "NAMES[id] || { name: dev.name }" in page,
+           "'Sheer Descent'" in page), (True, False, False))
+
+
 def t_poolhound_local_reloads_but_never_mid_task():
     print("\n  poolhound local — Reload page, by hand and by itself, never mid-task")
     page = _local_page()

@@ -149,8 +149,10 @@ SETPOINTS = {
                       "why": "Freeze protection is what stops the plumbing splitting. "
                              "Raising it runs the pump on cold nights; lowering it is "
                              "a decision worth making deliberately, once."},
+    # `default` fills the box only when the cell reports nothing (no flow):
+    # a reading, when there is one, is what the box starts from.
     "SWG/Percent":   {"label": "Salt cell output", "min": 0, "max": 100, "cooldown_s": 600,
-                      "column": None, "value_column": "swg_pct", "unit": "%",
+                      "column": None, "value_column": "swg_pct", "unit": "%", "default": 10,
                       "why": "Chlorine takes days to find its new level after a change. "
                              "Adjusting again before it settles means neither change can "
                              "be attributed afterwards."},
@@ -220,6 +222,9 @@ ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron", "d
 DRAIN_DEVICE = "Drain_Valve"
 DRAIN_LABEL = "Pool drain"
 DRAIN_MAX_MIN = 110
+# What the Minutes box starts at, on both pages, when nothing better is known
+# (the portal prefers the rain-based suggestion when it has one).
+DRAIN_DEFAULT_MIN = DRAIN_MAX_MIN
 DRAIN_COOLDOWN_S = 30
 
 # THE HEATERS' OWN SWITCH. A heater is two things on this panel, and the PDA's
@@ -799,11 +804,13 @@ def catalogue(cfg=None):
                           "value_column": v.get("value_column"),
                           "unit": v.get("unit", "°F"), "icon": v.get("icon", "thermo"),
                           "unreported": v.get("unreported", "setpoint not reported"),
-                          "read_only": v.get("read_only") or None}
+                          "read_only": v.get("read_only") or None,
+                          "default": v.get("default")}
                       for k, v in SETPOINTS.items()},
         "actions": list(ACTIONS), "heaters": list(HEATERS), "max_age_s": MAX_AGE_S,
         "drain": {"device": DRAIN_DEVICE, "label": DRAIN_LABEL,
-                  "max_min": DRAIN_MAX_MIN, "cooldown_s": DRAIN_COOLDOWN_S},
+                  "max_min": DRAIN_MAX_MIN, "default_min": DRAIN_DEFAULT_MIN,
+                  "cooldown_s": DRAIN_COOLDOWN_S},
         "rate_limit": RATE_LIMIT, "rate_window_s": RATE_WINDOW_S,
     }
 

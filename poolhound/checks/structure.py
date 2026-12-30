@@ -3453,6 +3453,15 @@ def _register_local_page():
         (K.t_poolhound_local_reloads_but_never_mid_task,
          lambda: page_with("if (setting > 0) return false;", ""),
          "the page reloading itself while a press waits on its read-back"),
+        (K.t_poolhound_local_offers_every_setpoint_and_the_apps_names,
+         lambda: page_with("device: 'Spa_Heater'", "device: 'Spa_Heater_gone'"),
+         "poolhound local missing a setpoint the app can set"),
+        (K.t_poolhound_local_offers_every_setpoint_and_the_apps_names,
+         lambda: page_with('id="freeze-set"', 'id="freeze-go"'),
+         "a setpoint on poolhound local with no Set to press"),
+        (K.t_poolhound_local_offers_every_setpoint_and_the_apps_names,
+         lambda: page_with("var meta = circuitName(id, dev);", "var meta = NAMES[id] || { name: dev.name };"),
+         "poolhound local's tiles back on its own typed-in circuit names"),
     ])
 
 

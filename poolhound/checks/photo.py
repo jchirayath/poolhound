@@ -765,6 +765,82 @@ def _break_the_server_pick():
                             "endswith(cmd_part)", "endswith(\"\")")
 
 
+def t_a_new_memory_high_records_what_was_running():
+    """memwatch.watch writes down every thread each time the peak rises by STEP.
+
+    The server's peak (116 MB) was 35 MB over what a render of the same history
+    costs, and a peak alone says nothing about what set it. Fed a sequence of
+    readings, the watcher records the first, skips a rise smaller than STEP,
+    records the next two, and names a thread that said what it was doing --
+    with the frames of this package that it was in, and without itself."""
+    import threading
+    from .. import memwatch
+    mb = 1 << 20
+    readings = iter([(10 * mb, 9 * mb), (11 * mb, 10 * mb), (13 * mb, 12 * mb),
+                     (13 * mb, 8 * mb), (20 * mb, 19 * mb)])
+    saved = []
+    ready, release = threading.Event(), threading.Event()
+
+    def busy():
+        memwatch.doing("POST /api/photo")
+        ready.set()
+        release.wait(10)
+
+    t = threading.Thread(target=busy, name="busy-request", daemon=True)
+    t.start()
+    ready.wait(10)
+    try:
+        record = memwatch.watch(read=lambda: next(readings), save=saved.append,
+                                sleep=lambda s: None, polls=5)
+    finally:
+        release.set()
+        t.join(10)
+    peaks = record["peaks"]
+    check("one entry per new high of at least STEP",
+          [p["hwm"] // mb for p in peaks], [10, 13, 20])
+    check("saved each time, so a process that dies keeps its record", len(saved), 3)
+    named = [x for x in peaks[-1]["threads"] if x.get("doing")]
+    check("the thread that named its work is in the record, first",
+          (peaks[-1]["threads"][0].get("doing"), [x["thread"] for x in named]),
+          ("POST /api/photo", ["busy-request"]))
+    check("with where it was, in this package",
+          any("photo.py" in w and "busy" in w for w in named[0]["where"]), True)
+    check("and the watcher does not describe itself",
+          any(x["thread"] == threading.current_thread().name for x in peaks[-1]["threads"]),
+          False)
+    check("and what was busy at the poll before the rise, which a render that "
+          "finished inside one poll is only seen in",
+          [x.get("doing") for x in peaks[-1]["before"]], ["POST /api/photo"])
+    import io
+    out = io.StringIO()
+    memwatch.why(record, out)
+    check("and --why prints the highs and the work", 
+          ("peak 20 MB" in out.getvalue(), "[POST /api/photo]" in out.getvalue()), (True, True))
+
+    memwatch.doing("GET /\x1b]0;owned\x07\x1b[2J")
+    check("a client's path is stored without what a terminal would obey",
+          memwatch._doing[threading.get_ident()], "GET /?]0;owned??[2J")
+    out = io.StringIO()
+    memwatch.why({"peaks": [{"hwm": 1, "threads": [
+        {"thread": "t\x1b[31m", "doing": "x\x1b[2J", "where": ["a\x07"]}]}]}, out)
+    check("and printed without it, though the file says otherwise",
+          "\x1b" in out.getvalue() or "\x07" in out.getvalue(), False)
+    memwatch._doing.pop(threading.get_ident(), None)
+
+    def broken():
+        raise OSError("no /proc")
+    check("a reading that fails is not a crash of the server it watches",
+          memwatch.watch(read=broken, save=saved.append, sleep=lambda s: None,
+                         polls=3)["peaks"], [])
+
+
+def _break_the_memory_step():
+    """Record every poll, not only a new high."""
+    from .structure import _break_live_code
+    return _break_live_code("poolhound/memwatch.py", "poolhound.memwatch",
+                            "hwm >= last + STEP", "hwm >= last")
+
+
 def t_a_reply_from_outside_is_read_with_a_ceiling():
     """Every reply from a service we do not run goes through httpread.
 
@@ -940,6 +1016,8 @@ def _register():
          "a cron job exec'd into the server's container again"),
         (t_the_server_share_is_read_from_the_serving_process, _break_the_server_pick,
          "a container's largest process taken for the server"),
+        (t_a_new_memory_high_records_what_was_running, _break_the_memory_step,
+         "every poll of the server's memory written down, not each new high"),
         (t_a_reply_from_outside_is_read_with_a_ceiling, _break_the_weather_ceiling,
          "Open-Meteo's answer read to its end again"),
         (t_the_decode_child_asks_to_be_the_one_killed, _break_the_oom_steer,

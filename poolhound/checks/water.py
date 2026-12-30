@@ -188,11 +188,12 @@ def t_a_held_counter_is_not_water_flowing():
     # From a stamp with its offset, like the rows: a bare 11:45 was Pacific
     # on the workstation and UTC on a CI runner, eight hours after them.
     from ..values import when
-    t = when("2026-12-22T11:45:00-0800")
-    check("the same figure re-reported is not counting",
-          water.counted_since(rows, "drain", t), False)
+    rows.append({"role": "valve", "ts": "2026-12-22T11:45:00-0800", "raw": "open"})
+    rows.append({"role": "valve", "ts": "2026-12-22T11:51:00-0800", "raw": "closed"})
+    check("the same figure re-reported is not this run's water",
+          water.drain_runs(rows)[-1][2], None)
     rows.append({"role": "drain", "ts": "2026-12-22T11:52:00-0800", "counter_gal": "0.13"})
-    check("the counter starting a new run is", water.counted_since(rows, "drain", t), True)
+    check("the counter starting a new run is", water.drain_runs(rows)[-1][2], 0.13)
 
 
 def t_the_valve_opening_is_dated_by_its_first_open_row():
@@ -428,18 +429,60 @@ def t_a_drain_left_open_is_said_at_once_and_again_hourly():
     check("and never again", _run_watch(rows, _fresh(now), now, st), [])
 
 
-def t_an_open_valve_with_nothing_counted_is_said():
-    """The valve is open and the meter counts nothing: water not flowing, or
-    the meter or its gateway not reporting. Either way the drain is unaccounted."""
+def t_a_drain_is_judged_uncounted_only_after_it_shuts():
+    """Silence while the valve is open is not a drain nothing counted.
+
+    MEASURED 2026-12-29: the meter counted from the moment the valve opened,
+    and its first report reached Home Assistant 45 minutes in, already at
+    373.7 L, when the meter was opened in the Smart Life app. The ten-minute
+    alarm this replaced had already been sent. So a drain is judged once it
+    has shut, and only after NO_COUNT_AFTER_CLOSE_MIN with nothing for it.
+    """
     from .. import water
-    print("\n  water — open and counting nothing")
+    print("\n  water — a drain the meter has not reported")
     rows = [_drain(T0 - dt.timedelta(days=1), 32.044), _valve(T0, "open")]
-    now = T0 + dt.timedelta(minutes=15)
-    check("fifteen minutes open, nothing counted",
-          "drain_not_counting" in water.problems(rows, _fresh(now), now), True)
-    rows.append(_drain(T0 + dt.timedelta(seconds=4), 0.13))
-    check("the counter starting a new run clears it",
-          "drain_not_counting" in water.problems(rows, _fresh(now), now), False)
+    now = T0 + dt.timedelta(minutes=45)
+    check("forty-five minutes open and silent: nothing said yet",
+          "drain_not_counted" in water.problems(rows, _fresh(now), now), False)
+    rows.append(_valve(T0 + dt.timedelta(minutes=60), "closed"))
+    now = T0 + dt.timedelta(minutes=75)
+    check("a quarter of an hour after it shut: still held",
+          "drain_not_counted" in water.problems(rows, _fresh(now), now), False)
+    now = T0 + dt.timedelta(minutes=95)
+    got = water.problems(rows, _fresh(now), now)
+    check("half an hour after it shut, nothing for it: said",
+          "drain_not_counted" in got, True)
+    check("and it says where the total can be fetched from",
+          "Smart Life" in got["drain_not_counted"]["message"], True)
+    check("the figure held from yesterday re-reported does not clear it",
+          "drain_not_counted" in water.problems(
+              rows + [_drain(now, 32.044)], _fresh(now), now), True)
+    rows.append(_drain(T0 + dt.timedelta(hours=3), 146.8))
+    now = T0 + dt.timedelta(hours=3, minutes=5)
+    check("the run's total arriving hours late clears it",
+          "drain_not_counted" in water.problems(rows, _fresh(now), now), False)
+
+
+def t_a_late_total_is_the_run_it_belongs_to():
+    """A figure that arrives after the close, before the next opening, is that run's.
+
+    MEASURED 2026-12-28: a 60-minute drain's 555.5 L reached Home Assistant
+    two hours after the valve shut. Read within ten minutes of the close, as
+    the drain's rate once was, it was a drain nothing counted.
+    """
+    from .. import water
+    print("\n  water — a total that arrives late")
+    o = T0
+    rows = [_drain(o - dt.timedelta(days=1), 169.6),
+            _valve(o, "open"), _valve(o + dt.timedelta(minutes=60), "closed"),
+            _drain(o + dt.timedelta(hours=3), 146.75)]
+    check("the late total is the run's", water.drain_runs(rows)[-1][2], 146.75)
+    nxt = o + dt.timedelta(hours=5)
+    rows += [_valve(nxt, "open"), _drain(nxt + dt.timedelta(minutes=1), 3.0),
+             _valve(nxt + dt.timedelta(minutes=20), "closed")]
+    runs = water.drain_runs(rows)
+    check("and the next run's figures are not",
+          [g for _, _, g in runs], [146.75, 3.0])
 
 
 def t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is():
@@ -982,7 +1025,8 @@ def t_a_drain_runs_a_stopped_pump_and_puts_it_back():
 
     r, presses, order, ends, *_ = run(pump=True)
     check("a running pump is not pressed", presses, [])
-    check("and nothing is left to stop it", ends, [None])
+    ends[0]()
+    check("and the drain's end leaves a pump it did not start", presses, [])
 
     r, presses, order, ends, g, state, *_ = run(pump=False)
     g.last.clear()                       # the Guard prunes a cooldown it no longer needs
@@ -1017,6 +1061,239 @@ def t_a_drain_runs_a_stopped_pump_and_puts_it_back():
     check("closing the drain stops the pump it started", presses, [1, 0])
     ends[0]()
     check("and the old timer finds nothing left to stop", presses, [1, 0])
+    DP._reset()
+
+
+def t_a_pump_stopped_mid_drain_is_started_again_or_the_drain_closed():
+    """2026-12-26: a 110-minute drain opened with the pump running ran its last
+    nine minutes with no flow, because the panel's program stopped the pump at
+    16:03. A pump the PANEL stops mid-drain is started again, once, and is the
+    drain's from then; a second stop, or a stop poolhound made, closes it."""
+    from .. import drainpump as DP
+    print("\n  water — a pump stopped mid-drain is started again, or the drain closed")
+
+    class Guard:
+        cooling = False
+        def check(self, cmd, heating=False):
+            from ..commands import Refused
+            if self.cooling and cmd["value"] == 1:
+                raise Refused("Filter pump has a 120s cooldown.")
+        def record(self, cmd):
+            pass
+
+    def opened(pump=True, minutes=60):
+        DP._reset()
+        g, presses, closes, ends = Guard(), [], [], []
+        state = {"on": pump}
+        def set_pump(v):
+            presses.append(v); state["on"] = bool(v); return 200, "Ok"
+        def valve(cmd, after_shut):
+            ends.append(after_shut); return {"ok": True, "detail": "open"}
+        cmd = {"id": "d1", "action": "drain", "value": minutes, "by": "owner"}
+        DP.open_drain(cmd, g, lambda: state["on"], set_pump, valve,
+                      sleep=lambda s: None, clock=lambda: 1000.0)
+        def stopped(at=1600.0):
+            state["on"] = False
+            return DP.pump_went_off(g, set_pump, closes.append, clock=lambda: at)
+        return g, presses, closes, ends, stopped, state
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    check("the panel stopping a running pump mid-drain starts it again",
+          (stopped(), presses, closes), ("restarted", [1], []))
+    ends[0]()
+    check("and the drain's end now stops it, since the drain started it",
+          presses, [1, 0])
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    stopped()
+    check("stopped at the panel a second time, the drain is closed instead",
+          (stopped(), presses, closes), ("closed", [1], ["owner"]))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    DP.switched({"action": "set", "device": "Filter_Pump", "value": 0})   # the app
+    check("a pump poolhound switched off closes the drain, and is not restarted",
+          (stopped(), presses, closes), ("closed", [], ["owner"]))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    DP.switched({"action": "all_off"})
+    check("so does everything off", (stopped(), closes), ("closed", ["owner"]))
+
+    g, presses, closes, ends, stopped, state = opened(pump=False)
+    check("a pump the drain started, stopped by the panel, is started again",
+          (stopped(), presses), ("restarted", [1, 1]))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    g.cooling = True
+    check("a pump that cannot be started again closes the drain",
+          (stopped(), presses, closes), ("closed", [], ["owner"]))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True, minutes=60)
+    check("within two minutes of the drain's end, nothing is done",
+          (stopped(at=1000.0 + 60 * 60 - 60), presses, closes), (None, [], []))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    ends[0]()
+    check("after the drain has ended, a stopped pump is nobody's business",
+          (stopped(), presses, closes), (None, [], []))
+
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    DP.close_drain({"id": "d2", "action": "drain", "value": 0, "by": "owner"},
+                   g, lambda: state["on"], lambda v: (200, "Ok"),
+                   lambda c, a: {"ok": True, "detail": "closed"})
+    check("and after it was closed", (stopped(), closes), (None, []))
+
+    def boom(by):
+        raise RuntimeError("no Home Assistant")
+    g, presses, closes, ends, stopped, state = opened(pump=True)
+    DP.switched({"action": "all_off"})
+    state["on"] = False
+    check("a close that fails does not raise on the watcher's thread",
+          DP.pump_went_off(g, lambda v: (200, "Ok"), boom, clock=lambda: 1600.0), None)
+    DP._reset()
+
+
+def t_a_drain_survives_an_agent_restart():
+    """The drain's end was a thread, and update-pi.sh restarts the agent on
+    every deploy: a drain open across one forgot the pump it started (left ON
+    after the valve shut) and stopped watching for the panel stopping it.
+    Its state is in /run now, and restore() re-arms its end."""
+    import json, os, tempfile
+    from .. import drainpump as DP
+    print("\n  water — a drain survives an agent restart")
+
+    class Guard:
+        def check(self, cmd, heating=False):
+            pass
+        def record(self, cmd):
+            pass
+
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "drain.json")
+
+    def restart():
+        """The process dies: memory goes, the file in /run stays."""
+        keep = DP.STATE
+        DP.STATE = None
+        DP._reset()
+        DP.STATE = keep
+
+    def opened(pump, minutes=60):
+        DP.STATE = None
+        DP._reset()
+        DP.STATE = path
+        state, presses = {"on": pump}, []
+        def set_pump(v):
+            presses.append(v); state["on"] = bool(v); return 200, "Ok"
+        cmd = {"id": "d1", "action": "drain", "value": minutes, "by": "owner"}
+        DP.open_drain(cmd, Guard(), lambda: state["on"], set_pump,
+                      lambda c, a: {"ok": True, "detail": "open"},
+                      sleep=lambda s: None, clock=lambda: 1000.0)
+        return state, presses, set_pump
+
+    def restored(state, set_pump, at):
+        timers = []
+        until = DP.restore(Guard(), lambda: state["on"], set_pump,
+                           lambda delay, fn: timers.append((delay, fn)),
+                           clock=lambda: at)
+        return until, timers
+
+    try:
+        state, presses, set_pump = opened(pump=False)
+        check("an open drain is written where a restart finds it",
+              os.path.exists(path), True)
+        restart()
+        until, timers = restored(state, set_pump, at=1600.0)
+        check("restored, its end is re-armed for the time that is left",
+              (until, [t[0] for t in timers], DP.owner()["drain"]),
+              (1000.0 + 3600, [3000.0], "d1"))
+        timers[0][1]()
+        check("and its end stops the pump the drain started before the restart",
+              (presses, os.path.exists(path)), ([1, 0], False))
+
+        state, presses, set_pump = opened(pump=True)
+        restart()
+        until, timers = restored(state, set_pump, at=1600.0)
+        state["on"] = False
+        check("after a restart, the panel stopping the pump mid-drain still starts it",
+              DP.pump_went_off(Guard(), set_pump, lambda by: None,
+                               clock=lambda: 1700.0), "restarted")
+        timers[0][1]()
+        check("and the restored drain's end stops it", presses, [1, 0])
+
+        state, presses, set_pump = opened(pump=True)
+        state["on"] = False
+        DP.pump_went_off(Guard(), set_pump, lambda by: None, clock=lambda: 1600.0)
+        restart()
+        restored(state, set_pump, at=1650.0)
+        state["on"] = False
+        closes = []
+        check("a pump already started again once is not started a second time "
+              "across a restart", DP.pump_went_off(Guard(), set_pump, closes.append,
+                                                   clock=lambda: 1700.0), "closed")
+
+        state, presses, set_pump = opened(pump=False)
+        restart()
+        until, timers = restored(state, set_pump, at=1000.0 + 3600 + 30)
+        check("a drain that ended while the agent was down is finished at once",
+              (until, timers, presses), (None, [], [1, 0]))
+
+        state, presses, set_pump = opened(pump=False)
+        restart()
+        until, timers = restored(state, set_pump,
+                                 at=1000.0 + 3600 + DP.RESTORE_LATE_S + 60)
+        check("one that ended long before leaves the pump alone: it may be "
+              "somebody else's by now",
+              (until, presses, DP.owner()["drain"]), (None, [1], None))
+
+        with open(path, "w") as f:
+            json.dump({"drain": "d9", "owner": "d9", "by": "x",
+                       "until": 1000.0 + 10 * 3600}, f)
+        restart()
+        until, timers = restored({"on": True}, lambda v: (200, "Ok"), at=1000.0)
+        check("an end further ahead than any drain runs is not believed",
+              (until, timers, DP.active()["drain"]), (None, [], None))
+
+        with open(path, "w") as f:
+            f.write("{not json")
+        restart()
+        check("an unreadable file restores nothing and does not raise",
+              restored({"on": True}, lambda v: (200, "Ok"), at=1000.0), (None, []))
+
+        import time as _t
+        from .. import agent, havalve
+        havalve.restored(None)
+        with open(path, "w") as f:
+            json.dump({"drain": "d3", "owner": None, "by": "owner",
+                       "until": _t.time() + 600}, f)
+        restart()
+        timers = []
+        at = agent.restore_drain(Guard(), path=path,
+                                 later=lambda delay, fn: timers.append(fn))
+        check("the agent's restore puts the drain back on poolhound local's card",
+              (havalve.open_until(), len(timers)), (at, 1))
+        havalve.restored(None)
+    finally:
+        DP.STATE = None
+        DP._reset()
+
+
+def t_the_watcher_hands_a_stopped_pump_to_the_drain():
+    """agent.drain_watch: only a pump going OFF, only while a drain is open,
+    and on its own thread."""
+    from .. import agent, drainpump as DP
+    print("\n  water — the watcher tells the drain when the pump stops")
+    started = []
+    hook = agent.drain_watch(runner=None, guard=None, start=started.append)
+    DP._reset()
+    hook([("pump", "0")])
+    check("no drain open: nothing is started", started, [])
+    with DP._LOCK:
+        DP._begin({"id": "d1", "value": 60, "by": "owner"}, lambda: 0.0)
+    hook([("pump", "1")])
+    hook([("spa", "0")])
+    check("a pump going on, or another circuit, starts nothing", started, [])
+    hook([("pump", "0"), ("spa", "0")])
+    check("the pump going off during a drain is handed over", len(started), 1)
     DP._reset()
 
 
@@ -1131,6 +1408,44 @@ def _register():
         (t_a_drain_runs_a_stopped_pump_and_puts_it_back,
          _dp("        if seen != now_n:", "        if False:"),
          "a pump somebody switched since stopped by the drain's end"),
+        (t_a_pump_stopped_mid_drain_is_started_again_or_the_drain_closed,
+         _dp('            _ACTIVE["restarted"] = True', '            pass'),
+         "a person at the wall stopping the pump fought for as long as the drain runs"),
+        (t_a_pump_stopped_mid_drain_is_started_again_or_the_drain_closed,
+         _dp('        if _SWITCHES["n"] != a["switches"]:', '        if False:'),
+         "a pump poolhound switched off on purpose started again by the drain"),
+        (t_a_pump_stopped_mid_drain_is_started_again_or_the_drain_closed,
+         _dp("    result = valve(cmd, after_shut)", "    result = valve(cmd, None)"),
+         "a drain that found the pump running never stopping the pump it restarted"),
+        (t_a_drain_survives_an_agent_restart,
+         _dp('                   switches=_SWITCHES["n"], restarted=False)\n    _persist()',
+             '                   switches=_SWITCHES["n"], restarted=False)'),
+         "an open drain kept only in memory, forgotten by every deploy"),
+        (t_a_drain_survives_an_agent_restart,
+         _dp("        later(left, end)", "        pass"),
+         "a restored drain whose end nobody re-armed, leaving its pump on"),
+        (t_a_drain_survives_an_agent_restart,
+         _dp('                           restarted=bool(saved.get("restarted")))',
+             '                           restarted=False)'),
+         "a restart handing the drain a second restart of a pump stopped at the wall"),
+        (t_a_drain_survives_an_agent_restart,
+         _dp("        if owner and -left > RESTORE_LATE_S:", "        if False:"),
+         "a pump stopped on restore long after the drain ended, when it is not the drain's"),
+        (t_a_drain_survives_an_agent_restart,
+         _dp("        if until is not None and until > now + C.DRAIN_MAX_MIN * 60 + 60:",
+             "        if False:"),
+         "a drain end from a clock that went backwards believed"),
+        (t_a_drain_survives_an_agent_restart,
+         lambda: __import__("poolhound.checks.structure", fromlist=["x"])._break_live_code(
+             "poolhound/agent.py", "poolhound.agent",
+             "            havalve.restored(until)", "            pass"),
+         "poolhound local's card blind to a drain restored after a restart"),
+        (t_the_watcher_hands_a_stopped_pump_to_the_drain,
+         lambda: __import__("poolhound.checks.structure", fromlist=["x"])._break_live_code(
+             "poolhound/agent.py", "poolhound.agent",
+             '        if ("pump", "0") not in pairs or not drainpump.active().get("drain"):',
+             '        if True:'),
+         "the panel stopping the pump mid-drain never reaching the drain"),
         (t_a_drain_command_is_whole_minutes_and_bounded,
          _cm("        if m != int(m) or not 0 <= m <= DRAIN_MAX_MIN:", "        if False:"),
          "a drain longer than its cap, or a fraction of a minute, accepted"),
@@ -1195,7 +1510,7 @@ def _register():
          _w("    if not _HA_WORD.fullmatch(ha):", "    if False:"),
          "arbitrary text from the Pi kept in the status"),
         (t_a_held_counter_is_not_water_flowing,
-         _w("and g != (0.0 if prev is None else prev) and g > 0:", "and g > 0:"),
+         _w("        while run and held is not None and run[0] == held:", "        while False:"),
          "a held counter re-reported read as a drain in progress"),
         (t_the_valve_opening_is_dated_by_its_first_open_row,
          _w("            since = since or t", "            since = t"),
@@ -1219,10 +1534,18 @@ def _register():
          _wa("        if told and now - told < p[\"remind\"] and not force:",
              "        if told and not force:"),
          "a drain still open never said again"),
-        (t_an_open_valve_with_nothing_counted_is_said,
-         _w("                not counted_since(rows, \"drain\", since):",
-            "                False:"),
-         "an open valve with nothing counted taken as a drain"),
+        (t_a_drain_is_judged_uncounted_only_after_it_shuts,
+         _w("        if gal is None and now - c >= dt.timedelta(minutes=NO_COUNT_AFTER_CLOSE_MIN):",
+            "        if gal is None:"),
+         "a drain called uncounted the moment it shut"),
+        (t_a_drain_is_judged_uncounted_only_after_it_shuts,
+         _w("        if gal is None and now - c >= dt.timedelta(minutes=NO_COUNT_AFTER_CLOSE_MIN):",
+            "        if now - c >= dt.timedelta(minutes=NO_COUNT_AFTER_CLOSE_MIN):"),
+         "a drain the meter counted called uncounted"),
+        (t_a_late_total_is_the_run_it_belongs_to,
+         _w("if o <= t and (nxt is None or t < nxt)]",
+            "if o <= t <= c + dt.timedelta(minutes=10)]"),
+         "a run's total that arrived late dropped"),
         (t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is,
          _w("    if agent_ok and got and now - got >= dt.timedelta(hours=READER_STALE_H):",
             "    if agent_ok and got and now - got >= dt.timedelta(0):"),
