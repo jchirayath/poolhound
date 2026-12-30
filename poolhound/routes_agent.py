@@ -55,7 +55,25 @@ def meter(h, body):
     # Off Home Assistant on the Pi (docs/WATER-METERS.md). Nothing here
     # renders: Phase 1 stores, and nothing on either page reads meters.csv yet.
     from . import water
-    return water.ingest(body, config.load())
+    cfg = config.load()
+    res, err = water.ingest(body, cfg)
+    if res is not None:
+        res["local_drain_min"] = _rain_allowance(cfg)
+    return res, err
+
+
+def _rain_allowance(cfg):
+    """water.rain_allowance_min() over the stored rain; 0 if it cannot be read.
+
+    Never fails the push: the readings are already stored, and 0 leaves the
+    Pi on its own floor, the cautious direction."""
+    from . import pool_shape, render as R, water
+    try:
+        sg = water.suggestion(R.rows("weather.csv"), R.rows(water.FILE), cfg,
+                              pool_shape.load(cfg))
+        return water.rain_allowance_min(sg)
+    except Exception:                                    # noqa: BLE001
+        return 0
 
 
 def ack(h, body):

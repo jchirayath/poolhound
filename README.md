@@ -2722,8 +2722,8 @@ with `[meters] drain_gpm` standing in only until the first one.
 ### Opening the drain from the Control tab
 
 The Control tab's **Pool drain** card opens the valve for a whole number of
-minutes, up to `commands.DRAIN_MAX_MIN` a run — deliberately under the
-two-hour alert for a drain left open, so a run the product offers cannot
+minutes, up to `commands.DRAIN_MAX_MIN` (480) a run — a storm's worth;
+the alert asks whether the valve outlived the run it was asked for, so a run the product offers cannot
 raise the product's own alarm. It is **admin only**: `/api/control` needs
 `operate`, and `access.ACTION_NEEDS` raises this one action, checked on the
 server; the card dims its buttons for anybody else and says why. Otherwise a
@@ -2804,9 +2804,13 @@ heavy_rain_in` the watchdog says it once by email as well.
 reports nothing at all, overnight and longer, so "has not reported" is the
 ordinary case and cannot be an alarm:
 
-- **the drain valve open longer than `water.DRAIN_OPEN_H`** — critical, and
-  reminded hourly, because an open drain empties the pool;
-- **the valve open and the drain meter counting nothing** ten minutes in;
+- **the drain valve open past its run** — `water.OVERRUN_MIN` after the end
+  the Pi pushed for the run it opened, or past the ceiling (`DRAIN_MAX_MIN`
+  plus that grace) for a run with no known end — critical, and reminded
+  hourly, because an open drain empties the pool;
+- **the last drain with no count from the drain meter**, half an hour after
+  the valve shut: the meter's reports can arrive hours late, and opening it
+  in the Smart Life app fetches them;
 - **the meters not being read** — no push from the Pi for hours while its
   panel samples still arrive;
 - **the Pi unable to reach Home Assistant**, or Home Assistant unable to see

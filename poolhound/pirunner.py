@@ -70,6 +70,13 @@ WAKE_S = 5
 # restarting -- every deploy, every watchdog kill -- does not hand the day's
 # minutes back; tmpfs, because nothing writes to this Pi's card. A file that
 # is there and cannot be read refuses the open: a cap read as zero is no cap.
+# THE FLOOR, AND THE RAIN ABOVE IT: past these minutes the page may drain what
+# the server says the rain since the last drain warrants (water.
+# rain_allowance_min, through hameters), and the day keeps the largest figure
+# it was told -- a drain resets "since the last drain", and must not shrink
+# the day it was opened on. The rain is ended days only, so a storm counts
+# from the day after it falls: the household chose 240 here on 2026-12-29
+# knowing that, with the app, signed in, uncapped for the day of a storm.
 LOCAL_DRAIN_DAY_MIN = 240
 _LOCAL_DRAIN_DAY_LOCK = threading.Lock()
 LOCAL_DRAIN_STATE = os.path.join("/run/poolhound" if os.path.isdir("/run") else "/tmp/poolhound",
@@ -77,23 +84,44 @@ LOCAL_DRAIN_STATE = os.path.join("/run/poolhound" if os.path.isdir("/run") else 
 
 
 def _drain_day_read(path):
-    """(day, minutes); ("", 0) when there is no file. Raises if it is unreadable."""
+    """(day, minutes used, minutes allowed); ("", 0, 0) when there is no file.
+    Raises if it is unreadable. A file from before the allowance has none."""
     if not os.path.exists(path):
-        return "", 0
+        return "", 0, 0
     with open(path, encoding="utf-8") as f:
         d = json.load(f)
-    day, used = str(d["day"]), int(d["minutes"])
-    if used < 0:
+    day, used, allow = str(d["day"]), int(d["minutes"]), int(d.get("allow") or 0)
+    if used < 0 or allow < 0:
         raise ValueError("negative minutes")
-    return day, used
+    return day, used, allow
 
 
-def _drain_day_write(path, day, used):
+def _drain_day_write(path, day, used, allow=0):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"day": day, "minutes": used}, f)
+        json.dump({"day": day, "minutes": used, "allow": allow}, f)
     os.replace(tmp, path)
+
+
+def drain_day_now(path=None, now=None):
+    """(minutes allowed today, minutes asked for today) for the page; None if
+    the day file cannot be read, which the open itself then refuses."""
+    today = (now or dt.datetime.now()).date().isoformat()
+    try:
+        with _LOCAL_DRAIN_DAY_LOCK:
+            day, used, allow = _drain_day_read(path or LOCAL_DRAIN_STATE)
+    except Exception:                                    # noqa: BLE001
+        return None
+    return drain_day_allowed(today, day, allow), (used if day == today else 0)
+
+
+def drain_day_allowed(day, saved_day, saved_allow):
+    """The day's cap: the floor, or the largest rain figure heard that day."""
+    from . import hameters
+    heard = hameters.rain_allowance(day)
+    kept = saved_allow if saved_day == day else 0
+    return max(LOCAL_DRAIN_DAY_MIN, heard, kept)
 SETTLE_S = 14
 SETTLE_SLOW_S = 45
 SETPOINT_SETTLE_S = 20
@@ -605,20 +633,24 @@ class Runner:
             # Not self.lock: that one is held through a whole press.
             with _LOCAL_DRAIN_DAY_LOCK:
                 try:
-                    day, used = _drain_day_read(path)
+                    day, used, allow = _drain_day_read(path)
                 except Exception as e:                        # noqa: BLE001
                     return None, (f"the Pi cannot read today's drain minutes "
                                   f"({type(e).__name__}), so poolhound local will not open "
                                   "the drain. The poolhound app can, signed in as an admin.")
+                cap = drain_day_allowed(today, day, allow)
                 used = used if day == today else 0
-                if used + cmd["value"] > LOCAL_DRAIN_DAY_MIN:
-                    left = max(0, LOCAL_DRAIN_DAY_MIN - used)
-                    return None, (f"poolhound local drains at most {LOCAL_DRAIN_DAY_MIN} "
-                                  f"minutes a day, and {used} have been asked for today"
+                if used + cmd["value"] > cap:
+                    left = max(0, cap - used)
+                    rain = (" (more than its usual "
+                            f"{LOCAL_DRAIN_DAY_MIN}, for the rain since the last drain)"
+                            if cap > LOCAL_DRAIN_DAY_MIN else "")
+                    return None, (f"poolhound local drains at most {cap} minutes today{rain}, "
+                                  f"and {used} have been asked for"
                                   + (f": at most {left} more" if left else "")
                                   + ". The poolhound app can open it, signed in as an admin.")
                 try:
-                    _drain_day_write(path, today, used + cmd["value"])
+                    _drain_day_write(path, today, used + cmd["value"], cap)
                 except Exception as e:                        # noqa: BLE001
                     return None, (f"the Pi cannot record today's drain minutes "
                                   f"({type(e).__name__}), so poolhound local will not open "
@@ -633,9 +665,9 @@ class Runner:
         path = getattr(self, "drain_state", LOCAL_DRAIN_STATE)
         with _LOCAL_DRAIN_DAY_LOCK:
             try:
-                day, used = _drain_day_read(path)
+                day, used, allow = _drain_day_read(path)
                 if day == cmd["_day"]:
-                    _drain_day_write(path, day, max(0, used - cmd["value"]))
+                    _drain_day_write(path, day, max(0, used - cmd["value"]), allow)
             except Exception:                                 # noqa: BLE001
                 pass                  # kept charged: the cautious direction
 

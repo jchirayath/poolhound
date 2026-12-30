@@ -215,16 +215,20 @@ ACTIONS = ("set", "setpoint", "all_off", "resync", "program", "heat", "cron", "d
 # itself on time with the Pi, Home Assistant and the server all gone -- the
 # agent never opens it without that timer read back first.
 #
-# DRAIN_MAX_MIN is under water.DRAIN_OPEN_H on purpose. The drain-open alert
-# fires past two hours, and the meter reader sees the close up to five
-# minutes late, so a run the product itself offers must never be long enough
-# to raise the alarm the product raises about runs left open.
+# DRAIN_MAX_MIN IS A STORM'S WORTH, NOT A SAFE ONE. It was 110, kept under a
+# two-hour drain-open alarm, and a storm on 2026-12-29 needed a press every
+# 110 minutes with the critical alarm firing regardless. The time was never
+# the risk: a valve that does not shut is, and the alarm now asks THAT -- is
+# it open past the run it was asked for (water.problems, OVERRUN_MIN) -- with
+# this ceiling as the backstop for a run whose length nobody knows. The
+# valve's own timer takes up to 86400 s, so 480 minutes is ours, not its.
 DRAIN_DEVICE = "Drain_Valve"
 DRAIN_LABEL = "Pool drain"
-DRAIN_MAX_MIN = 110
+DRAIN_MAX_MIN = 480
 # What the Minutes box starts at, on both pages, when nothing better is known
-# (the portal prefers the rain-based suggestion when it has one).
-DRAIN_DEFAULT_MIN = DRAIN_MAX_MIN
+# (the portal prefers the rain-based suggestion when it has one). Not the
+# ceiling: an eight-hour drain should be asked for, never the default.
+DRAIN_DEFAULT_MIN = 110
 DRAIN_COOLDOWN_S = 30
 
 # THE HEATERS' OWN SWITCH. A heater is two things on this panel, and the PDA's

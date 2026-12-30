@@ -201,6 +201,13 @@ def ingest(body, cfg, now=None):
     data = config.data_dir(cfg)
     path = os.path.join(data, FILE)
     stored, refused, kept = 0, [], {}
+    until = _drain_until(body.get("drain_until"), now)
+    if until is None:
+        # KEPT FROM THE LAST PUSH THAT HAD ONE. The Pi forgets its drain when
+        # the run's timer fires, which is the moment a valve that does not
+        # shut needs the end remembered; asked_until() decides whether an end
+        # belongs to the opening being judged.
+        until = (status(cfg, data) or {}).get("drain_until")
     with locking.exclusive(data, LOCK):
         tail = _tail(path)
         seen = {(r["role"], r["ts"], r["raw"]) for r in tail}
@@ -240,8 +247,30 @@ def ingest(body, cfg, now=None):
                              # Whether the Pi can open the drain. A boolean
                              # and nothing else: the page offers the buttons
                              # on it, and the agent refuses regardless.
-                             "control": body.get("control") is True})
+                             "control": body.get("control") is True,
+                             "drain_until": until})
     return {"stored": stored, "refused": refused}, None
+
+
+_OFFSET_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:[+-]\d\d:?\d\d|Z)")
+
+
+def _drain_until(raw, now):
+    """The end of the drain the Pi opened, as an ISO stamp, or None.
+
+    A stamp with its offset, no older than a day and no further ahead than
+    the longest run: anything else is not believed, and the ceiling stands.
+    """
+    from .commands import DRAIN_MAX_MIN
+    if not isinstance(raw, str) or not _OFFSET_STAMP.fullmatch(raw):
+        return None
+    t = when(raw)                         # local, naive, as every reading is
+    if not t:
+        return None
+    n = now.astimezone().replace(tzinfo=None) if now.tzinfo else now
+    if not n - dt.timedelta(days=1) <= t <= n + dt.timedelta(minutes=DRAIN_MAX_MIN + 60):
+        return None
+    return raw
 
 
 def _write_status(data, st):
@@ -290,11 +319,43 @@ def valve_open_since(rows):
 # (`after`), how often it is said again while it lasts (`remind`), and the
 # words. watch.py keeps when each one began; this module never sends.
 
-# An open drain empties the pool at about 190 gallons an hour (the drain was
-# calibrated on 2026-12-22 at 12.0 L/min), so two hours is about 380 gallons,
-# an inch or so off the top. Past that, somebody should know: the household
-# asked for two hours on 2026-12-22. `[meters] drain_open_h` changes it.
-DRAIN_OPEN_H = 2.0
+# A DRAIN IS ALARMED FOR NOT SHUTTING, NOT FOR BEING LONG. An open drain
+# empties the pool at about 190 gallons an hour (12.0 L/min, calibrated on
+# 2026-12-22), and it was alarmed at two hours until a storm on 2026-12-29
+# needed hours of draining and the critical alarm fired on every run asked
+# for. The fault is a valve that outlives its run: the Pi pushes when the run
+# it opened ends (`drain_until`), and OVERRUN_MIN past that, still open, is
+# said. A run with no known end -- opened from Smart Life, or a Pi that has
+# forgotten -- is said past the longest run the product offers, plus the same
+# grace. `[meters] drain_open_h` replaces that ceiling.
+OVERRUN_MIN = 10
+DRAIN_OPEN_H = None          # the ceiling, in hours; None is DRAIN_MAX_MIN + OVERRUN_MIN
+
+
+def ceiling_h(open_h=None):
+    """Hours open past which any drain is said, whatever it was asked for."""
+    if open_h:
+        return float(open_h)
+    from .commands import DRAIN_MAX_MIN
+    return (DRAIN_MAX_MIN + OVERRUN_MIN) / 60
+
+
+def asked_until(st, since):
+    """When the run that opened at `since` was asked to end, if the Pi said.
+
+    Only an end that can belong to this opening counts: after it, and no
+    further on than the longest run. An end from an earlier drain is before
+    this one opened; one further ahead is a clock that moved.
+    """
+    from .commands import DRAIN_MAX_MIN
+    u = when(str((st or {}).get("drain_until") or ""))
+    if not u or not since:
+        return None
+    if since < u <= since + dt.timedelta(minutes=DRAIN_MAX_MIN + OVERRUN_MIN):
+        return u
+    return None
+
+
 # A drain is judged once it has SHUT, never while it is open. MEASURED
 # 2026-12-28/29: the meter's reports can reach Home Assistant hours late --
 # after a restart of it, or when somebody opens the meter in the Smart Life
@@ -323,19 +384,31 @@ def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True):
     since = valve_open_since(rows)
     if since:
         open_for = now - since
-        if open_for >= dt.timedelta(hours=open_h):
+        hrs = open_for.total_seconds() / 3600
+        grace = dt.timedelta(minutes=OVERRUN_MIN)
+        end = asked_until(st, since)
+        alert = None
+        if end and now >= end + grace:
+            asked = (end - since).total_seconds() / 60
+            alert = (f"The drain valve is still open past its {asked:.0f}-minute run",
+                     f"Open since {since.strftime('%-d %b %H:%M')}, due shut "
+                     f"{end.strftime('%H:%M')}")
+        elif open_for >= dt.timedelta(hours=ceiling_h(open_h)):
+            alert = (f"The drain valve has been open {hrs:.1f} hours",
+                     f"Open since {since.strftime('%-d %b %H:%M')}")
+        if alert:
             out["drain_open"] = {
                 "after": dt.timedelta(0), "remind": H, "severity": "critical",
                 "urgent": True, "group": None,
-                "title": f"The drain valve has been open {open_for.total_seconds() / 3600:.1f} hours",
-                "subtitle": f"Open since {since.strftime('%-d %b %H:%M')}",
+                "title": alert[0], "subtitle": alert[1],
                 "message": ("An open drain lowers the pool by roughly 190 gallons an "
-                            "hour. If this is a long drain you meant, it can be left; "
-                            "if not, press Close it now on the Control tab's Pool drain "
-                            "card, or close it from Smart Life. The valve shuts "
-                            "itself after its own set duration, so one open this long "
-                            "is either set for a long drain or not shutting."),
-}
+                            "hour, and this one has outlived the run it was opened "
+                            "for, or is longer than any run poolhound offers. Press "
+                            "Close it now on the Control tab's Pool drain card, or "
+                            "close it from Smart Life. The valve shuts itself on its "
+                            "own timer, so one still open now is either set for a "
+                            "longer drain than poolhound knows of, or not shutting."),
+            }
     runs = drain_runs(rows)
     if runs:
         o, c, gal = runs[-1]
@@ -605,6 +678,21 @@ def suggestion(weather, rows, cfg=None, shape=None, now=None):
             out["minutes"] = mins
             out["runs"] = math.ceil(mins / DRAIN_MAX_MIN)
     return out
+
+
+# POOLHOUND LOCAL'S DAY GROWS WITH THE RAIN. The page needs no sign-in, so its
+# drain is capped per day on the Pi (pirunner.LOCAL_DRAIN_DAY_MIN); past that
+# floor it may drain what the rain since the last drain calls for, with this
+# much to spare -- the rain is an estimate, and the least the rain added.
+# Sent to the Pi in the answer to every meter push; the Pi keeps the day's
+# largest, since a drain resets "since the last drain" to nothing.
+RAIN_MARGIN_MIN = 60
+
+
+def rain_allowance_min(sg):
+    """Minutes of draining the measured rain warrants, 0 when it warrants none."""
+    m = sg.get("minutes") if sg.get("worth_it") else None
+    return int(m) + RAIN_MARGIN_MIN if m else 0
 
 
 def drain_words(sg):

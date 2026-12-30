@@ -345,7 +345,7 @@ The agent reads it like a meter and pushes it in the same rows, as role
   were metered. The rate drifts a little with the water level above the
   outlet, so the scatter of the calibrations is kept beside it, and a fallback
   is offered only once three drains agree within 10%.
-- **A safety alert.** A drain valve open longer than `DRAIN_OPEN_H`, or
+- **A safety alert.** A drain valve open past its run (`OVERRUN_MIN`), or
   open in a pool whose level should not be falling, is the one water event
   that can do damage in an afternoon. The valve shuts itself after its
   configured duration; the alert covers that setting being changed, or the
@@ -379,15 +379,27 @@ it": the household wants to drain after heavy rain from the Control tab, and
 to be told how long for. There is no schedule; a drain is a press.
 
 **The command.** `drain` in `commands.py`, on device `Drain_Valve`, with a
-number of whole minutes, 1 to `DRAIN_MAX_MIN` (110), or 0 to close. **Admin
+number of whole minutes, 1 to `DRAIN_MAX_MIN` (480), or 0 to close. **Admin
 only**, decided by the household on 2026-12-22: `/api/control` is `operate`,
 and `access.ACTION_NEEDS` raises this one action to `admin`, checked on the
 server; the card dims its buttons for anybody else and says why. Otherwise it is
 the ordinary command path: `audit.csv`, the rate limit,
 the Pi's Guard (a 30 s cooldown on an open, none on a close), validated again
-on the Pi. Not a scene step and not schedulable. 110 minutes is under
-`DRAIN_OPEN_H`: the meter reader sees a close up to five minutes late, and a
-run the product offers must not raise the product's own drain-open alarm.
+on the Pi. Not a scene step and not schedulable. **480 minutes since
+2026-12-29**, when a storm needed hours of draining: it was 110, under a
+two-hour drain-open alarm, and a storm meant a press every 110 minutes with
+the critical alarm firing anyway. The alarm now asks whether the valve
+outlived its run (see Alerts), so the run length is free to be a storm's.
+The valve's own timer takes up to 86400 s.
+
+**poolhound local's day** is `pirunner.LOCAL_DRAIN_DAY_MIN` (240) minutes,
+or what the rain since the last drain warrants
+(`water.rain_allowance_min`: the suggestion plus `RAIN_MARGIN_MIN`) if that
+is more. The server says the rain figure in its answer to every meter push;
+the Pi keeps the day's largest, because a drain resets "since the last
+drain". The rain is ended days only, so a storm raises the cap from the day
+after it falls; the household chose that on 2026-12-29, with the app,
+signed in as an admin, uncapped.
 
 **On the Pi, `havalve.py`, opt-in.** Only when `POOLHOUND_VALVE_DRAIN_TIMER`
 names the valve's run timer (`number.<valve>_watering_duration` here);
@@ -569,7 +581,13 @@ logged `filter` task is left out unless the filter is a cartridge.
     (`drain_runs`); counting is still a change in the figure, because the
     counter holds the last run and a reload re-reports it.
 - **A battery below 20%**: critical for the valve, a notice for a meter.
-- **The drain valve has been open too long**: open longer than `DRAIN_OPEN_H` (2 hours, about 380 gallons).
+- **The drain valve is still open past its run**: `OVERRUN_MIN` (10) after
+  the end the Pi pushed for the run it opened (`drain_until`, kept by the
+  server, since the Pi forgets the drain the moment its timer fires -- the
+  moment a valve that does not shut needs it remembered); or, for a run with
+  no known end (opened from Smart Life), past `DRAIN_MAX_MIN` plus that grace.
+  `[meters] drain_open_h` replaces the ceiling. It was a flat two hours until
+  2026-12-29, which alarmed every storm drain somebody asked for.
   This is the alert that matters most, because an open drain empties the pool.
 - **The drain valve's battery is low**, below 20%.
 - **The fill has run for hours**: a run open longer than `FILL_STUCK_H` is a
@@ -594,10 +612,10 @@ logged `filter` task is left out unless the filter is a cartridge.
   else, and a test holds it to that. Opening the drain is a separate client
   (`havalve.py`), opt-in, with three calls pinned to two configured entities,
   and the valve's own timer set and read back before any open.
-- **An admin can now drain the pool** from the page, up to 110 minutes a run,
-  about 350 gallons; `operate` cannot (`access.ACTION_NEEDS`). It is audited
-  by name, the 30 s cooldown and the rate limit bound a burst, and every run
-  past two hours is alerted.
+- **An admin can now drain the pool** from the page, up to 480 minutes a run,
+  about 1,500 gallons; `operate` cannot (`access.ACTION_NEEDS`). It is audited
+  by name, the 30 s cooldown and the rate limit bound a burst, and a valve
+  open past its run, or past eight hours, is alerted.
 - The new route is agent-only and validated before anything is appended.
   `docs/THREAT_MODEL.md` gains one abuse case: a stolen agent token can now
   also write false water readings. Same blast radius as false panel samples,
@@ -650,7 +668,7 @@ Each rule gets a selftest case and a breaker that proves it fires
 - A fallback drain sized from minutes open is stored as an estimate, is
   refused until three calibrations agree within 10%, and never enters a fit
   as metered.
-- The drain-open alert fires past `DRAIN_OPEN_H`.
+- The drain-open alert fires `OVERRUN_MIN` past the run's end, or past the ceiling.
 - The agent's Home Assistant client can send nothing but a GET of a state.
 
 ## Open questions

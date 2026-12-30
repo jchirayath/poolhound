@@ -1143,10 +1143,11 @@ def drive_drain(sync_playwright, site, port):
                   card()["msg"], "Pool drain open for 30 min — open, and its own timer "
                                  "shuts it in 30 min")
             n = len(sent)
-            pg.fill("#drain-min", "500")
+            from poolhound.commands import DRAIN_MAX_MIN
+            pg.fill("#drain-min", str(DRAIN_MAX_MIN + 1))
             pg.click("#drain-open")
             check("a run past the cap is refused before it is sent",
-                  (len(sent) == n, "1 to 110" in card()["msg"]), (True, True))
+                  (len(sent) == n, f"1 to {DRAIN_MAX_MIN}" in card()["msg"]), (True, True))
             pg.click("#drain-close")
             _settle(pg, "() => document.getElementById('drain-msg').textContent.includes('closed')")
             check("close is the drain at 0", sent[-1:],

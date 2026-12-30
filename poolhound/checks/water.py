@@ -400,21 +400,29 @@ def _run_watch(rows, status, now, st, agent_ok=True):
     return [k["title"] for k in told]
 
 
+def _until(at):
+    return at.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
 def t_a_drain_left_open_is_said_at_once_and_again_hourly():
     """The alarm that matters most: an open drain empties the pool.
 
-    Said as soon as the valve has been open DRAIN_OPEN_H, urgently, again
-    every hour while it stays open, and closed with one line when it shuts.
+    A valve with no known end is said past the ceiling -- the longest run
+    poolhound offers, plus OVERRUN_MIN -- urgently, again every hour while it
+    stays open, and closed with one line when it shuts.
     """
-    from .. import water
+    from .. import commands as C, water
     print("\n  water — the drain left open")
     rows = [_valve(T0, "open"), _drain(T0 + dt.timedelta(minutes=1), 3)]
     st = {}
-    now = T0 + dt.timedelta(hours=1)
-    check("an hour open is a drain, not an alarm", _run_watch(rows, _fresh(now), now, st), [])
     now = T0 + dt.timedelta(hours=2, minutes=5)
+    check("two hours open is a drain, not an alarm", _run_watch(rows, _fresh(now), now, st), [])
+    ceil = dt.timedelta(minutes=C.DRAIN_MAX_MIN + water.OVERRUN_MIN)
+    now = T0 + ceil - dt.timedelta(minutes=1)
+    check("nor a minute short of the ceiling", _run_watch(rows, _fresh(now), now, st), [])
+    now = T0 + ceil + dt.timedelta(minutes=1)
     said = _run_watch(rows, _fresh(now), now, st)
-    check("past two hours it is said", said, ["The drain valve has been open 2.1 hours"])
+    check("past the ceiling it is said", said, ["The drain valve has been open 8.2 hours"])
     p = water.problems(rows, _fresh(now), now)["drain_open"]
     check("critical and urgent", (p["severity"], p["urgent"]), ("critical", True))
     now += dt.timedelta(minutes=30)
@@ -427,6 +435,142 @@ def t_a_drain_left_open_is_said_at_once_and_again_hourly():
     check("and once when it shuts", _run_watch(rows, _fresh(now), now, st),
           ["The drain valve is shut"])
     check("and never again", _run_watch(rows, _fresh(now), now, st), [])
+    check("a setting replaces the ceiling",
+          "drain_open" in water.problems(rows[:2], _fresh(T0), T0 + dt.timedelta(hours=3),
+                                         open_h=2.5), True)
+
+
+def t_a_valve_that_outlives_its_run_is_said():
+    """A drain asked for six hours is not a fault at five; at 6 h 10 it is.
+
+    2026-12-29: a storm needed hours of draining, and a flat two-hour alarm
+    fired on every run asked for. What the alarm is for is a valve that does
+    not shut, and the Pi says when the run it opened ends.
+    """
+    from .. import water
+    print("\n  water — a valve past its run")
+    rows = [_valve(T0, "open")]
+    end = T0 + dt.timedelta(hours=6)
+    st = lambda now: _fresh(now, drain_until=_until(end))
+    now = T0 + dt.timedelta(hours=5)
+    check("five hours into a six-hour run: nothing",
+          "drain_open" in water.problems(rows, st(now), now), False)
+    now = end + dt.timedelta(minutes=water.OVERRUN_MIN - 1)
+    check("just inside the grace: nothing",
+          "drain_open" in water.problems(rows, st(now), now), False)
+    now = end + dt.timedelta(minutes=water.OVERRUN_MIN + 1)
+    got = water.problems(rows, st(now), now)
+    check("past it: said, naming the run",
+          got.get("drain_open", {}).get("title"),
+          "The drain valve is still open past its 360-minute run")
+    short = T0 + dt.timedelta(minutes=30)
+    now = short + dt.timedelta(minutes=water.OVERRUN_MIN + 1)
+    check("a thirty-minute run overrunning is said long before any ceiling",
+          "drain_open" in water.problems(rows, _fresh(now, drain_until=_until(short)), now),
+          True)
+    old = T0 - dt.timedelta(hours=1)
+    now = T0 + dt.timedelta(hours=2)
+    check("an end from an earlier drain is not this run's",
+          "drain_open" in water.problems(rows, _fresh(now, drain_until=_until(old)), now),
+          False)
+
+
+def t_the_server_remembers_the_run_the_pi_forgot():
+    """The Pi forgets its drain when the run's timer fires -- the moment a
+    valve that did not shut needs the end remembered. The server keeps it."""
+    from .. import water
+    print("\n  water — the run's end, kept")
+    with _data() as (d, cfg):
+        end = NOW + dt.timedelta(hours=2)
+        stamp_ = end.astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+        water.ingest({"ha": "ok", "readings": [], "drain_until": stamp_}, cfg, now=NOW)
+        check("the end the Pi pushed is kept", water.status(cfg)["drain_until"], stamp_)
+        water.ingest({"ha": "ok", "readings": []}, cfg, now=NOW + dt.timedelta(hours=3))
+        check("and kept when the next push has none", water.status(cfg)["drain_until"], stamp_)
+        far = (NOW + dt.timedelta(days=3)).astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+        water.ingest({"ha": "ok", "readings": [], "drain_until": far}, cfg, now=NOW)
+        check("an end further off than any run is not believed",
+              water.status(cfg)["drain_until"], stamp_)
+        water.ingest({"ha": "ok", "readings": [], "drain_until": "tomorrow"}, cfg, now=NOW)
+        check("nor words", water.status(cfg)["drain_until"], stamp_)
+        water.ingest({"ha": "ok", "readings": [], "drain_until": "2026-12-22T21:00:00"},
+                     cfg, now=NOW)
+        check("nor a time with no offset", water.status(cfg)["drain_until"], stamp_)
+
+
+def t_the_rain_widens_poolhound_locals_day():
+    """Past its floor, the page may drain what the rain warrants, plus a margin.
+
+    The server says the figure in its answer to each meter push; the Pi keeps
+    the day's largest, because a drain resets "since the last drain" to
+    nothing and must not shrink the day it was opened on.
+    """
+    import os, tempfile
+    from .. import hameters, pirunner, water
+    print("\n  water — poolhound local's day and the rain")
+    check("rain worth a drain is its minutes plus the margin",
+          water.rain_allowance_min({"worth_it": True, "minutes": 300}),
+          300 + water.RAIN_MARGIN_MIN)
+    check("rain not worth one adds nothing",
+          water.rain_allowance_min({"worth_it": False, "minutes": None}), 0)
+    day = dt.datetime(2026, 12, 30, 9, 0)
+    today = day.date().isoformat()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "local-drain.json")
+
+            def runner():
+                x = pirunner.Runner.__new__(pirunner.Runner)
+                x.guard, x.drain_state = None, state
+                return x
+            hameters._heard_rain(420, today)
+            check("the rain raises the cap above the floor",
+                  pirunner.drain_day_allowed(today, "", 0), 420)
+            got = [runner().local_drain({"minutes": 200}, now=day)[0] is not None
+                   for _ in range(3)]
+            check("so three 200-minute runs stop at 420, not 240", got, [True, True, False])
+            hameters._heard_rain(0, today)
+            check("the server then saying 0, after the drain, does not shrink the day",
+                  runner().local_drain({"minutes": 20}, now=day)[0] is not None, True)
+            check("the page is told the day's cap and what is used",
+                  pirunner.drain_day_now(state, day), (420, 420))
+            hameters._heard_rain(600, "2026-12-29")
+            check("a figure heard yesterday is not today's",
+                  pirunner.drain_day_allowed(today, "", 0), pirunner.LOCAL_DRAIN_DAY_MIN)
+            hameters._heard_rain(10 ** 6, today)
+            check("a figure past a day of minutes is not believed",
+                  hameters.rain_allowance(today), 0)
+    finally:
+        hameters._RAIN.update(day="", minutes=0)
+
+
+def t_the_pi_pushes_the_end_of_the_drain_it_opened():
+    """While a drain the Pi opened runs, every push carries its end."""
+    from .. import drainpump, hameters
+    print("\n  water — the Pi says when its drain ends")
+    states = {"switch.drain_valve": ("on", "2026-12-22T20:00:00+00:00"),
+              "sensor.drain_meter_run": ("0", "2026-12-22T20:00:00+00:00"),
+              "sensor.drain_meter_battery": ("100", "2026-12-22T20:00:00+00:00")}
+
+    class HA:
+        def state(self, e):
+            return states[e]
+    pushed = []
+    r = hameters.Reader(HA(), ROLES, "L", push=lambda b: pushed.append(b) or {},
+                        log=lambda m: None)
+    try:
+        r.once()
+        check("no drain of its own: no end", "drain_until" in pushed[-1], False)
+        with drainpump._LOCK:
+            drainpump._ACTIVE.update(drain="x", until=1767225600.0)
+        r.once()
+        import re
+        check("a drain it opened: pushed at once, with its end, offset and all",
+              (len(pushed), bool(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}",
+                                              pushed[-1].get("drain_until", "")))),
+              (2, True))
+    finally:
+        drainpump._reset()
 
 
 def t_a_drain_is_judged_uncounted_only_after_it_shuts():
@@ -569,8 +713,8 @@ def t_the_meters_card_judges_the_reader_not_the_water():
 def t_a_drain_command_is_whole_minutes_and_bounded():
     """`drain` is minutes, 1 to DRAIN_MAX_MIN, or 0 to close, on the valve only.
 
-    Bounded under the two-hour alert on purpose: a run the product offers
-    must not be long enough to raise the product's own drain-open alarm.
+    Bounded under the drain-open ceiling: a run the product offers is never
+    long enough to raise the product's own alarm, unless it outlives itself.
     """
     from .. import commands as C, water
     print("\n  water — the drain command")
@@ -587,8 +731,8 @@ def t_a_drain_command_is_whole_minutes_and_bounded():
     check("a negative is refused", v(-5), "refused")
     check("True is not a minute", v(True), "refused")
     check("only the drain valve", v(10, device="Filter_Pump"), "refused")
-    check("the longest run is under the open-too-long alert",
-          C.DRAIN_MAX_MIN + 5 < water.DRAIN_OPEN_H * 60, True)
+    check("the longest run is under the open-too-long ceiling",
+          C.DRAIN_MAX_MIN < water.ceiling_h() * 60, True)
     check("a close is an OFF, so no cooldown holds it",
           (C.is_off({"action": "drain", "value": 0}),
            C.is_off({"action": "drain", "value": 10})), (True, False))
@@ -903,11 +1047,11 @@ def t_rain_since_the_last_drain_becomes_minutes():
           (sg["rain_in"], sg["evap_in"], sg["net_in"]), (1.1, 0.1, 1.0))
     check("an inch over 600 sq ft", sg["gallons"], 374)
     check("at 3.17 gal/min, to the next five minutes", sg["minutes"], 120)
-    check("which is two runs, because a run is capped",
-          (sg["runs"], C.DRAIN_MAX_MIN < 120), (2, True))
+    check("which is one run, since a run is a storm's worth",
+          (sg["runs"], C.DRAIN_MAX_MIN >= 120), (1, True))
     check("and heavy enough to say by email", sg["heavy"], True)
     check("said in words",
-          water.drain_words(sg).endswith("as 2 runs of up to 110 min."), True)
+          water.drain_words(sg).endswith("Drain for about 120 min."), True)
     dry = water.suggestion([_w_row("2026-12-21", 0.1, 0.05)], [], cfg, None, now)
     check("a damp day is not worth a drain", (dry["worth_it"], dry["minutes"]), (False, None))
     noarea = water.suggestion(weather, drained, {}, None, now)
@@ -1373,7 +1517,7 @@ def _dp_cap():
     from .structure import _break_live_code
     return lambda: _break_live_code(
         "poolhound/pirunner.py", "poolhound.pirunner",
-        "                if used + cmd[\"value\"] > LOCAL_DRAIN_DAY_MIN:",
+        "                if used + cmd[\"value\"] > cap:",
         "                if False:")
 
 def _dp_view():
@@ -1381,6 +1525,12 @@ def _dp_view():
     return lambda: _break_live_code(
         "poolhound/agent.py", "poolhound.agent",
         '    until = havalve.open_until()', '    until = None')
+
+def _pr(needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code("poolhound/pirunner.py", "poolhound.pirunner",
+                                    needle, replacement)
+
 
 def _dp(needle, replacement):
     from .structure import _break_live_code
@@ -1527,9 +1677,27 @@ def _register():
             "        due = fp != self.last"),
          "the hourly push that says the reader is alive, dropped"),
         (t_a_drain_left_open_is_said_at_once_and_again_hourly,
-         _w("        if open_for >= dt.timedelta(hours=open_h):",
-            "        if open_for >= dt.timedelta(hours=open_h * 8):"),
+         _w("        elif open_for >= dt.timedelta(hours=ceiling_h(open_h)):",
+            "        elif open_for >= dt.timedelta(hours=ceiling_h(open_h) * 8):"),
          "a drain open for hours not said"),
+        (t_a_valve_that_outlives_its_run_is_said,
+         _w("        if end and now >= end + grace:", "        if False:"),
+         "a valve open past the run it was asked for not said"),
+        (t_a_valve_that_outlives_its_run_is_said,
+         _w("    if since < u <= since + dt.timedelta(minutes=DRAIN_MAX_MIN + OVERRUN_MIN):",
+            "    if u:"),
+         "an earlier drain's end taken for this one's"),
+        (t_the_server_remembers_the_run_the_pi_forgot,
+         _w("        until = (status(cfg, data) or {}).get(\"drain_until\")",
+            "        until = None"),
+         "the run's end forgotten when the Pi forgets it"),
+        (t_the_rain_widens_poolhound_locals_day,
+         _pr("    return max(LOCAL_DRAIN_DAY_MIN, heard, kept)",
+             "    return max(LOCAL_DRAIN_DAY_MIN, heard)"),
+         "a drain shrinking the day's rain allowance it was opened under"),
+        (t_the_pi_pushes_the_end_of_the_drain_it_opened,
+         _h("        if until:\n            body[\"drain_until\"] = until", "        pass"),
+         "the Pi's drain end never sent"),
         (t_a_drain_left_open_is_said_at_once_and_again_hourly,
          _wa("        if told and now - told < p[\"remind\"] and not force:",
              "        if told and not force:"),

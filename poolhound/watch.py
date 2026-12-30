@@ -1520,7 +1520,8 @@ def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
     from . import water
     notify_fn = notify_fn or notify
     raised = sent = undelivered = 0
-    open_h = float((cfg.get("meters") or {}).get("drain_open_h", water.DRAIN_OPEN_H))
+    open_h = (cfg.get("meters") or {}).get("drain_open_h") or water.DRAIN_OPEN_H
+    open_h = float(open_h) if open_h else None
     meter_rows = rows(water.FILE) if meter_rows is None else meter_rows
     # FROM THE DIRECTORY rows() READS, not from `cfg`: the watchdog is run
     # with whatever config its caller has, and one without a [paths] section

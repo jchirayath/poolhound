@@ -166,6 +166,38 @@ def latest():
         return {k: (list(v) if isinstance(v, list) else v) for k, v in _LATEST.items()}
 
 
+# WHAT THE SERVER SAYS THE RAIN WARRANTS, in minutes of draining, and the
+# Pi's local day it was said on (water.rain_allowance_min). In memory: the
+# day's largest is kept in pirunner's day file, and a restart is answered by
+# the next push, which is at once.
+_RAIN = {"day": "", "minutes": 0}
+
+
+def rain_allowance(day):
+    """Minutes the server last said the rain warrants, if it said so on `day`."""
+    with _LATEST_LOCK:
+        return _RAIN["minutes"] if _RAIN["day"] == day else 0
+
+
+def _heard_rain(n, day):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return
+    if 0 <= n <= 24 * 60:
+        with _LATEST_LOCK:
+            _RAIN.update(day=day, minutes=n)
+
+
+def _drain_until():
+    """When the drain this Pi opened shuts, as a stamp with its offset, or None."""
+    from . import drainpump
+    u = drainpump.active().get("until")
+    if not u:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(u))
+
+
 class Reader:
     """Decides when a read is worth a push. Separate from the loop for testing."""
 
@@ -189,18 +221,23 @@ class Reader:
         elif ha == "ok" and self.failed:
             self.log("meters: Home Assistant answers again")
         self.failed = None if ha == "ok" else ha
-        fp = (ha, tuple(sorted((r["role"], r["ts"], r["raw"], r["battery"])
-                               for r in readings)))
+        until = _drain_until()
+        fp = (ha, until, tuple(sorted((r["role"], r["ts"], r["raw"], r["battery"])
+                                      for r in readings)))
         due = fp != self.last or self.clock() - self.pushed_at >= RESEND_EVERY
         if not due:
             return False
         body = {"read_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "ha": ha, "readings": readings, "control": self.control}
+        if until:
+            body["drain_until"] = until
         try:
             res = self.push(body) or {}
         except Exception as e:
             self.log(f"meters: push failed ({type(e).__name__})")
             return False
+        if "local_drain_min" in res:
+            _heard_rain(res["local_drain_min"], time.strftime("%Y-%m-%d"))
         for r in res.get("refused") or []:
             self.log(f"meters: the server refused the {r.get('role')} reading: "
                      f"{str(r.get('why'))[:160]}")

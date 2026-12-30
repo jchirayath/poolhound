@@ -46,8 +46,8 @@ def section(cfg=None):
   off again when the drain ends; a pump already running is left as it is. If
   the panel's own program stops the pump during a drain, it is started again for
   the rest of the drain; stopped again, or from poolhound, the drain closes. At most
-  {mx} minutes a run,
-  under the two-hour alert for a drain left open. Only an
+  {mx} minutes a run, enough for a storm; a valve still open
+  {water.OVERRUN_MIN} minutes past the run it was asked for is alerted. Only an
   {esc(access.ACTION_NEEDS["drain"])} can open it.</p>
   <div class="card" id="drain-card" data-max="{mx}" data-drain-device="{esc(CMD.DRAIN_DEVICE)}"
        data-need="{esc(access.ACTION_NEEDS["drain"])}"

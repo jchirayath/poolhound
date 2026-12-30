@@ -323,14 +323,14 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
        Hidden until the agent says this Pi can open the drain. -->
   <section id="drain" hidden>
   <h2>Pool drain</h2>
-  <div class="sub2">the valve shuts itself on its own timer · a stopped pump is started, and stopped again after · at most 240 min a day from this page</div>
+  <div class="sub2">the valve shuts itself on its own timer · a stopped pump is started, and stopped again after · <span id="drain-day">a daily limit from this page, more after rain</span></div>
   <div class="readouts">
     <div class="ro"><div class="k">Valve</div><div class="v" id="drain-valve">—</div></div>
     <div class="ro"><div class="k">This run</div><div class="v" id="drain-run">—</div></div>
   </div>
   <div class="frm">
     <div class="row">
-      <label>Minutes, 1–<span id="drain-max">110</span>
+      <label>Minutes, 1–<span id="drain-max">480</span>
         <input type="number" id="drain-min" min="1" step="1" inputmode="numeric"
                aria-label="Pool drain: minutes to stay open"></label>
       <label>&nbsp;<button type="button" class="primary" id="drain-open">Open the drain</button></label>
@@ -1525,6 +1525,10 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       box.hidden = !d.control;
       if (!d.control) return d;
       document.getElementById('drain-max').textContent = d.max_min;
+      if (d.day_min != null)
+        document.getElementById('drain-day').textContent = 'at most ' + d.day_min
+          + ' min today from this page, ' + Math.max(0, d.day_min - d.day_used) + ' left'
+          + (d.day_min > d.day_floor ? ', for the rain since the last drain' : '');
       var dm = document.getElementById('drain-min');
       dm.max = d.max_min;
       if (dm.value === '' && document.activeElement !== dm && d.default_min) dm.value = d.default_min;
@@ -1559,7 +1563,7 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   }
   document.getElementById('drain-open').addEventListener('click', function () {
     var m = Number(document.getElementById('drain-min').value);
-    var mx = Number(document.getElementById('drain-min').max) || 110;
+    var mx = Number(document.getElementById('drain-min').max) || 480;
     if (!(m >= 1 && m <= mx && Math.floor(m) === m)) {
       note('drain-note', 'give a whole number of minutes, 1 to ' + mx, 'bad'); return;
     }

@@ -1440,8 +1440,9 @@ def local_drain_view(now=None):
     Assistant (hameters.latest()), when the open valve's own timer shuts it if
     this Pi opened it, and whether this Pi can open it at all. No address, no
     token, no entity id: served to the house network unauthenticated."""
-    from . import hameters, havalve, drainpump, water
+    from . import hameters, havalve, drainpump, pirunner, water
     last = hameters.latest()
+    day = pirunner.drain_day_now()
     roles = {r.get("role"): r for r in last.get("readings") or []}
     valve, drain = roles.get("valve") or {}, roles.get("drain") or {}
     until = havalve.open_until()
@@ -1461,7 +1462,10 @@ def local_drain_view(now=None):
             "left_s": (max(0, int(until - now)) if until and until > now
                        and valve.get("raw") == "on" else None),
             "pump_started": drainpump.owner().get("drain") is not None,
-            "max_min": C.DRAIN_MAX_MIN, "default_min": C.DRAIN_DEFAULT_MIN}
+            "max_min": C.DRAIN_MAX_MIN, "default_min": C.DRAIN_DEFAULT_MIN,
+            # poolhound local's own day: its cap, and what has been asked for.
+            "day_min": day[0] if day else None, "day_used": day[1] if day else None,
+            "day_floor": pirunner.LOCAL_DRAIN_DAY_MIN}
 # A CIRCUIT'S PRESS takes neither slot: an Off must never wait behind a scene.
 # One in flight per circuit, so the page cannot queue presses of the heater.
 _LOCAL_PRESSING = set()
