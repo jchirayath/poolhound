@@ -366,22 +366,127 @@ NO_COUNT_AFTER_CLOSE_MIN = 30
 # The agent pushes the meters hourly at the least, so three hours without a
 # push is the reader stopped, not a quiet pool.
 READER_STALE_H = 3.0
+# A DRAIN THAT RUNS BUT BARELY MOVES WATER. MEASURED 2026-12-28/30: a filter
+# mesh inside the drain meter clogged over two days, and the drain ran at
+# 10.6 L/min, then 5.9, 3.6 and finally 1.3 -- a nine-hour drain overnight
+# took 62 L, what five minutes takes with the mesh out. Every other alarm
+# here passed it: it was counted, and it was shorter than the ceiling. Under
+# SLOW_FRACTION of the drain's usual rate, over at least SLOW_SPAN_MIN of
+# figures the meter actually sent, is said. Judged only from figures that
+# arrived -- a late meter is silence, never a slow drain (see above).
+SLOW_FRACTION = 0.5
+SLOW_SPAN_MIN = 15
 LOW_BATTERY = 20
 LABEL = {"fill": "fill meter", "drain": "drain meter", "valve": "drain valve"}
 
 H = dt.timedelta(hours=1)
 
 
-def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True):
+def usual_gpm(rows, cfg=None):
+    """The rate a healthy drain runs at, for judging a slow one, or None.
+
+    `[meters] drain_gpm` FIRST, because it is the calibrated figure and the
+    median of measured drains is pulled down by the very clog this is for;
+    the measured median only when it is not set.
+    """
+    try:
+        v = float(((cfg or {}).get("meters") or {}).get("drain_gpm") or "nan")
+    except (TypeError, ValueError):
+        v = float("nan")
+    if math.isfinite(v) and v > 0:
+        return v
+    return drain_rate(rows)[0]
+
+
+def _run_figures(rows, opened, until=None):
+    """[(t, gal)] the drain meter sent for the run that opened at `opened`.
+
+    The figure held from the run before, re-reported after the opening, is
+    not this run's water and is dropped.
+    """
+    figs = _figures(rows, "drain")
+    held = None
+    for t, g in figs:
+        if t < opened:
+            held = g
+    # ANYWHERE in the run, not only at its start. MEASURED 2026-12-29 15:15:52:
+    # the held 283.3 arrived in the same second as the new run's 6.4, between
+    # it and 6.6, and was taken as the run's total; the run was 173 L.
+    return [(t, g) for t, g in figs
+            if opened <= t and (until is None or t < until) and g != held]
+
+
+def _segments(run):
+    """`run` split where the meter's counter went BACK, each a list of (t, gal).
+
+    MEASURED 2026-12-29: with a clogged mesh the drain slowed to a trickle and
+    the meter began a run of its own while the valve stayed open -- 62.4 L,
+    then 0.1 eleven seconds later, counting again. Read as one run, its
+    highest figure dropped everything after the reset. Each stretch is
+    counted to its own highest figure, and the drain's water is their sum.
+    """
+    # A drop is a reset only if the count goes on FROM it. A lower figure the
+    # next one climbs back over, or one nothing follows, is a stray: one
+    # 35.1 arrived a minute after a 208 L drain shut.
+    out = []
+    for i, (t, g) in enumerate(run):
+        if out and g < out[-1][-1][1]:
+            nxt = run[i + 1][1] if i + 1 < len(run) else None
+            if nxt is not None and nxt >= out[-1][-1][1]:
+                continue
+            out.append([])
+        elif not out:
+            out.append([])
+        out[-1].append((t, g))
+    return out[:1] + [sg for sg in out[1:] if len(sg) >= 2]
+
+
+def open_rate(rows, opened, until=None):
+    """(gallons a minute, minutes it is over) for the drain open now, or None.
+
+    With `until`, for the drain that opened at `opened`, from figures before
+    it: how fast it was running when it ended.
+
+    Over the newest SLOW_SPAN_MIN or more of what the meter sent, from the
+    opening (the run counter starts at nought there) when nothing later is
+    far enough back. Only figures that ARRIVED are used: a burst that came
+    late carries the volume it counted, so the span ending on it is honest,
+    and a silence ends no span at all.
+    """
+    segs = _segments(_run_figures(rows, opened, until))
+    if not segs:
+        return None
+    # Only the stretch since the meter last started its count: across a
+    # reset the difference is not water. The opening is nought only for the
+    # first stretch; after a reset the zero point is not known.
+    run = segs[-1]
+    t_n, g_n = run[-1]
+    span = dt.timedelta(minutes=SLOW_SPAN_MIN)
+    start = None
+    for t, g in ([(opened, 0.0)] if len(segs) == 1 else []) + run[:-1]:
+        if t_n - t >= span:
+            start = (t, g)
+    if not start:
+        return None
+    mins = (t_n - start[0]).total_seconds() / 60
+    return (g_n - start[1]) / mins, mins
+
+
+def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True, gpm=None):
     """{key: alert} for everything wrong with the water's instruments now.
 
     `rows` is meters.csv, `st` the agent's last status (or None: no meters
     configured, or never pushed, and nothing to say), `agent_ok` whether the
     agent's samples are arriving -- when they are not, the pool controller's
     own alarm already says so and a second one about its meters is noise.
+    `gpm` is the drain's usual rate (usual_gpm()); without it a slow drain
+    is not judged.
     """
     out = {}
     since = valve_open_since(rows)
+    slow = _slow(rows, since, gpm)
+    if slow:
+        out["drain_slow"] = slow
     if since:
         open_for = now - since
         hrs = open_for.total_seconds() / 3600
@@ -485,12 +590,63 @@ def problems(rows, st, now, open_h=DRAIN_OPEN_H, agent_ok=True):
     return out
 
 
+def _slow(rows, since, gpm):
+    """The drain_slow alert, or None.
+
+    The drain open now when its rate can be judged; otherwise the last one
+    that finished, so an alert already said does not end, and come back, at
+    the opening of a drain too young to judge. A drain shorter than
+    SLOW_SPAN_MIN, or one nothing counted, is not judged (drain_not_counted
+    covers the second).
+    """
+    if not gpm or gpm <= 0:
+        return None
+    got = open_rate(rows, since) if since else None
+    if got:
+        rate, mins = got
+        when_s = f"Open since {since.strftime('%-d %b %H:%M')}"
+        now_s = "is draining"
+    else:
+        # The newest finished drain that CAN be judged: a ten-minute test
+        # after a slow drain is no evidence the slow one was fixed, and
+        # taking it ended the alert and raised it again half an hour later.
+        span = dt.timedelta(minutes=SLOW_SPAN_MIN)
+        runs = [r for r in drain_runs(rows) if r[2] is not None and r[1] - r[0] >= span]
+        if not runs:
+            return None
+        o, c, gal = runs[-1]
+        mins = (c - o).total_seconds() / 60
+        # How fast it ran at the END, as an open drain is judged, not its
+        # average: a mesh clogging during a drain averages fast. MEASURED
+        # 2026-12-29: 1.4 gpm when it shut, 1.85 averaged, and the alert
+        # ended at the close and came back at the next drain.
+        end = open_rate(rows, o, c + dt.timedelta(seconds=1))
+        rate = end[0] if end else gal / mins
+        when_s = f"Open {o.strftime('%-d %b %H:%M')} for {mins:.0f} minutes"
+        now_s = "drained"
+    if rate >= SLOW_FRACTION * gpm:
+        return None
+    return {
+        "after": dt.timedelta(0), "remind": 24 * H, "severity": "serious",
+        "urgent": False, "group": None,
+        "title": (f"The drain {now_s} at {rate:.1f} gallons a minute, "
+                  f"against a usual {gpm:.1f}"),
+        "subtitle": when_s,
+        "message": ("The valve is open and the meter is counting, but little "
+                    "water is getting through. On 2026-12-29 this was the "
+                    "filter mesh inside the drain meter, clogged; a hand valve "
+                    "part shut or the pump running slow does the same. A drain "
+                    "this slow takes hours to do what minutes should, and "
+                    "every other alarm passes it.")}
+
+
 def recovered(key):
     """The one line said when a problem that was told of has ended."""
     role = key.split("_", 1)[1] if "_" in key else ""
     name = LABEL.get(role, role)
     return {"drain_open": "The drain valve is shut",
             "drain_not_counted": "The drain meter has reported the last drain",
+            "drain_slow": "The drain is running at its usual rate",
             # Retired 2026-12-29; kept so an alert already told ends in words.
             "drain_not_counting": "The drain meter is counting, or the valve is shut",
             "meter_reader": "The water meters are being read again",
@@ -562,20 +718,13 @@ def drain_runs(rows):
         elif raw == "closed" and opened:
             spans.append((opened, t))
             opened = None
-    figs = _figures(rows, "drain")
     # The next opening, finished or not, bounds what a run can claim.
     opens = [o for o, _ in spans] + ([opened] if opened else [])
     out = []
     for i, (o, c) in enumerate(spans):
         nxt = opens[i + 1] if i + 1 < len(opens) else None
-        held = None
-        for t, g in figs:
-            if t < o:
-                held = g
-        run = [g for t, g in figs if o <= t and (nxt is None or t < nxt)]
-        while run and held is not None and run[0] == held:
-            run.pop(0)
-        out.append((o, c, max(run) if run else None))
+        segs = _segments(_run_figures(rows, o, nxt))
+        out.append((o, c, sum(max(g for _, g in sg) for sg in segs) if segs else None))
     return out
 
 

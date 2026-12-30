@@ -440,7 +440,9 @@ site = "site"             # generated dashboard; never committed
 #                              # 10 min after it either way
 # surface_sqft = 600           # the water's surface, for rain into gallons;
 #                              # unset: the outline saved on the Volume tab
-# drain_gpm = 3.17             # used only until a drain has been measured
+# drain_gpm = 3.17             # the drain's healthy rate: the slow-drain alert
+#                              # judges against it, and the minutes use it
+#                              # until a drain has been measured
 # heavy_rain_in = 1.0          # net rain since the last drain that is emailed
 
 # Alexa and Google Home (docs/VOICE.md). Off unless `enabled = true`: with it

@@ -1531,7 +1531,8 @@ def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
         from . import render as _R
         status = water.status(data=_R.DATA)
     found = water.problems(meter_rows, status, now,
-                           open_h=open_h, agent_ok=agent_ok)
+                           open_h=open_h, agent_ok=agent_ok,
+                           gpm=water.usual_gpm(meter_rows, cfg))
     seen = st.setdefault("water", {})
     for key, p in sorted(found.items()):
         rec = seen.setdefault(key, {"since": now.isoformat(), "told": None})

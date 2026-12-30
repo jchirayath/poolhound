@@ -629,6 +629,134 @@ def t_a_late_total_is_the_run_it_belongs_to():
           [g for _, _, g in runs], [146.75, 3.0])
 
 
+def _flow(opened, gpm, mins, every=5, start=0):
+    """Drain-meter figures every `every` minutes from `start` to `mins`."""
+    return [_drain(opened + dt.timedelta(minutes=m), round(gpm * m, 3))
+            for m in range(max(start, every), mins + 1, every)]
+
+
+def t_the_meters_own_quirks_are_not_water():
+    """Three things the drain meter sent on 2026-12-29, each read as water.
+
+    It began a count of its own while the valve stayed open (62.4 L, then
+    0.1 and counting again); it sent the previous drain's held 283.3 in the
+    same second as the new drain's 6.4; and one 35.1 arrived a minute after
+    a 173 L drain shut.
+    """
+    from .. import water
+    print("\n  water — the drain meter's own quirks")
+    L = lambda m, g: _drain(T0 + dt.timedelta(minutes=m), g)
+    held = _drain(T0 - dt.timedelta(days=1), 283.3)
+    rows = [held, _valve(T0, "open"), L(1, 6.4), L(1, 283.3), L(2, 6.6),
+            L(30, 100.0), L(60, 173.1), _valve(T0 + dt.timedelta(minutes=60), "closed"),
+            L(61, 35.1)]
+    check("a held figure mid-run, and a stray after the close, are not the run's",
+          water.drain_runs(rows)[-1][2], 173.1)
+    rows = [held, _valve(T0, "open"), L(5, 20.0), L(30, 100.0), L(31, 35.1),
+            L(32, 101.0), L(60, 173.1), _valve(T0 + dt.timedelta(minutes=60), "closed")]
+    check("nor is one stray low figure the count climbs back over",
+          water.drain_runs(rows)[-1][2], 173.1)
+    rows = [held, _valve(T0, "open"), L(5, 20.0), L(30, 62.4), L(31, 0.1), L(40, 9.0),
+            L(60, 30.0), _valve(T0 + dt.timedelta(minutes=60), "closed")]
+    check("a count the meter restarted mid-drain is added, not dropped",
+          water.drain_runs(rows)[-1][2], 92.4)
+    rows = rows[:-1]
+    got = water.open_rate(rows, T0)
+    check("and the rate is measured within the newest count, never across it",
+          got is not None and got[0] > 0, True)
+    check("nine minutes into a restarted count: too young to judge",
+          water.open_rate(rows[:6], T0), None)
+
+
+def t_a_drain_that_barely_moves_water_is_said():
+    """A drain counted, and inside every limit, that drains almost nothing.
+
+    MEASURED 2026-12-28/30: a filter mesh inside the drain meter clogged and
+    the drain ran at 10.6 L/min, 5.9, 3.6, then 1.3 -- a nine-hour drain that
+    took 62 L. It was counted and shorter than the ceiling, so nothing said
+    a word. Judged only on figures the meter SENT: a late burst carries the
+    volume it counted, and silence is never a slow drain.
+    """
+    from .. import water
+    print("\n  water — a drain that barely moves water")
+    usual = 3.17
+    held = _drain(T0 - dt.timedelta(days=1), 32.0)
+    p = lambda rows, now, gpm=usual: water.problems(rows, _fresh(now), now, gpm=gpm)
+
+    rows = [held, _valve(T0, "open")] + _flow(T0, 3.0, 30)
+    check("a drain at its usual rate: nothing said",
+          "drain_slow" in p(rows, T0 + dt.timedelta(minutes=30)), False)
+
+    rows = [held, _valve(T0, "open")] + _flow(T0, 0.34, 10)
+    check("ten minutes of a slow drain: too soon to judge",
+          "drain_slow" in p(rows, T0 + dt.timedelta(minutes=10)), False)
+    rows = [held, _valve(T0, "open")] + _flow(T0, 0.34, 20)
+    got = p(rows, T0 + dt.timedelta(minutes=20))
+    check("twenty minutes at 1.3 L/min: said", "drain_slow" in got, True)
+    check("with the rate and the usual one",
+          "0.3 gallons a minute, against a usual 3.2" in got.get("drain_slow", {}).get("title", ""),
+          True)
+    check("and the mesh named as the last cause found",
+          "mesh" in got.get("drain_slow", {}).get("message", ""), True)
+    check("without a usual rate, nothing is judged",
+          "drain_slow" in p(rows, T0 + dt.timedelta(minutes=20), gpm=None), False)
+
+    # 2026-12-29: silent 45 minutes, then 373.7 L at once, then live.
+    rows = [held, _valve(T0, "open")]
+    check("forty minutes of silence is not a slow drain",
+          "drain_slow" in p(rows, T0 + dt.timedelta(minutes=40)), False)
+    rows += [_drain(T0 + dt.timedelta(minutes=45), 98.7)] + \
+        [_drain(T0 + dt.timedelta(minutes=45 + m), round(98.7 + 2.2 * m, 3))
+         for m in range(5, 21, 5)]
+    check("a late burst and live figures after it, at 2.2: not slow",
+          "drain_slow" in p(rows, T0 + dt.timedelta(minutes=65)), False)
+
+    # A slow drain that finished stays said until a drain shows it fixed.
+    rows = [held, _valve(T0, "open"), _valve(T0 + dt.timedelta(minutes=60), "closed"),
+            _drain(T0 + dt.timedelta(minutes=60), 57.0)]
+    later = T0 + dt.timedelta(hours=3)
+    check("a finished drain at 0.95 gpm: said", "drain_slow" in p(rows, later), True)
+    nxt = T0 + dt.timedelta(hours=4)
+    rows += [_valve(nxt, "open")] + _flow(nxt, 3.1, 10)
+    check("a new drain too young to judge does not end it",
+          "drain_slow" in p(rows, nxt + dt.timedelta(minutes=10)), True)
+    rows += _flow(nxt, 3.1, 20, start=15)
+    check("one judged at its usual rate does",
+          "drain_slow" in p(rows, nxt + dt.timedelta(minutes=20)), False)
+    check("and the ending is said in words",
+          water.recovered("drain_slow"), "The drain is running at its usual rate")
+
+    check("the usual rate is the setting first",
+          water.usual_gpm(rows, {"meters": {"drain_gpm": 3.17}}), 3.17)
+    check("and the measured drains without one",
+          round(water.usual_gpm(rows, {}), 2), 0.95)
+
+    # A ten-minute test after a slow drain is no evidence it was fixed.
+    rows = [held, _valve(T0, "open"), _valve(T0 + dt.timedelta(minutes=60), "closed"),
+            _drain(T0 + dt.timedelta(minutes=60), 57.0),
+            _valve(T0 + dt.timedelta(hours=2), "open")] + \
+        _flow(T0 + dt.timedelta(hours=2), 3.1, 10) + \
+        [_valve(T0 + dt.timedelta(hours=2, minutes=10), "closed")]
+    check("a short test drain after a slow one does not end the alert",
+          "drain_slow" in p(rows, T0 + dt.timedelta(hours=3)), True)
+
+    # A mesh clogging DURING a drain averages fast and ends slow.
+    rows = [held, _valve(T0, "open")] + _flow(T0, 3.0, 60) + \
+        [_drain(T0 + dt.timedelta(minutes=60 + m), round(180 + 0.5 * m, 3))
+         for m in range(5, 31, 5)] + [_valve(T0 + dt.timedelta(minutes=90), "closed")]
+    check("a drain that slowed to 0.5 before it shut is said once it has",
+          "drain_slow" in p(rows, T0 + dt.timedelta(hours=2)), True)
+
+    from .. import watch
+    told = []
+    slow = [held, _valve(T0, "open")] + _flow(T0, 0.34, 20)
+    watch._watch_meters({"meters": {"drain_gpm": 3.17}}, T0 + dt.timedelta(minutes=20),
+                        {}, True, False, notify_fn=lambda **k: told.append(k) or True,
+                        meter_rows=slow, status=_fresh(T0), weather_rows=[], shape={})
+    check("the watchdog says it, against the configured rate",
+          any("drain is draining at 0.3" in k["title"] for k in told), True)
+
+
 def t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is():
     """A meter that reports nothing is a pool where nothing flowed.
 
@@ -1633,8 +1761,49 @@ def _register():
              '    timer = (env.get(ENV_TIMER) or "number.drain_valve_watering_duration").strip()'),
          "a Pi that only watches the valve made able to open it"),
         (t_the_drain_rate_is_measured_from_the_drains,
-         _w("        while run and held is not None and run[0] == held:", "        while False:"),
+         _w("            if opened <= t and (until is None or t < until) and g != held]", "            if opened <= t and (until is None or t < until)]"),
          "the last run's held figure counted as this run's water"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _w("    if rate >= SLOW_FRACTION * gpm:", "    if True:"),
+         "a drain moving almost no water passed by every alarm"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _w("        if t_n - t >= span:", "        if True:"),
+         "a slow drain judged on its first few minutes of figures"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _w("        return v\n    return drain_rate(rows)[0]",
+            "        pass\n    return drain_rate(rows)[0]"),
+         "a clogged drain's own median taken as its usual rate"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _wa("                           gpm=water.usual_gpm(meter_rows, cfg))",
+             "                           gpm=None)"),
+         "the watchdog never asking whether the drain is slow"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("            if opened <= t and (until is None or t < until) and g != held]",
+            "            if opened <= t and (until is None or t < until)]"),
+         "the last drain's held figure, sent mid-run, taken as this run's total"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("sum(max(g for _, g in sg) for sg in segs) if segs else None))",
+            "max(g for sg in segs for _, g in sg) if segs else None))"),
+         "a count the meter restarted mid-drain dropped from the drain's water"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("            if nxt is not None and nxt >= out[-1][-1][1]:\n                continue",
+            "            if False:\n                continue"),
+         "one stray low figure read as the meter starting a new count"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("    return out[:1] + [sg for sg in out[1:] if len(sg) >= 2]", "    return out"),
+         "a stray figure after the close added to the drain's water"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("    run = segs[-1]", "    run = [x for sg in segs for x in sg]"),
+         "a drain's rate measured across the meter restarting its count"),
+        (t_the_meters_own_quirks_are_not_water,
+         _w("([(opened, 0.0)] if len(segs) == 1 else [])", "[(opened, 0.0)]"),
+         "a restarted count measured from the valve's opening"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _w("        rate = end[0] if end else gal / mins", "        rate = gal / mins"),
+         "a drain that clogged as it ran judged by its average"),
+        (t_a_drain_that_barely_moves_water_is_said,
+         _w("if r[2] is not None and r[1] - r[0] >= span]", "if r[2] is not None]"),
+         "a ten-minute test drain ending a slow drain's alert"),
         (t_rain_since_the_last_drain_becomes_minutes,
          _w("        if start <= d < today:", "        if start <= d <= today:"),
          "the day still in progress counted as a day of rain"),
@@ -1660,7 +1829,7 @@ def _register():
          _w("    if not _HA_WORD.fullmatch(ha):", "    if False:"),
          "arbitrary text from the Pi kept in the status"),
         (t_a_held_counter_is_not_water_flowing,
-         _w("        while run and held is not None and run[0] == held:", "        while False:"),
+         _w("            if opened <= t and (until is None or t < until) and g != held]", "            if opened <= t and (until is None or t < until)]"),
          "a held counter re-reported read as a drain in progress"),
         (t_the_valve_opening_is_dated_by_its_first_open_row,
          _w("            since = since or t", "            since = t"),
@@ -1711,8 +1880,8 @@ def _register():
             "        if now - c >= dt.timedelta(minutes=NO_COUNT_AFTER_CLOSE_MIN):"),
          "a drain the meter counted called uncounted"),
         (t_a_late_total_is_the_run_it_belongs_to,
-         _w("if o <= t and (nxt is None or t < nxt)]",
-            "if o <= t <= c + dt.timedelta(minutes=10)]"),
+         _w("_run_figures(rows, o, nxt))",
+            "_run_figures(rows, o, c + dt.timedelta(minutes=10)))"),
          "a run's total that arrived late dropped"),
         (t_an_idle_meter_is_not_a_fault_and_a_stopped_reader_is,
          _w("    if agent_ok and got and now - got >= dt.timedelta(hours=READER_STALE_H):",

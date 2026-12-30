@@ -2811,6 +2811,9 @@ ordinary case and cannot be an alarm:
 - **the last drain with no count from the drain meter**, half an hour after
   the valve shut: the meter's reports can arrive hours late, and opening it
   in the Smart Life app fetches them;
+- **a drain running at under half its usual rate** for fifteen minutes of
+  the meter's figures — on 2026-12-29 a clogged mesh in the meter, which
+  every other alert passed;
 - **the meters not being read** — no push from the Pi for hours while its
   panel samples still arrive;
 - **the Pi unable to reach Home Assistant**, or Home Assistant unable to see

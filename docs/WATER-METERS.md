@@ -580,6 +580,24 @@ logged `filter` task is left out unless the filter is a cartridge.
     figure that arrives any time before the next opening is that run's
     (`drain_runs`); counting is still a change in the figure, because the
     counter holds the last run and a reload re-reports it.
+  - **The drain is running slowly**: under `SLOW_FRACTION` (half) of its
+    usual rate -- `[meters] drain_gpm`, else the measured median -- over at
+    least `SLOW_SPAN_MIN` (15) of figures the meter actually sent, for the
+    drain open now, or else the last one that finished. MEASURED
+    2026-12-28/30: a filter mesh inside the drain meter clogged and the
+    drain fell from 10.6 L/min to 5.9, 3.6 and 1.3, a nine-hour drain that
+    took 62 L, while every other alert passed it. Only arrived figures
+    count, so a late burst is judged by the volume it carries and silence is
+    never slow. A finished drain is judged by how fast it ran as it ended,
+    since a mesh clogging during a drain averages fast. Said until a later
+    drain of fifteen minutes or more is judged at its usual rate.
+  - **The meter's own quirks**, all seen that day and none of them water:
+    it restarts its count while the valve stays open when the flow falls to
+    a trickle (62.4 L, then 0.1 and on), so a drain's water is the sum of
+    each count's highest figure and its rate is measured within the newest;
+    it re-sends the previous drain's held figure in the middle of a run, so
+    that figure is dropped wherever it appears; and a single lower figure
+    the count climbs back over, or that nothing follows, is a stray.
 - **A battery below 20%**: critical for the valve, a notice for a meter.
 - **The drain valve is still open past its run**: `OVERRUN_MIN` (10) after
   the end the Pi pushed for the run it opened (`drain_until`, kept by the
