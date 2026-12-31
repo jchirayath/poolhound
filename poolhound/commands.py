@@ -282,6 +282,16 @@ def clock_words(minutes):
     h, m = divmod(int(minutes) % 1440, 60)
     return f"{h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
 
+
+def clock_minutes(words):
+    """"10:40 AM" -> 640, the reverse of clock_words(); None for anything else."""
+    m = re.fullmatch(r"\s*(1[0-2]|0?[1-9]):([0-5][0-9])\s*([AP])M\s*", str(words or ""),
+                     re.IGNORECASE)
+    if not m:
+        return None
+    h = int(m.group(1)) % 12 + (12 if m.group(3).upper() == "P" else 0)
+    return h * 60 + int(m.group(2))
+
 # AQUALINKD'S OWN SCHEDULES, REPLACED AS A WHOLE. AqualinkD keeps them as cron
 # lines in /etc/cron.d/aqualinkd and has one way to change them: send the
 # complete list, and it rewrites the file. So a `cron` command carries every

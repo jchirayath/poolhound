@@ -84,6 +84,46 @@ def programs_from_aqualinkd(raw):
     return state, read_at, _s(raw.get("error"), 80), progs
 
 
+# The panel's words for a program's days, as far as they have been SEEN.
+# Anything else is not guessed at (docs/JANDY-PROGRAMS.md): a program whose
+# days are not known is not said to run today.
+_DAYS = {"ALL DAYS": range(7), "WEEKDAYS": range(5), "WEEKENDS": (5, 6)}
+
+
+def runs_now(raw, device, now, names=None):
+    """(True, "until 4:00 PM") when a panel program of `device` -- an
+    AqualinkD id such as Filter_Pump -- has it on at `now`; (False, None)
+    otherwise, including when the programs cannot be read.
+
+    The panel names its devices in capitals ("FILTER PUMP"); `names` is
+    AqualinkD's id -> panel name, and without it the id is read as words.
+    """
+    state, _, _, progs = programs_from_aqualinkd(raw)
+    if state != "ok":
+        return False, None
+    want = {str(device).replace("_", " ").upper()}
+    if names and names.get(device):
+        want.add(str(names[device]).upper())
+    from .commands import clock_minutes
+    t = now.hour * 60 + now.minute
+    for p in progs:
+        if p["device"].upper() not in want or not p["of"]:
+            continue
+        on, off = clock_minutes(p["on"]), clock_minutes(p["off"])
+        days = _DAYS.get(p["days"].upper())
+        if on is None or off is None or on == off or days is None:
+            continue
+        # A program past midnight belongs to the day it started on.
+        if on < off:
+            hit = on <= t < off and now.weekday() in days
+        else:
+            hit = ((t >= on and now.weekday() in days)
+                   or (t < off and (now.weekday() - 1) % 7 in days))
+        if hit:
+            return True, f"until {p['off']}"
+    return False, None
+
+
 _SET_STATES = ("queued", "running", "ok", "failed")
 
 

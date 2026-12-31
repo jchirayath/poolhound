@@ -656,6 +656,116 @@ def recovered(key):
                            f"The {name}'s battery is fine again")
 
 
+# ------------------------------------------------------------------ telling
+#
+# THE DRAIN OPENING AND SHUTTING, BY EMAIL, as it happens. Asked for on
+# 2026-12-31. Sent by the server the moment the Pi's push carries the valve's
+# change (routes_agent.meter, on a thread), and caught up by bin/watch every
+# thirty minutes for any that could not be sent then. Both go through
+# tell_drain(), which keeps how far it has told in TOLD under its own lock, so
+# an edge is told once and an edge that was not delivered is tried again.
+# The `drain` switch on Settings ("The drain opens and shuts").
+TOLD = "drain-told.json"
+TOLD_LOCK = "drain-told"
+# An edge older than this when first seen is history, not news: a server back
+# after a day down would otherwise mail every drain it missed.
+TELL_WITHIN = dt.timedelta(hours=6)
+
+
+def drain_edges(rows):
+    """[(when, "open" | "closed")] each time the valve changed, oldest first.
+    `unavailable` says nothing about the valve and is no edge."""
+    vs = sorted(((when(r.get("ts")), r.get("raw")) for r in rows
+                 if r.get("role") == "valve" and when(r.get("ts"))
+                 and r.get("raw") in ("open", "closed")), key=lambda p: p[0])
+    out, prev = [], None
+    for t, raw in vs:
+        if raw != prev and prev is not None:
+            out.append((t, raw))
+        prev = raw
+    return out
+
+
+def edge_words(rows, st, at, edge):
+    """(title, subtitle, message) for one edge."""
+    sub = at.strftime("%-d %b at %H:%M")
+    if edge == "open":
+        end = asked_until(st, at)
+        if end:
+            mins = (end - at).total_seconds() / 60
+            msg = (f"Due to shut at {end.strftime('%H:%M')}, after {mins:.0f} minutes. "
+                   "The filter pump runs while it drains.")
+        else:
+            msg = ("It was not opened through poolhound -- from Smart Life, most "
+                   "likely -- so how long it is set for is not known here. The "
+                   "valve shuts on its own timer.")
+        return "The pool drain opened", sub, msg
+    run = next((r for r in drain_runs(rows) if r[1] == at), None)
+    if run:
+        mins = (run[1] - run[0]).total_seconds() / 60
+        msg = f"It was open {mins:.0f} minutes. "
+        msg += (f"The drain meter counted {run[2]:.0f} gallons." if run[2] is not None
+                else "The drain meter's count for it may arrive later.")
+    else:
+        msg = "The drain meter's count for it may arrive later."
+    return "The pool drain shut", sub, msg
+
+
+def tell_drain(cfg, now=None, notify=None, rows=None, st=None, data=None):
+    """Email each drain opening and shutting not yet told. Returns how many
+    were sent. Never raises: the push and the watchdog both call it, and
+    neither may fail over an email."""
+    try:
+        from . import watch
+        notify = notify or watch.notify
+        data = data or config.data_dir(cfg)
+        now = now or dt.datetime.now()
+        if rows is None:
+            from . import render as R
+            rows = R.rows(FILE)
+        st = status(data=data) if st is None else st
+        edges = drain_edges(rows)
+        sent = 0
+        with locking.exclusive(data, TOLD_LOCK):
+            path = os.path.join(data, TOLD)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    through = when(str(json.load(f).get("through") or ""))
+            except (OSError, ValueError, AttributeError):
+                through = None
+
+            def save(t):
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump({"through": t.isoformat()}, f)
+                os.replace(tmp, path)
+            if through is None:
+                # FIRST LOOK: adopt where the valve is, rather than mailing
+                # the whole history.
+                if edges:
+                    save(edges[-1][0])
+                return 0
+            for t, edge in edges:
+                if t <= through:
+                    continue
+                if now - t <= TELL_WITHIN:
+                    title, sub, msg = edge_words(rows, st, t, edge)
+                    ok = notify(title=title, subtitle=sub, message=msg,
+                                url=watch.site_url(cfg, "#control"), cfg=cfg,
+                                severity="info", group="drain")
+                    if not ok:
+                        break            # tried again by the next push or watch
+                    sent += 1
+                save(t)
+                through = t
+        return sent
+    except Exception as e:                                   # noqa: BLE001
+        import sys
+        print(f"water: drain email not sent: {type(e).__name__}: {e}",
+              file=sys.stderr, flush=True)
+        return 0
+
+
 # ------------------------------------------------------------------ draining
 #
 # How fast the drain runs, how much rain has fallen since the last drain, and

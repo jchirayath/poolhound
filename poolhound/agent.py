@@ -534,6 +534,15 @@ class Guard:
                     raise C.Refused(f"{spec.get('label', d)} changed {since:.0f}s ago and "
                                     f"has a {cool}s cooldown. {why}".strip())
 
+    def rest_s(self, cmd, heating=False):
+        """Seconds until `cmd`'s cooldown would let it through: 0 when it
+        would now, and always 0 for an OFF, which no cooldown holds."""
+        with self._lock:
+            if not cmd.get("device") or C.is_off(cmd):
+                return 0.0
+            since = time.time() - self.last.get(C.cooldown_key(cmd), 0)
+            return max(0.0, C.cooldown_for(cmd, heating=heating) - since)
+
     def record(self, cmd, also=()):
         """`also`: further cooldown keys this command changed -- every device
         "everything off" switched, so the pump cannot be started again a
@@ -1431,6 +1440,39 @@ _LOCAL_SCENE = threading.Lock()
 _LOCAL_ALL_OFF = threading.Lock()
 # One drain open or close at a time from poolhound local.
 _LOCAL_DRAIN = threading.Lock()
+# A close's own slot: never held by an open, and one close at a time.
+_LOCAL_DRAIN_CLOSE = threading.Lock()
+# WHAT BECAME OF THE LAST PRESS, for the drain card. The press answers 202 at
+# once and the work takes half a minute or more, so the page said "started"
+# and nothing else: on 2026-12-31 two presses were refused for the pump's
+# cooldown and the refusal was in the journal alone. Our own words only --
+# a refusal's reason is the Guard's or drainpump's; a failure's detail can be
+# Home Assistant's or AqualinkD's text and stays in the journal, since this
+# is served to the house network unauthenticated.
+_LOCAL_DRAIN_LAST = {}
+_LOCAL_DRAIN_LAST_LOCK = threading.Lock()
+
+
+def _local_drain_said(cmd, state, words, opens_at=None):
+    with _LOCAL_DRAIN_LAST_LOCK:
+        _LOCAL_DRAIN_LAST.clear()
+        _LOCAL_DRAIN_LAST.update({"id": cmd.get("id"), "state": state,
+                                  "words": str(words)[:240], "at": time.time(),
+                                  "opens_at": opens_at})
+
+
+def _local_drain_outcome(cmd, result):
+    """(state, words) for the card, from run_command's result."""
+    if result.get("refused"):
+        return "refused", f"not opened: {result['refused']}"
+    if not result.get("ok"):
+        return "failed", ("not opened" if result.get("not_opened") else "failed")  \
+            + " -- the Pi's journal says why (journalctl -u poolhound-agent)"
+    if not cmd.get("value"):
+        return "done", "closed"
+    pump = (result.get("pump_started") and "the pump was started for it, and goes "
+            "off when it ends") or "the pump was already running"
+    return "done", f"open for {cmd['value']} min; {pump}"
 
 
 def local_drain_view(now=None):
@@ -1465,7 +1507,13 @@ def local_drain_view(now=None):
             "max_min": C.DRAIN_MAX_MIN, "default_min": C.DRAIN_DEFAULT_MIN,
             # poolhound local's own day: its cap, and what has been asked for.
             "day_min": day[0] if day else None, "day_used": day[1] if day else None,
-            "day_floor": pirunner.LOCAL_DRAIN_DAY_MIN}
+            "day_floor": pirunner.LOCAL_DRAIN_DAY_MIN,
+            "last": _local_drain_last()}
+
+
+def _local_drain_last():
+    with _LOCAL_DRAIN_LAST_LOCK:
+        return dict(_LOCAL_DRAIN_LAST) or None
 # A CIRCUIT'S PRESS takes neither slot: an Off must never wait behind a scene.
 # One in flight per circuit, so the page cannot queue presses of the heater.
 _LOCAL_PRESSING = set()
@@ -1630,24 +1678,45 @@ def claim_server(claims, clock=None, activity=None, runner=None):
                 cmd, err = runner.local_drain(body)
                 if err:
                     return self._reply(400, {"error": err})
-                if not _LOCAL_DRAIN.acquire(blocking=False):
+                # A CLOSE TAKES NO SLOT. An open may be waiting minutes for the
+                # pump to rest, holding it, and a Close is the one press that
+                # must never be turned away; it also cancels that open
+                # (Runner.drain_gen), which then gives its minutes back.
+                closing = not cmd.get("value")
+                if closing and not _LOCAL_DRAIN_CLOSE.acquire(blocking=False):
+                    # Still cancels an open pressed since the close under way.
+                    runner.cancel_waiting_drain()
+                    return self._reply(409, {"error": "the drain is already being closed"})
+                if not closing and not _LOCAL_DRAIN.acquire(blocking=False):
                     runner.local_drain_refund(cmd)
                     return self._reply(409, {"error": "the drain is already being opened or closed"})
+
+                _local_drain_said(cmd, "sent", "sent to the Pi")
 
                 def drain():
                     result = {}
                     try:
-                        result = runner.run_command(cmd, cmd["by"]) or {}
+                        result = runner.run_command(
+                            cmd, cmd["by"], rest_inline=True,
+                            on_rest=lambda w: _local_drain_said(
+                                cmd, "waiting", f"waiting {w:.0f} s for the pump to rest "
+                                "after it stopped, then it starts the pump and opens",
+                                opens_at=time.time() + w)) or {}
+                    except Exception:                             # noqa: BLE001
+                        result = {"ok": False}
+                        raise
                     finally:
+                        _local_drain_said(cmd, *_local_drain_outcome(cmd, result))
                         # ONLY AN OPEN CERTAINLY NOT SENT is refunded: refused
                         # before anything moved, or stopped before the valve
                         # was told to open. A failure after that, or one that
                         # cannot say, keeps its minutes.
                         if result.get("refused") or result.get("not_opened"):
                             runner.local_drain_refund(cmd)
-                        _LOCAL_DRAIN.release()
+                        (_LOCAL_DRAIN_CLOSE if closing else _LOCAL_DRAIN).release()
                 threading.Thread(target=drain, daemon=True, name="poolhound-local-drain").start()
-                return self._reply(202, {"started": True, "what": C.describe(cmd)})
+                return self._reply(202, {"started": True, "what": C.describe(cmd),
+                                         "id": cmd.get("id")})
             if what == "all_off":
                 # Marked at once (a scene under way sends no further ON), then
                 # pressed on a thread, since execute() walks every circuit.
@@ -1740,6 +1809,10 @@ def restore_drain(guard, path=DRAIN_STATE, later=None):
     has its end re-armed (drainpump.restore). Never raises."""
     from . import drainpump, havalve
     drainpump.STATE = path
+    # The panel's programs, read when a drain ends: a pump the filter program
+    # has on is left on (drainpump.PROGRAM_RUNS).
+    drainpump.PROGRAM_RUNS = lambda: P.runs_now(aq_get("/api/programs", fresh=True),
+                                                drainpump.PUMP, dt.datetime.now())
     try:
         until = drainpump.restore(guard, drain_pump_on,
                                   lambda v: aq_set(drainpump.PUMP, v),
@@ -1962,12 +2035,17 @@ def main():
     # Every command, from the server or from here, goes through it, so one
     # lock serialises them and every one gets its automatic off recorded.
     from . import pirunner
+    from . import drainpump
     runner = pirunner.Runner(
         execute, guard, read_sample, server=server, log=log,
+        drain_rest=lambda cmd: drainpump.rest_s(guard, drain_pump_on, heater_enabled),
         record=lambda cmd, result, source: record_command(activity, cmd, result, source),
         after_ok=lambda cmd: (cmd.get("action") in ("set", "setpoint", "heat", "all_off")
                               and threading.Thread(target=confirm_and_push, args=(server, cmd),
                                                    daemon=True, name="poolhound-confirm").start()))
+    # An open that waited for the pump acked "waiting" at once; its outcome
+    # follows as a second ack, which the server records over the first.
+    runner.after_deferred = lambda cmd, result: server.ack(cmd.get("id"), result)
     runner.start()
     global _RUNNER
     _RUNNER = runner

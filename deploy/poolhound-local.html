@@ -1519,6 +1519,10 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
 
   // ------------------------------------------------------------ pool drain
   var drainBusy = false;
+  // The press this card is following: the agent answers 202 at once, and
+  // what became of it (opened, waiting for the pump, refused and why) is
+  // d.last on the following reads. Said until a press of its own replaces it.
+  var drainFollow = null;
   function loadDrain() {
     return fetchJSON(LOCAL + '/drain').then(function (d) {
       var box = document.getElementById('drain');
@@ -1538,7 +1542,20 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
       document.getElementById('drain-valve').textContent = v;
       document.getElementById('drain-run').textContent =
         d.drain_run_gal != null ? d.drain_run_gal + ' gal' : '—';
-      if (!drainBusy) {
+      var L = d.last;
+      // Kept on the card for ten minutes after the Pi's answer, then the
+      // card's ordinary notes come back.
+      if (drainFollow && L && L.id === drainFollow
+          && (drainBusy || Date.now() / 1000 - L.at < 600)) {
+        var w = L.words;
+        if (L.state === 'waiting' && L.opens_at)
+          w += ' (about ' + clock(new Date(L.opens_at * 1000).toISOString()) + ')';
+        note('drain-note', w, L.state === 'done' ? 'ok'
+          : (L.state === 'refused' || L.state === 'failed') ? 'bad' : null);
+        if (L.state === 'done' || L.state === 'refused' || L.state === 'failed') {
+          drainBusy = false;
+        }
+      } else if (!drainBusy) {
         var n = [];
         if (d.valve === 'open' && d.pump_started)
           n.push('the pump was started for this drain and goes off when it ends');
@@ -1552,12 +1569,15 @@ footer{margin-top:2.4rem;padding:1.4rem 0 2.2rem;border-top:1px solid var(--line
   function drainSend(minutes, said) {
     drainBusy = true;
     note('drain-note', said + '…', null);
-    post('drain', {minutes: minutes}).then(function () {
-      note('drain-note', said + ': started — the Pi starts the pump if it is off, '
-        + 'sets the valve’s timer and reads it back; about half a minute', 'ok');
+    post('drain', {minutes: minutes}).then(function (j) {
+      // NOT "started": the Pi has only taken it. Its answer follows.
+      drainFollow = j && j.id || null;
+      note('drain-note', said + ': sent to the Pi — it starts the pump if it is off, '
+        + 'sets the valve’s timer and reads it back', null);
+      // Long enough for a pump resting after a drain (up to five minutes).
       var n = 0, t = setInterval(function () {
         loadDrain(); loadActivity(); read();
-        if (++n > 8) { clearInterval(t); drainBusy = false; }
+        if (!drainBusy || ++n > 80) { clearInterval(t); drainBusy = false; }
       }, 5000);
     }).catch(function (e) { drainBusy = false; note('drain-note', 'not sent: ' + e.message, 'bad'); });
   }

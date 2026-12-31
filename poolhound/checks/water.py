@@ -1569,6 +1569,295 @@ def t_the_watcher_hands_a_stopped_pump_to_the_drain():
     DP._reset()
 
 
+def t_the_drain_opening_and_shutting_is_emailed():
+    """Asked for on 2026-12-31: an email when the drain starts and stops.
+
+    Told by the push as it happens and caught up by the watchdog; each edge
+    once, an undelivered one tried again, and a first look adopts where the
+    valve is rather than mailing the history.
+    """
+    from .. import water
+    print("\n  water — the drain opening and shutting, by email")
+    rows = [_valve(T0 - dt.timedelta(hours=1), "closed"),
+            _valve(T0 - dt.timedelta(minutes=50), "unavailable"),
+            _valve(T0 - dt.timedelta(minutes=40), "closed")]
+    check("unavailable and a repeat are no edge", water.drain_edges(rows), [])
+    with _data() as (d, cfg):
+        sent = []
+        tell = lambda rows, now, st=None, ok=True: water.tell_drain(
+            cfg, now=now, rows=rows, st=st or _fresh(now), data=d,
+            notify=lambda **k: sent.append(k) or ok)
+        old = rows + [_valve(T0 - dt.timedelta(minutes=30), "open")]
+        check("a first look mails nothing", (tell(old, T0), sent), (0, []))
+        rows = old + [_valve(T0 - dt.timedelta(minutes=20), "closed")]
+        rows += [_drain(T0 - dt.timedelta(minutes=19), 31.7)]
+        check("the shut is mailed", tell(rows, T0), 1)
+        check("with how long it was open and what the meter counted",
+              (sent[-1]["title"], sent[-1]["message"]),
+              ("The pool drain shut",
+               "It was open 10 minutes. The drain meter counted 32 gallons."))
+        check("and on the drain's own switch on Settings", sent[-1]["group"], "drain")
+        check("told once", tell(rows, T0 + dt.timedelta(minutes=5)), 0)
+
+        opened = T0 + dt.timedelta(minutes=10)
+        rows += [_valve(opened, "open")]
+        st = _fresh(opened, drain_until=_until(opened + dt.timedelta(minutes=110)))
+        n = len(sent)
+        check("an opening the relay could not take is not marked told",
+              tell(rows, opened, st, ok=False), 0)
+        check("and is tried again", tell(rows, opened + dt.timedelta(minutes=1), st), 1)
+        check("saying when it is due to shut",
+              sent[-1]["message"].startswith("Due to shut at")
+              and "after 110 minutes" in sent[-1]["message"], True)
+        check("the failed try and the retry were both attempts", len(sent) - n, 2)
+        rows += [_valve(opened + dt.timedelta(minutes=30), "closed"),
+                 _valve(opened + dt.timedelta(minutes=31), "open")]
+        check("one from Smart Life says its length is not known here",
+              (tell(rows, opened + dt.timedelta(minutes=32)),
+               "Smart Life" in sent[-1]["message"]), (2, True))
+        rows += [_valve(opened + dt.timedelta(hours=1), "closed")]
+        check("an edge older than six hours when first seen is history",
+              tell(rows, opened + dt.timedelta(hours=8)), 0)
+
+        from .. import watch
+        rows += [_valve(opened + dt.timedelta(hours=9), "open")]
+        told = []
+        watch._watch_meters(cfg, opened + dt.timedelta(hours=9, minutes=1), {}, True, False,
+                            notify_fn=lambda **k: told.append(k) or True,
+                            meter_rows=rows, status=_fresh(opened), weather_rows=[],
+                            shape={}, told_data=d)
+        check("the watchdog catches up what the push did not send",
+              [k["title"] for k in told if k.get("group") == "drain"],
+              ["The pool drain opened"])
+    import inspect
+    from .. import routes_agent
+    check("the push tells it at once, on a thread of its own",
+          "threading.Thread(target=water.tell_drain" in inspect.getsource(routes_agent.meter),
+          True)
+
+
+def t_the_panels_program_window_is_read():
+    """Whether one of the panel's programs has a device on now.
+
+    MEASURED 2026-12-31: the filter program runs 10:00 AM to 4:00 PM, ALL
+    DAYS, as AqualinkD reads it off the panel.
+    """
+    from .. import programs as P, commands as C
+    print("\n  water — the panel's program window")
+    raw = {"type": "programs", "state": "ok", "programs": [
+        {"device": "FILTER PUMP", "pgm": 1, "of": 1, "on": "10:00 AM", "off": "4:00 PM",
+         "days": "ALL DAYS"},
+        {"device": "SPA", "pgm": 0, "of": 0, "on": "", "off": "", "days": ""}]}
+    at = lambda h, m, day=31: dt.datetime(2026, 12, day, h, m)
+    check("the panel's clock words read back",
+          [C.clock_minutes(w) for w in ("10:00 AM", "4:00 PM", "12:00 AM", "12:30 PM", "13:00 PM")],
+          [600, 960, 0, 750, None])
+    check("10:19, inside the filter program", P.runs_now(raw, "Filter_Pump", at(10, 19)),
+          (True, "until 4:00 PM"))
+    check("9:59 and 4:00 PM are outside it",
+          [P.runs_now(raw, "Filter_Pump", t)[0] for t in (at(9, 59), at(16, 0))], [False, False])
+    check("a device with no program entered is not on", P.runs_now(raw, "Spa", at(12, 0))[0],
+          False)
+    check("programs not read are no program",
+          P.runs_now(dict(raw, state="reading"), "Filter_Pump", at(12, 0))[0], False)
+    wk = {"type": "programs", "state": "ok", "programs": [dict(raw["programs"][0], days="WEEKDAYS")]}
+    check("a weekday program on a Saturday is not on",
+          P.runs_now(wk, "Filter_Pump", dt.datetime(2027, 1, 2, 12, 0))[0], False)
+    odd = {"type": "programs", "state": "ok", "programs": [dict(raw["programs"][0], days="MON WED")]}
+    check("days the panel has not been seen to write are not guessed at",
+          P.runs_now(odd, "Filter_Pump", at(12, 0))[0], False)
+    night = {"type": "programs", "state": "ok", "programs": [
+        dict(raw["programs"][0], on="10:00 PM", off="2:00 AM")]}
+    check("a program past midnight runs into the next morning",
+          [P.runs_now(night, "Filter_Pump", t)[0] for t in (at(23, 0), at(1, 0), at(3, 0))],
+          [True, True, False])
+
+
+def t_a_drain_leaves_on_a_pump_the_panels_program_wants():
+    """MEASURED 2026-12-31: a drain opened at 08:29 started the pump, the
+    filter program's 10:00 start found it already on, and the drain's end at
+    10:19 stopped it for the rest of a program that runs to 4:00 PM."""
+    from .. import drainpump as DP
+    print("\n  water — a drain ends inside the filter program")
+
+    class Guard:
+        def check(self, cmd, heating=False):
+            pass
+
+        def record(self, cmd):
+            pass
+    saved = DP.PROGRAM_RUNS
+    try:
+        for runs, want, why in (((True, "until 4:00 PM"), [1], "inside the program: left on"),
+                                ((False, None), [1, 0], "outside it: stopped")):
+            DP._reset()
+            DP.PROGRAM_RUNS = lambda r=runs: r
+            presses, ends, said = [], [], []
+            state = {"on": False}
+
+            def set_pump(v):
+                presses.append(v)
+                state["on"] = bool(v)
+                return 200, "Ok"
+            DP.open_drain({"id": "d1", "action": "drain", "value": 110, "by": "owner"},
+                          Guard(), lambda: state["on"], set_pump,
+                          lambda c, after: ends.append(after) or {"ok": True, "detail": "open"},
+                          sleep=lambda s: None, clock=iter(range(0, 999, 5)).__next__,
+                          log=said.append)
+            ends[0]()
+            check(f"the drain's end, {why}", presses, want)
+            if runs[0]:
+                check("and the journal says why it was left on",
+                      any("program runs it now, until 4:00 PM" in x for x in said), True)
+        DP._reset()
+
+        def broken():
+            raise OSError("AqualinkD down")
+        DP.PROGRAM_RUNS = broken
+        presses, ends, said = [], [], []
+        state = {"on": False}
+
+        def set_pump2(v):
+            presses.append(v)
+            state["on"] = bool(v)
+            return 200, "Ok"
+        DP.open_drain({"id": "d2", "action": "drain", "value": 10, "by": "owner"},
+                      Guard(), lambda: state["on"], set_pump2,
+                      lambda c, after: ends.append(after) or {"ok": True, "detail": "open"},
+                      sleep=lambda s: None, clock=iter(range(0, 999, 5)).__next__,
+                      log=said.append)
+        ends[0]()
+        check("programs that cannot be read: the pump it started is stopped, as before",
+              (presses, any("could not read the panel's programs" in x for x in said)),
+              ([1, 0], True))
+    finally:
+        DP.PROGRAM_RUNS = saved
+        DP._reset()
+
+
+def t_a_drain_waits_for_a_resting_pump():
+    """MEASURED 2026-12-31: two presses a minute after a drain ended were
+    refused for the pump's 120 s cooldown -- the pump that drain had just
+    stopped -- and poolhound local said "started". A drain now waits out the
+    rest, outside the runner's lock, and an "everything off" cancels it."""
+    from .. import agent, pirunner, drainpump as DP, commands as C
+    print("\n  water — a drain waits for a resting pump")
+    with _data():
+        g = agent.Guard(path=os.path.join(os.environ["POOLHOUND_DATA"], "guard.json"))
+        g.record(C.validate(C.new_command("set", "Filter_Pump", 0, "drain")))
+        left = DP.rest_s(g, lambda: False)
+        check("a pump stopped this second rests about its cooldown",
+              115 <= left <= 120, True)
+        check("a running pump does not hold a drain", DP.rest_s(g, lambda: True), 0.0)
+        check("and an OFF is never held", g.rest_s(C.validate(
+            C.new_command("set", "Filter_Pump", 0, "x"))), 0.0)
+
+        def runner(rest, sleeps, ran, during=None):
+            def execute(cmd, guard):
+                ran.append(cmd["value"])
+                return {"ok": True, "detail": "open", "pump_started": True}
+
+            def sleep(s):
+                sleeps.append(s)
+                if during:
+                    during()
+            r = pirunner.Runner(execute, None, lambda: {}, log=lambda *a: None,
+                                sleep=sleep, drain_rest=lambda cmd: rest)
+            return r
+        cmd = C.validate(C.new_command("drain", C.DRAIN_DEVICE, 110, "owner"))
+
+        sleeps, ran, waited = [], [], []
+        r = runner(50, sleeps, ran)
+        got = r.run_command(dict(cmd), "owner", rest_inline=True, on_rest=waited.append)
+        check("poolhound local: waits, then opens, and answers with the open",
+              (sleeps, ran, got.get("ok"), waited), ([52], [110], True, [52]))
+
+        import threading
+        sleeps, ran = [], []
+        r = runner(50, sleeps, ran)
+        before = set(threading.enumerate())
+        got = r.run_command(dict(cmd), "owner")
+        for t in set(threading.enumerate()) - before:
+            t.join(5)
+        check("from the app: answered at once as waiting, not as opened",
+              (got.get("deferred_s"), "opens in about 52 s" in got.get("detail", "")),
+              (52, True))
+        check("and opened once the pump has rested", (sleeps, ran), ([52], [110]))
+
+        sleeps, ran = [], []
+        r = runner(50, sleeps, ran, during=lambda: r.everything_off())
+        got = r.run_command(dict(cmd), "owner", rest_inline=True)
+        check("everything off during the wait cancels the drain",
+              (ran, "everything was switched off" in (got.get("refused") or "")), ([], True))
+
+        sleeps, ran = [], []
+        close = C.validate(C.new_command("drain", C.DRAIN_DEVICE, 0, "owner"))
+        r = runner(50, sleeps, ran, during=lambda: r.run_command(dict(close), "owner"))
+        got = r.run_command(dict(cmd), "owner", rest_inline=True)
+        check("a close while the open waits shuts it, and the open is not opened",
+              (ran, "pressed again" in (got.get("refused") or "")), ([0], True))
+
+        sleeps, ran, acks = [], [], []
+        r = runner(50, sleeps, ran)
+        r.after_deferred = lambda c, res: acks.append((c["id"], res.get("ok")))
+        before = set(threading.enumerate())
+        first = r.run_command(dict(cmd), "owner")
+        for t in set(threading.enumerate()) - before:
+            t.join(5)
+        check("the first ack says pending; the outcome follows as a second",
+              (first.get("pending"), acks), (True, [(cmd["id"], True)]))
+
+        import inspect
+        src = inspect.getsource(agent.claim_server)
+        check("poolhound local's Close takes no slot an open could be holding",
+              "if not closing and not _LOCAL_DRAIN.acquire(blocking=False):" in src
+              and "closing = not cmd.get(\"value\")" in src, True)
+        check("and closes have one slot of their own, a turned-away one still cancelling",
+              "if closing and not _LOCAL_DRAIN_CLOSE.acquire(blocking=False):\n"
+              "                    # Still cancels an open pressed since the close under way.\n"
+              "                    runner.cancel_waiting_drain()" in src, True)
+
+        # An open that did NOT wait, overtaken by a close before the lock.
+        sleeps, ran = [], []
+        r = runner(0, sleeps, ran)
+        real = r.lock
+
+        class Gate:
+            def __enter__(self):
+                if not ran:
+                    r.cancel_waiting_drain()       # a close pressed now
+                return real.__enter__()
+
+            def __exit__(self, *a):
+                return real.__exit__(*a)
+        r.lock = Gate()
+        got = r.run_command(dict(cmd), "owner")
+        check("an open a close overtook on its way to the lock is not opened",
+              (ran, "pressed again" in (got.get("refused") or "")), ([], True))
+
+        sleeps, ran = [], []
+        r = runner(pirunner.DRAIN_REST_MAX_S + 1, sleeps, ran)
+        r.run_command(dict(cmd), "owner", rest_inline=True)
+        check("a rest longer than any the pump takes is not waited for",
+              (sleeps, ran), ([], [110]))
+        sleeps, ran = [], []
+        r = runner(50, sleeps, ran)
+        r.run_command(C.validate(C.new_command("drain", C.DRAIN_DEVICE, 0, "owner")),
+                      "owner", rest_inline=True)
+        check("a close never waits", sleeps, [])
+
+    words = agent._local_drain_outcome
+    check("the card's words: refused, with the Pi's reason",
+          words(cmd, {"ok": False, "refused": "Filter pump changed 71s ago"}),
+          ("refused", "not opened: Filter pump changed 71s ago"))
+    check("a failure's own text stays in the journal",
+          "401 Unauthorized" in words(cmd, {"ok": False, "error": "401 Unauthorized"})[1],
+          False)
+    check("and an open says what the pump did",
+          words(cmd, {"ok": True, "pump_started": True}),
+          ("done", "open for 110 min; the pump was started for it, and goes off when it ends"))
+
+
 def t_poolhound_local_shows_and_opens_the_drain():
     """The Pi's own page drains the pool with the internet down: the card
     reads the valve and meter off the Pi, and an open is the app's own drain
@@ -1653,6 +1942,11 @@ def _dp_view():
     return lambda: _break_live_code(
         "poolhound/agent.py", "poolhound.agent",
         '    until = havalve.open_until()', '    until = None')
+
+def _brk(path, mod, needle, replacement):
+    from .structure import _break_live_code
+    return lambda: _break_live_code(path, mod, needle, replacement)
+
 
 def _pr(needle, replacement):
     from .structure import _break_live_code
@@ -1763,6 +2057,64 @@ def _register():
         (t_the_drain_rate_is_measured_from_the_drains,
          _w("            if opened <= t and (until is None or t < until) and g != held]", "            if opened <= t and (until is None or t < until)]"),
          "the last run's held figure counted as this run's water"),
+        (t_the_drain_opening_and_shutting_is_emailed,
+         _w("                if t <= through:\n                    continue",
+            "                if False:\n                    continue"),
+         "a drain edge already told mailed again"),
+        (t_the_drain_opening_and_shutting_is_emailed,
+         _w("                    if not ok:\n                        break",
+            "                    if False:\n                        break"),
+         "a drain email the relay refused marked as told"),
+        (t_the_drain_opening_and_shutting_is_emailed,
+         _w("                if edges:\n                    save(edges[-1][0])\n                return 0",
+            "                through = dt.datetime(2000, 1, 1)"),
+         "the whole drain history mailed on a first look"),
+        (t_the_drain_opening_and_shutting_is_emailed,
+         _w("                if now - t <= TELL_WITHIN:", "                if True:"),
+         "a day of missed drains mailed when the server comes back"),
+        (t_the_drain_opening_and_shutting_is_emailed,
+         _wa("    if told_data is not None or not injected:", "    if False:"),
+         "the watchdog never catching up a drain email the push could not send"),
+        (t_the_panels_program_window_is_read,
+         _brk("poolhound/programs.py", "poolhound.programs",
+              "            hit = on <= t < off and now.weekday() in days",
+              "            hit = on <= t <= off and now.weekday() in days"),
+         "a program counted as running at the minute it ends"),
+        (t_the_panels_program_window_is_read,
+         _brk("poolhound/programs.py", "poolhound.programs",
+              '        days = _DAYS.get(p["days"].upper())',
+              '        days = _DAYS.get(p["days"].upper(), range(7))'),
+         "days the panel has not been seen to write guessed as every day"),
+        (t_a_drain_leaves_on_a_pump_the_panels_program_wants,
+         _dp("        runs, until = _program_runs(log)\n        if runs:",
+             "        runs, until = _program_runs(log)\n        if False:"),
+         "a drain's end stopping the pump in the middle of the filter program"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _pr("        w = 0.0 if _rested is not None else self._rest(cmd)", "        w = 0.0"),
+         "a drain pressed while the pump rests refused, as on 2026-12-31"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _pr("        ep = self.epoch if epoch is None else epoch", "        ep = None"),
+         "a drain waiting for the pump opened after everything was switched off"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _pr("                if opening and gen is not None and self.drain_gen != gen:",
+             "                if False:"),
+         "a drain closed while its open waited for the pump, opened anyway"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _pr("        gen = _rested\n", "        gen = None\n"),
+         "an open that did not wait left out of the drain's generation"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _pr("                if self.after_deferred:", "                if False:"),
+         "the server left believing a waited drain's first word, \"waiting\""),
+        (t_a_drain_waits_for_a_resting_pump,
+         _brk("poolhound/agent.py", "poolhound.agent",
+              "                closing = not cmd.get(\"value\")",
+              "                closing = False"),
+         "poolhound local's Close turned away while an open waits for the pump"),
+        (t_a_drain_waits_for_a_resting_pump,
+         _brk("poolhound/agent.py", "poolhound.agent",
+              '    if not result.get("ok"):\n        return "failed", (',
+              '    if not result.get("ok"):\n        return "failed", str(result.get("error")) or ('),
+         "Home Assistant's or AqualinkD's own text served to the house network"),
         (t_a_drain_that_barely_moves_water_is_said,
          _w("    if rate >= SLOW_FRACTION * gpm:", "    if True:"),
          "a drain moving almost no water passed by every alarm"),

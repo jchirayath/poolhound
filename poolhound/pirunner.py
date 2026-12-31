@@ -62,6 +62,12 @@ SYNC_RETRY_S = (30, 60, 120, 300, 600)
 # second press inside one would be refused under a reason that hides the real
 # one. Both presses are recorded; the scene still stops if the second fails.
 WAKE_S = 5
+# A DRAIN WAITS FOR A RESTING PUMP rather than being refused (drainpump.py).
+# Up to this long: the pump's cooldown, or its longer one with a heater
+# enabled. The wait is OUTSIDE the runner's lock, so an "everything off" is
+# never held behind it -- and cancels it, through the epoch.
+DRAIN_REST_MAX_S = 330
+REST_MARGIN_S = 2
 # POOLHOUND LOCAL'S DRAIN IS CAPPED PER DAY. The page needs no sign-in -- the
 # house network is trusted with every circuit, the spa heater included -- but
 # the server lets only an admin drain, and one run is at most DRAIN_MAX_MIN.
@@ -173,9 +179,20 @@ def _source(by):
 
 class Runner:
     def __init__(self, execute, guard, read_sample, server=None, log=print,
-                 record=None, after_ok=None, sleep=time.sleep):
+                 record=None, after_ok=None, sleep=time.sleep, drain_rest=None):
         """`record(cmd, result, source)` adds the activity row; `after_ok(cmd)`
-        reads the panel back and pushes it. Both the agent's, injected."""
+        reads the panel back and pushes it; `drain_rest(cmd)` is how many
+        seconds a drain open must wait for the pump (drainpump.rest_s). All
+        the agent's, injected."""
+        self.drain_rest = drain_rest
+        # EVERY DRAIN PRESS ADVANCES THIS, so an open waiting for the pump to
+        # rest is refused when it resumes if anything about the drain was
+        # pressed meanwhile -- a close, or another open.
+        self.drain_gen = 0
+        self._drain_gen_lock = threading.Lock()
+        # The outcome of an open that waited, for the server: its first ack
+        # said only that it was waiting. agent.main sets it to a second ack.
+        self.after_deferred = None
         self.execute, self.guard, self.read_sample = execute, guard, read_sample
         self.server, self.log = server, log
         self.record, self.after_ok, self.sleep = record, after_ok, sleep
@@ -243,7 +260,26 @@ class Runner:
         return (epoch is not None and self.epoch != epoch
                 and cmd.get("action") != "all_off" and not C.is_off(cmd))
 
-    def run_command(self, cmd, by=None, verify=False, epoch=None):
+    def cancel_waiting_drain(self):
+        """Advance the drain generation, so an open pressed before now is not
+        opened. Every drain press calls it; a Close turned away because one
+        is already under way calls it too. Returns the new generation."""
+        with self._drain_gen_lock:
+            self.drain_gen += 1
+            return self.drain_gen
+
+    def _rest(self, cmd):
+        """Seconds this drain open must wait for a resting pump, or 0."""
+        if not (self.drain_rest and cmd.get("action") == "drain" and cmd.get("value")):
+            return 0.0
+        try:
+            w = float(self.drain_rest(cmd) or 0)
+        except Exception:                                     # noqa: BLE001
+            return 0.0
+        return w if 0 < w <= DRAIN_REST_MAX_S else 0.0
+
+    def run_command(self, cmd, by=None, verify=False, epoch=None,
+                    rest_inline=False, on_rest=None, _rested=None):
         """One validated command, here and now. The path every press takes on
         the Pi: from the server's stream, from a scene, from a schedule.
         `verify` -- for what the Pi runs by itself -- wakes the panel first and
@@ -259,6 +295,39 @@ class Runner:
         """
         if cmd.get("action") == "all_off":
             self.everything_off()
+        # Taken FIRST, before anything is asked of the panel, so an
+        # "everything off" from here on cancels a wait.
+        ep = self.epoch if epoch is None else epoch
+        gen = _rested
+        if cmd.get("action") == "drain" and _rested is None:
+            gen = self.cancel_waiting_drain()
+        w = 0.0 if _rested is not None else self._rest(cmd)
+        if w:
+            wait = w + REST_MARGIN_S
+            note = (f"the pump stopped moments ago and rests before it is started "
+                    f"again, so the drain opens in about {wait:.0f} s")
+            self.log(f"drain waits {wait:.0f} s for the pump to rest")
+            if on_rest:
+                on_rest(wait)
+            if rest_inline:
+                # poolhound local: already on a thread of its own, and its
+                # caller wants the outcome, not the wait.
+                self.sleep(wait)
+                return self.run_command(cmd, by, verify, ep, _rested=gen)
+
+            def later():
+                self.sleep(wait)
+                result = self.run_command(cmd, by, verify, ep, _rested=gen)
+                if self.after_deferred:
+                    try:
+                        self.after_deferred(cmd, result)
+                    except Exception as e:                    # noqa: BLE001
+                        self.log(f"  the waited drain's outcome was not sent: "
+                                 f"{type(e).__name__}")
+            threading.Thread(target=later, daemon=True, name="poolhound-drain-rest").start()
+            # NOT a result: nothing has moved. The open's own outcome is
+            # recorded when it runs.
+            return {"ok": True, "pending": True, "deferred_s": round(wait), "detail": note}
         if verify and not self._cancelled(cmd, epoch):
             try:
                 self.read_sample()                        # wake the panel
@@ -271,6 +340,16 @@ class Runner:
                 if self._cancelled(cmd, epoch):
                     raise C.Refused("everything was switched off while this was "
                                     "waiting, so it was not sent")
+                # EVERY OPEN, not only one that waited: an open and a close
+                # pressed together race for the lock, and the open must not
+                # win over a close pressed after it.
+                opening = cmd.get("action") == "drain" and cmd.get("value")
+                if opening and self._cancelled(cmd, ep):
+                    raise C.Refused("everything was switched off while this was "
+                                    "waiting, so it was not sent")
+                if opening and gen is not None and self.drain_gen != gen:
+                    raise C.Refused("the drain was pressed again while this open "
+                                    "waited for the pump, so it was not opened")
                 result = self.execute(cmd, self.guard)
                 sent = bool(result.get("ok"))
             except C.Refused as e:

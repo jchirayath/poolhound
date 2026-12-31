@@ -42,9 +42,19 @@ the harmless direction -- and logged. A reboot clears /run, and with it the
 drain; the valve still shuts on its own timer. Presses made before the
 restart are not counted after it: the agent was down, so none could be.
 
-Every press goes through the Guard like any other command: the pump's
-cooldown can refuse the start (and then the drain is not opened), and an off
-is never held by a cooldown.
+A PUMP THE PANEL'S PROGRAM WANTS ON IS NOT THE DRAIN'S TO STOP. MEASURED
+2026-12-31: a drain opened at 08:29 started the pump; the filter program's
+10:00 start found it already running, so nothing switched; the drain ended at
+10:19 and stopped the pump for the rest of a program that runs to 4:00 PM.
+At the drain's end the panel's programs are read (PROGRAM_RUNS), and a pump
+one of them has on now is left on, for the program to stop at its hour.
+
+Every press goes through the Guard like any other command, and an off is
+never held by a cooldown. A pump RESTING after it stopped -- typically the
+pump the last drain just switched off -- is waited out rather than refused:
+rest_s() says how long, and the runner waits that long OUTSIDE its lock
+(pirunner.DRAIN_REST_MAX_S). On 2026-12-31 two presses a minute after a drain
+ended were refused for the pump's 120 s cooldown, and the page said started.
 """
 import json
 import os
@@ -121,6 +131,36 @@ def _end(drain_id, force=False):
 def active():
     with _LOCK:
         return dict(_ACTIVE)
+
+
+# (True, "until 4:00 PM") when a panel program has the pump on now, else
+# (False, None). agent.main sets it from AqualinkD's /api/programs; None,
+# as in the tests unless they set it, is a pool with no program.
+PROGRAM_RUNS = None
+
+
+def _program_runs(log=None):
+    if PROGRAM_RUNS is None:
+        return False, None
+    try:
+        return PROGRAM_RUNS()
+    except Exception as e:                                   # noqa: BLE001
+        if log:
+            log(f"drain ended: could not read the panel's programs ({type(e).__name__})")
+        return False, None
+
+
+def rest_s(guard, pump_on, heating=lambda: False):
+    """Seconds before a drain could start the pump: 0 when it is running, or
+    off and free to start. The pump's cooldown only -- the Guard's replay and
+    rate checks are the press's own."""
+    try:
+        if pump_on():
+            return 0.0
+    except Exception:                                        # noqa: BLE001
+        return 0.0
+    pc = C.validate(C.new_command("set", PUMP, 1, "drain"))
+    return guard.rest_s(pc, heating=bool(heating()))
 
 
 def owner():
@@ -241,6 +281,12 @@ def finish(drain_id, by, guard, pump_on, set_pump, log=None):
                     "it, so it is left as it is")
             return False
         if not pump_on():
+            return False
+        runs, until = _program_runs(log)
+        if runs:
+            if log:
+                log(f"drain ended: the pump is left on, because the panel's own "
+                    f"program runs it now, {until}")
             return False
         return _stop(by, guard, set_pump, log)
     except Exception as e:                               # noqa: BLE001

@@ -720,7 +720,8 @@ def notifications_disabled():
 # What each `group` a notify() call names defaults to when config does not
 # say. They are the "What is worth telling you about" switches on Settings.
 GROUPS = {"collectors": True, "chemistry": True, "daily": True,
-          "anomalies": True, "schedules": True, "filter": True, "stock": False}
+          "anomalies": True, "schedules": True, "filter": True, "stock": False,
+          "drain": True}
 
 def wants(cfg, group):
     """Has the household asked to hear about this group? None asks nothing."""
@@ -1507,7 +1508,8 @@ def _watch_schedule(cfg, now, st, quiet, force):
 
 
 def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
-                  meter_rows=None, status=None, weather_rows=None, shape=None):
+                  meter_rows=None, status=None, weather_rows=None, shape=None,
+                  told_data=None):
     """The drain valve and the water meters, judged by water.problems().
 
     Each problem is remembered from when it began, said once it has lasted
@@ -1522,6 +1524,7 @@ def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
     raised = sent = undelivered = 0
     open_h = (cfg.get("meters") or {}).get("drain_open_h") or water.DRAIN_OPEN_H
     open_h = float(open_h) if open_h else None
+    injected = meter_rows is not None
     meter_rows = rows(water.FILE) if meter_rows is None else meter_rows
     # FROM THE DIRECTORY rows() READS, not from `cfg`: the watchdog is run
     # with whatever config its caller has, and one without a [paths] section
@@ -1574,6 +1577,19 @@ def _watch_meters(cfg, now, st, quiet, force, agent_ok=True, notify_fn=None,
         undelivered += 0 if ok else 1
         if not quiet:
             print(f"  {'RECOVERED' if ok else 'COULD NOT SAY RECOVERED'} {words}")
+    # The drain opening and shutting: told by the push as it happens, and
+    # caught up here for any that could not be sent then.
+    # FROM THE DIRECTORY rows() READS, as the status above; and only on the
+    # real path, so a check that hands this its own rows writes no told-file
+    # into the data directory.
+    if told_data is not None or not injected:
+        if told_data is None:
+            from . import render as _R
+            told_data = _R.DATA
+        told = water.tell_drain(cfg, now=now, notify=notify_fn, rows=meter_rows,
+                                st=status, data=told_data)
+        raised += told
+        sent += told
     r, s_, u = _suggest_drain(cfg, now, st, quiet, notify_fn, meter_rows, status,
                               weather_rows, shape)
     return raised + r, sent + s_, undelivered + u

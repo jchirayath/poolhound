@@ -59,6 +59,12 @@ def meter(h, body):
     res, err = water.ingest(body, cfg)
     if res is not None:
         res["local_drain_min"] = _rain_allowance(cfg)
+        # The drain opening or shutting, by email, now rather than at the
+        # watchdog's next run -- on a thread, so a slow relay never holds the
+        # Pi's push.
+        import threading
+        threading.Thread(target=water.tell_drain, args=(cfg,), daemon=True,
+                         name="poolhound-drain-email").start()
     return res, err
 
 

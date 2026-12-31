@@ -1403,6 +1403,9 @@ def notify_panel():
            "Once per cleaning, when the pump draws noticeably less at its usual speed.")}
       {chk("stock", "A chemical running low",
            "Once each time something on the shelf runs low.", False)}
+      {chk("drain", "The drain opens and shuts",
+           "Each time the drain valve opens or shuts, however it was opened -- with "
+           "how long it is set for, and how much the meter counted.")}
       {chk("pool_heat", "The pool heater comes on",
            "Gas heating is the most expensive thing this pool does, and a heater "
            "nobody asked for shows up on a bill rather than a dashboard.")}

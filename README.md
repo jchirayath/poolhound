@@ -751,8 +751,14 @@ token, kept in `/etc/poolhound/ha.token`, mode 600, and never in
 exists only when the installer is given the valve's own run timer. The drain
 is teed off the filter pump and moves no water without it, so
 `poolhound/drainpump.py` starts a stopped pump before the valve opens and
-stops it when the drain ends -- only a pump the drain started, and only if
-nobody has switched it since. A pump the panel stops part-way through a drain
+stops it when the drain ends -- only a pump the drain started, only if
+nobody has switched it since, and never while one of the panel's programs has
+it on (a drain that started the pump at 08:29 once stopped it at 10:19, in the
+middle of the 10:00-4:00 filter program). A drain pressed while the pump is
+resting after it stopped waits out the rest, up to five minutes and outside
+the agent's command lock, instead of being refused; poolhound local's drain
+card shows the Pi's answer -- open, waiting, or refused and why -- rather than
+"started". A pump the panel stops part-way through a drain
 (its program, at its hour) is started again once and stopped when the drain
 ends; stopped a second time at the panel, or by poolhound itself, the drain is
 closed instead, since it moves nothing without the pump. A drain open when

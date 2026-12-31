@@ -461,6 +461,8 @@ NOT_BACKED_UP = {
     ".watch-state.json": "what has been alerted; a restored copy would replay "
                          "or suppress alerts, and losing it re-alerts once",
     ".mail-held.json": "mail held during a pause; transient by design",
+    "drain-told.json": "how far the drain's opening and shutting has been "
+                       "emailed; lost, the next look adopts where the valve is",
     "pi_settings.json": "on the Pi, not in this data directory",
     "pi_on_since.json": "on the Pi, not in this data directory",
     "guard.json": "the Pi agent's interlocks, on tmpfs by design",

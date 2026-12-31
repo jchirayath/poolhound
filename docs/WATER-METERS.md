@@ -599,6 +599,14 @@ logged `filter` task is left out unless the filter is a cartridge.
     that figure is dropped wherever it appears; and a single lower figure
     the count climbs back over, or that nothing follows, is a stray.
 - **A battery below 20%**: critical for the valve, a notice for a meter.
+- **The drain opening and shutting**, as a notice, when the `drain` switch on
+  Settings is on (it is by default): sent by the server the moment the Pi's
+  push carries the valve's change, and caught up by `bin/watch` for any the
+  relay could not take. The opening says when it is due to shut, or that it
+  was opened outside poolhound; the shut says how long it was open and what
+  the meter counted. `water.tell_drain` keeps how far it has told in
+  `drain-told.json`, so each edge is mailed once; a first look adopts where
+  the valve is, and an edge older than six hours when first seen is history.
 - **The drain valve is still open past its run**: `OVERRUN_MIN` (10) after
   the end the Pi pushed for the run it opened (`drain_until`, kept by the
   server, since the Pi forgets the drain the moment its timer fires -- the

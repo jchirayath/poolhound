@@ -235,6 +235,7 @@ SETTABLE = {
     "n_schedules":   ("notify", "schedules",  _bool),
     "n_filter":      ("notify", "filter",     _bool),
     "n_stock":       ("notify", "stock",      _bool),
+    "n_drain":       ("notify", "drain",      _bool),
     "n_pool_heat":   ("notify", "pool_heat",  _bool),
     "n_spa_heat":    ("notify", "spa_heat",   _bool),
     "n_spa":         ("notify", "spa",        _bool),
